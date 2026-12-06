@@ -948,7 +948,8 @@ local function getWorld()
 	return "City"
 end
 CITIES = (getWorld() == "Desert") and { "Desert" } or { "City", "Snow City", "Magma City", "Jungle City" }
-local ORB_NAMES = { "Orange Orb", "Blue Orb", "Yellow Orb" }
+local ORB_NAMES = { "Orange Orb", "Blue Orb", "Yellow Orb", "Ethereal Orb" }
+local GEM_NAMES = { "Gem", "Infernal Gem" }
 
 FARM = { fired = 0 }              -- remote calls sent (for the calls/sec readout)
 
@@ -956,11 +957,7 @@ FARM = { fired = 0 }              -- remote calls sent (for the calls/sec readou
 local orbCalls, gemCalls = {}, {}
 for _, city in ipairs(CITIES) do
 	for _, orb in ipairs(ORB_NAMES) do orbCalls[#orbCalls + 1] = { orb, city } end
-	gemCalls[#gemCalls + 1] = { "Gem", city }
-	if city == "City" then
-		orbCalls[#orbCalls + 1] = { "Ethereal Orb", city }
-		gemCalls[#gemCalls + 1] = { "Infernal Gem", city }
-	end
+	for _, gem in ipairs(GEM_NAMES) do gemCalls[#gemCalls + 1] = { gem, city } end
 end
 local fire = orbEvent.FireServer
 
@@ -1654,8 +1651,8 @@ end
 ------------------------------------------------------------------------------------------------ tab contents
 local function buildFarm(cols)
 	local auto = Card(cols[1], "Auto farm", 1)
-	StateToggle(auto, 1, true, "Auto orbs", "Orange, blue, yellow everywhere, plus ethereal in City", "autoOrbs", E.setAutoOrbs)
-	StateToggle(auto, 2, false, "Auto gems", "Gems in every zone, plus infernal gems in City", "autoGems", E.setAutoGems)
+	StateToggle(auto, 1, true, "Auto orbs", "Orange, blue, yellow and ethereal in every zone", "autoOrbs", E.setAutoOrbs)
+	StateToggle(auto, 2, false, "Auto gems", "Gems and infernal gems in every zone", "autoGems", E.setAutoGems)
 	StateToggle(auto, 3, false, "Auto rebirth", "Rebirth as soon as you can", "autoRebirth", E.setAutoRebirth)
 
 	local sp = Card(cols[1], "Speed", 2)
