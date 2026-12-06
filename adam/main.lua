@@ -957,7 +957,10 @@ local orbCalls, gemCalls = {}, {}
 for _, city in ipairs(CITIES) do
 	for _, orb in ipairs(ORB_NAMES) do orbCalls[#orbCalls + 1] = { orb, city } end
 	gemCalls[#gemCalls + 1] = { "Gem", city }
-	if city == "City" then gemCalls[#gemCalls + 1] = { "Infernal Gem", city } end
+	if city == "City" then
+		orbCalls[#orbCalls + 1] = { "Ethereal Orb", city }
+		gemCalls[#gemCalls + 1] = { "Infernal Gem", city }
+	end
 end
 local fire = orbEvent.FireServer
 
@@ -1651,7 +1654,7 @@ end
 ------------------------------------------------------------------------------------------------ tab contents
 local function buildFarm(cols)
 	local auto = Card(cols[1], "Auto farm", 1)
-	StateToggle(auto, 1, true, "Auto orbs", "Orange, blue and yellow in every zone", "autoOrbs", E.setAutoOrbs)
+	StateToggle(auto, 1, true, "Auto orbs", "Orange, blue, yellow everywhere, plus ethereal in City", "autoOrbs", E.setAutoOrbs)
 	StateToggle(auto, 2, false, "Auto gems", "Gems in every zone, plus infernal gems in City", "autoGems", E.setAutoGems)
 	StateToggle(auto, 3, false, "Auto rebirth", "Rebirth as soon as you can", "autoRebirth", E.setAutoRebirth)
 
