@@ -947,7 +947,7 @@ local function getWorld()
 	if game.PlaceId == 3232996272 then return "Space" end
 	return "City"
 end
-CITIES = (getWorld() == "Desert") and { "Desert" } or { "City", "Snow City", "Magma City", "Jungle City" }
+CITIES = (getWorld() == "Desert") and { "Desert" } or { "City", "Snow City", "Magma City" }
 local ORB_NAMES = { "Orange Orb", "Blue Orb", "Yellow Orb", "Ethereal Orb" }
 local GEM_NAMES = { "Gem", "Infernal Gem" }
 
