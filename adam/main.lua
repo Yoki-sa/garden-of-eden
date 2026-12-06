@@ -282,24 +282,7 @@ local function winButton(name)
 end
 local bMin, bMax, bClose = winButton("minus"), winButton("square"), winButton("x")
 
--- drag the window by its title bar
-do
-	local dragging, start, startPos
-	bar.InputBegan:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-			dragging, start, startPos = true, i.Position, holder.Position
-		end
-	end)
-	root:add(UIS.InputChanged:Connect(function(i)
-		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-			local d = i.Position - start
-			holder.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-		end
-	end))
-	root:add(UIS.InputEnded:Connect(function(i)
-		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then dragging = false end
-	end))
-end
+-- the window is pinned to the centre of the screen (AnchorPoint 0.5, 0.5); no dragging
 
 local body = new("Frame", { Position = UDim2.fromOffset(0, BAR), Size = UDim2.new(1, 0, 1, -BAR), BackgroundTransparency = 1, Parent = win })
 
@@ -332,7 +315,6 @@ bMax.MouseButton1Click:Connect(function()
 	zoom = (zoom < 0.99) and 1 or 0.92
 	local vp = workspace.CurrentCamera.ViewportSize
 	tween(uiScale, 0.45, { Scale = math.min(vp.X * zoom / W, vp.Y * zoom / H) })
-	if zoom == 1 then tween(holder, 0.45, { Position = UDim2.fromScale(0.5, 0.5) }) end
 end)
 bClose.MouseButton1Click:Connect(function()
 	tween(uiScale, 0.2, { Scale = uiScale.Scale * 0.96 })
@@ -633,7 +615,9 @@ local function Dropdown(parent, options, idx, onChange, maid, width)
 	local empty = #options == 0
 	local val = text({ Text = empty and "None found" or (idx and options[idx] or "Choose…"), TextColor3 = idx and C.ink or C.g2,
 		Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -42, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, Parent = btn })
-	local chev = icon("chevron-down", 15, C.g2, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -11, 0.5, 0), Parent = btn })
+	local chevBox = new("CanvasGroup", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -11, 0.5, 0), Size = UDim2.fromOffset(15, 15),
+		BackgroundTransparency = 1, Parent = btn })                    -- lets the chevron rotate inside the scrolling panel
+	local chev = icon("chevron-down", 15, C.g2, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Parent = chevBox })
 	local menu, items, list, hi, overBtn, overMenu = nil, {}, nil, idx or 1, false, false
 	btn.MouseEnter:Connect(function() overBtn = true; if not menu then tween(bs, 0.2, { Color = C.g1 }); tween(btn, 0.2, { BackgroundColor3 = C.focus }) end end)
 	btn.MouseLeave:Connect(function() overBtn = false; if not menu then tween(bs, 0.2, { Color = C.line2 }); tween(btn, 0.2, { BackgroundColor3 = C.field }) end end)
@@ -744,15 +728,17 @@ end
 local function Button(parent, def, order, size)
 	local label, iconName, pri, fn, confirm = def[1], def[2], def[3], def[4], def[5]
 	local fg = pri and C.night or C.ink
-	local b = new("TextButton", { Size = size or UDim2.new(1, 0, 0, 41), LayoutOrder = order, ClipsDescendants = true,
+	local b = new("TextButton", { Size = size or UDim2.new(1, 0, 0, 41), LayoutOrder = order,
 		BackgroundColor3 = pri and C.light or C.field, Parent = parent })
 	corner(b, 10)
 	local bst = stroke(b, pri and C.light or C.line2)
 	local sc = new("UIScale", { Parent = b })
-	local ripLayer = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 0, Parent = b })
+	-- the sliding label layers and the click ripple are clipped by this CanvasGroup (not ClipsDescendants),
+	-- because Roblox won't render Rotation under a clipping ancestor and the busy icon has to spin
+	local ripLayer = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = b })
 	corner(ripLayer, 10)
 	local function layer(icName, lbl, y, spinning)
-		local f = new("Frame", { Size = UDim2.fromScale(1, 1), Position = UDim2.fromScale(0, y), BackgroundTransparency = 1, Parent = b },
+		local f = new("Frame", { Size = UDim2.fromScale(1, 1), Position = UDim2.fromScale(0, y), BackgroundTransparency = 1, Parent = ripLayer },
 			{ new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Center,
 				VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 7) }) })
 		local ic = icon(icName, 16, fg, { LayoutOrder = 1, Parent = f })
@@ -831,8 +817,10 @@ local function Field(parent, def, value, onChange, maid, order)
 		Position = UDim2.fromOffset(34, 8), Size = UDim2.new(1, -34 - 38, 1, -8), TextTruncate = Enum.TextTruncate.AtEnd, Parent = box })
 	local label = text({ Text = def[1], TextColor3 = C.g2, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 34, 0.5, 0),
 		Size = UDim2.new(1, -72, 0, 16), TextTruncate = Enum.TextTruncate.AtEnd, Parent = box })
-	local clr = new("ImageButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -7, 0.5, 0), Size = UDim2.fromOffset(27, 27),
-		BackgroundColor3 = Color3.fromRGB(29, 29, 29), BackgroundTransparency = 1, Rotation = -90, Visible = false, Parent = box })
+	local clrBox = new("CanvasGroup", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -7, 0.5, 0), Size = UDim2.fromOffset(27, 27),
+		BackgroundTransparency = 1, Parent = box })                    -- lets the clear button rotate inside the scrolling panel
+	local clr = new("ImageButton", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromScale(1, 1),
+		BackgroundColor3 = Color3.fromRGB(29, 29, 29), BackgroundTransparency = 1, Rotation = -90, Visible = false, Parent = clrBox })
 	corner(clr, 7)
 	local clrScale = new("UIScale", { Scale = 0.5, Parent = clr })
 	local clrIcon = icon("x", 13, C.g2, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ImageTransparency = 1, Parent = clr })
@@ -951,7 +939,7 @@ CITIES = (getWorld() == "Desert") and { "Desert" } or { "City", "Snow City", "Ma
 local ORB_NAMES = { "Orange Orb", "Blue Orb", "Yellow Orb", "Ethereal Orb" }
 local GEM_NAMES = { "Gem", "Infernal Gem" }
 
-FARM = { fired = 0 }              -- remote calls sent (for the calls/sec readout)
+FARM = { fired = 0, tuneStatus = "Not run yet. Press Auto-tune in a city." }   -- fired: remote calls sent, for the readout
 
 -- every orb / gem call, built once
 local orbCalls, gemCalls = {}, {}
@@ -1103,6 +1091,92 @@ local function setAutoRebirth(on)
 		FARM.fired += 1
 		task.wait(CFG.rebirthInterval)
 	end)
+end
+
+-- auto-tune -------------------------------------------------------------------------------------
+-- Finds the fastest USEFUL orb/gem rate for the server you're on. It steps the rate up and, at each
+-- step, measures how fast your stats actually grow and what your ping does. Past the point where the
+-- server stops crediting extra calls (stat gain flattens) or starts queueing them (ping climbs),
+-- more calls only add lag, so it picks the lowest rate that gets ~95% of the best gain.
+local function statSnapshot()
+	local out = {}
+	local function grab(folder, prefix)
+		for _, v in ipairs(folder:GetChildren()) do
+			if v:IsA("IntValue") or v:IsA("NumberValue") then out[prefix .. v.Name] = v.Value end
+		end
+	end
+	local ls = LocalPlayer:FindFirstChild("leaderstats")
+	if ls then grab(ls, "ls.") end
+	grab(LocalPlayer, "p.")
+	return out
+end
+local function avgPing(seconds)
+	local sum, n, t0 = 0, 0, os.clock()
+	repeat sum += LocalPlayer:GetNetworkPing(); n += 1; task.wait(0.1) until os.clock() - t0 >= seconds
+	return sum / n
+end
+local tuning = false
+local function autoTune()
+	if tuning then notify("Auto-tune", "Already running."); return false end
+	tuning = true
+	local before = { orbs = S.autoOrbs, gems = S.autoGems, rebirth = S.autoRebirth, rate = CFG.farmRate }
+	local function status(t) FARM.tuneStatus = t end
+	local ok, chosen, why = pcall(function()
+		S.autoRebirth = false                          -- a rebirth mid-test would wipe the stats being measured
+		S.autoOrbs, S.autoGems = false, false
+		status("Measuring idle ping…")
+		task.wait(1)
+		local p0 = avgPing(2)
+		local pingLimit = p0 * 1.5 + 0.05                -- 50% + 50 ms above idle = the server is queueing calls
+		S.autoOrbs, S.autoGems = true, true
+		farmPump()
+		local results, peak = {}, {}
+		local function score(r)                           -- each stat counted relative to its own best rate
+			local sc = 0
+			for k, g in pairs(r.gains) do sc += g / peak[k] end
+			return sc
+		end
+		for _, rate in ipairs({ 30, 60, 120, 240, 480, 960, 1600 }) do
+			if not ALIVE then break end
+			CFG.farmRate = rate
+			status(("Testing %d/s…"):format(rate))
+			task.wait(1.5)                                -- let the last step's queue settle
+			local a, t0 = statSnapshot(), os.clock()
+			local ping = avgPing(4)
+			local b, dt = statSnapshot(), os.clock() - t0
+			local gains = {}
+			for k, v in pairs(b) do
+				local d = v - (a[k] or v)
+				if d > 0 then gains[k] = d / dt; peak[k] = math.max(peak[k] or 0, d / dt) end
+			end
+			results[#results + 1] = { rate = rate, gains = gains, ping = ping }
+			if ping > pingLimit then break end
+			local n = #results                           -- two steps in a row adding < 5%: it's flat
+			if n >= 3 and score(results[n - 1]) < score(results[n - 2]) * 1.05 and score(results[n]) < score(results[n - 1]) * 1.05 then break end
+		end
+		if next(peak) == nil then return nil, "none of your stats went up while farming" end
+		local best = 0
+		for _, r in ipairs(results) do if r.ping <= pingLimit then best = math.max(best, score(r)) end end
+		for _, r in ipairs(results) do
+			if r.ping <= pingLimit and score(r) >= best * 0.95 then return r.rate end
+		end
+		return results[1].rate
+	end)
+	-- put the farm back the way it was
+	S.autoOrbs, S.autoGems = before.orbs, before.gems
+	if before.orbs or before.gems then farmPump() end
+	if before.rebirth then setAutoRebirth(true) end
+	tuning = false
+	if not ok or not chosen then
+		CFG.farmRate = before.rate
+		local msg = "Couldn't tune: " .. tostring(ok and why or chosen)
+		status(msg); notify("Auto-tune", msg)
+		return false
+	end
+	CFG.farmRate = chosen
+	if FARM.onRateChanged then FARM.onRateChanged(chosen) end
+	status(("Best rate here: %d/s. Re-run after changing city or server."):format(chosen))
+	notify("Auto-tune", ("Set the collect rate to %d calls/s."):format(chosen))
 end
 
 -- race ------------------------------------------------------------------------------------------
@@ -1565,6 +1639,7 @@ end)
 E.setAutoOrbs = setAutoOrbs
 E.setAutoGems = setAutoGems
 E.setAutoRebirth = setAutoRebirth
+E.autoTune = autoTune
 E.collectHoops = collectHoops
 E.collectChests = collectChests
 E.crystalNames = crystalNames
@@ -1656,8 +1731,15 @@ local function buildFarm(cols)
 	StateToggle(auto, 3, false, "Auto rebirth", "Rebirth as soon as you can", "autoRebirth", E.setAutoRebirth)
 
 	local sp = Card(cols[1], "Speed", 2)
-	SliderRow(sp, 1, true, { "Collect calls per second", 20, 500, CFG.farmRate, "/s" }, CFG.farmRate, function(v) CFG.farmRate = v end)
-	SubLabel(sp, 2, "Shared by orbs and gems. Higher is faster but delays other features.")
+	local rateSlider = SliderRow(sp, 1, true, { "Collect calls per second", 20, 2000, CFG.farmRate, "/s" }, CFG.farmRate,
+		function(v) CFG.farmRate = v end)
+	FARM.onRateChanged = function(v) rateSlider.set(v) end
+	panelMaid:add(function() FARM.onRateChanged = nil end)
+	SubLabel(sp, 2, "Shared by orbs and gems. Auto-tune finds the fastest rate this server still counts (about 30 s).")
+	ButtonRow(sp, 3, { { "Auto-tune", "gauge", true, E.autoTune } })
+	local tuneLbl = text({ Text = FARM.tuneStatus, TextSize = 12, TextColor3 = C.g3, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 4, Parent = sp })
+	new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 10), Parent = tuneLbl })
 
 	local st = Card(cols[1], "Status", 3)
 	local function statRow(label, order, first)
@@ -1668,6 +1750,7 @@ local function buildFarm(cols)
 	end
 	local zones = statRow("Zones", 1, true)
 	local rate = statRow("Remote calls / sec", 2)
+	local pingLbl = statRow("Ping", 3)
 	zones.Text = #CITIES == 1 and CITIES[1] or (#CITIES .. " cities")
 	rate.Text = "0"
 	local last, lastT = FARM.fired, os.clock()
@@ -1676,6 +1759,8 @@ local function buildFarm(cols)
 		if now - lastT >= 0.5 then
 			rate.Text = tostring(math.floor((FARM.fired - last) / (now - lastT)))
 			last, lastT = FARM.fired, now
+			pingLbl.Text = math.floor(LocalPlayer:GetNetworkPing() * 1000) .. " ms"
+			tuneLbl.Text = FARM.tuneStatus
 		end
 	end))
 
