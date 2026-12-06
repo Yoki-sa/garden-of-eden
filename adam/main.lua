@@ -950,42 +950,15 @@ end
 CITIES = (getWorld() == "Desert") and { "Desert" } or { "City", "Snow City", "Magma City", "Jungle City" }
 local ORB_NAMES = { "Orange Orb", "Blue Orb", "Yellow Orb" }
 
-FARM = { orbs = false, gems = false, rebirth = false, burst = 2, fired = 0 }
+FARM = { fired = 0 }              -- remote calls sent (for the calls/sec readout)
 
+-- every orb / gem call, built once
 local orbCalls, gemCalls = {}, {}
 for _, city in ipairs(CITIES) do
 	for _, orb in ipairs(ORB_NAMES) do orbCalls[#orbCalls + 1] = { orb, city } end
 	gemCalls[#gemCalls + 1] = { "Gem", city }
 end
-
 local fire = orbEvent.FireServer
-local function fireAll(list)
-	for i = 1, #list do
-		local a = list[i]
-		fire(orbEvent, "collectOrb", a[1], a[2])
-	end
-	FARM.fired += #list
-end
-
-root:add(RunService.Heartbeat:Connect(function()
-	if not (FARM.orbs or FARM.gems) then return end
-	for _ = 1, FARM.burst do
-		if FARM.orbs then fireAll(orbCalls) end
-		if FARM.gems then fireAll(gemCalls) end
-	end
-end))
-
-task.spawn(function()
-	while ALIVE do
-		if FARM.rebirth then
-			rebirthEvent:FireServer("rebirthRequest")
-			FARM.fired += 1
-			task.wait()
-		else
-			task.wait(0.2)
-		end
-	end
-end)
 
 ------------------------------------------------------------------------------------------------ hub engine
 S = {
@@ -993,10 +966,11 @@ S = {
 	crystalESP = false, playerESP = false, antiRagdoll = false, antiIdle = false,
 	spamDupePet = false, spamDupeTrail = false, deletePetSel = false, keepPetSel = false,
 	deleteTrailSel = false, keepTrailSel = false, autoEvolvePet = false, autoEvolveTrail = false,
-	autoDailyReward = false,
+	autoDailyReward = false, autoOrbs = false, autoGems = false, autoRebirth = false,
 }
 
 CFG = {
+	farmRate = 150, rebirthInterval = 0.25,      -- orb+gem calls per second; seconds between rebirth tries
 	selectedCrystal = nil, buyAmount = 1, buyInterval = 0.05,
 	selectedPet = nil, selectedTrail = nil, dupeInterval = 0.25,
 	petRarities = {}, trailRarities = {},
@@ -1082,6 +1056,51 @@ local function loop(key, body)
 			if not ok then warn("[Adam] " .. key .. ": " .. tostring(err)); task.wait(0.5) end
 		end
 		_threads[key] = nil
+	end)
+end
+
+-- farming -------------------------------------------------------------------------------------
+-- Orbs and gems share ONE paced sender. It spends a budget of CFG.farmRate calls per second, spread
+-- evenly across frames (a token bucket), alternating orbs and gems and cycling through every city.
+-- The old version fired ~2,000 calls a second in bursts every frame, which filled the outgoing remote
+-- queue so every other feature's remote (crystals, dupes, codes...) waited behind it.
+local farmRunning = false
+local function farmPump()
+	if farmRunning then return end
+	farmRunning = true
+	task.spawn(function()
+		local oi, gi, gemTurn, budget, last = 0, 0, false, 0, os.clock()
+		while ALIVE and (S.autoOrbs or S.autoGems) do
+			local now = os.clock()
+			-- refill; cap so a long hitch can't release a big burst afterwards
+			budget = math.min(budget + (now - last) * CFG.farmRate, CFG.farmRate * 0.1 + 1)
+			last = now
+			while budget >= 1 do
+				budget -= 1
+				local a
+				if S.autoGems and (gemTurn or not S.autoOrbs) then
+					gi = gi % #gemCalls + 1; a = gemCalls[gi]
+				else
+					oi = oi % #orbCalls + 1; a = orbCalls[oi]
+				end
+				gemTurn = not gemTurn
+				pcall(fire, orbEvent, "collectOrb", a[1], a[2])
+				FARM.fired += 1
+			end
+			task.wait()
+		end
+		farmRunning = false
+	end)
+end
+local function setAutoOrbs(on) S.autoOrbs = on; if on then farmPump() end end
+local function setAutoGems(on) S.autoGems = on; if on then farmPump() end end
+local function setAutoRebirth(on)
+	S.autoRebirth = on
+	if not on then return end
+	loop("autoRebirth", function()
+		rebirthEvent:FireServer("rebirthRequest")
+		FARM.fired += 1
+		task.wait(CFG.rebirthInterval)
 	end)
 end
 
@@ -1533,7 +1552,6 @@ end))
 -- closing the window turns everything off and puts the world back
 root:add(function()
 	ALIVE = false
-	FARM.orbs, FARM.gems, FARM.rebirth = false, false, false
 	for k in pairs(S) do S[k] = false end
 	pcall(setCrystalESP, false)
 	pcall(setPlayerESP, false)
@@ -1543,6 +1561,9 @@ root:add(function()
 	pcall(applyHoopVisibility, false)
 end)
 
+E.setAutoOrbs = setAutoOrbs
+E.setAutoGems = setAutoGems
+E.setAutoRebirth = setAutoRebirth
 E.collectHoops = collectHoops
 E.collectChests = collectChests
 E.crystalNames = crystalNames
@@ -1621,18 +1642,21 @@ local function ButtonRow(card, order, defs)
 	return r
 end
 local function SubLabel(card, order, txt)
-	text({ Text = txt, TextSize = 12, TextColor3 = C.g2, Size = UDim2.new(1, 0, 0, 26), LayoutOrder = order, Parent = card })
+	local t = text({ Text = txt, TextSize = 12, TextColor3 = C.g2, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order, Parent = card })
+	new("UIPadding", { PaddingBottom = UDim.new(0, 10), Parent = t })
 end
 
 ------------------------------------------------------------------------------------------------ tab contents
 local function buildFarm(cols)
 	local auto = Card(cols[1], "Auto farm", 1)
-	ToggleRow(auto, 1, true, "Auto orbs", "Orange, blue and yellow in every zone", FARM.orbs, function(v) FARM.orbs = v end)
-	ToggleRow(auto, 2, false, "Auto gems", "Collect gems in every zone", FARM.gems, function(v) FARM.gems = v end)
-	ToggleRow(auto, 3, false, "Auto rebirth", "Rebirth as soon as you can", FARM.rebirth, function(v) FARM.rebirth = v end)
+	StateToggle(auto, 1, true, "Auto orbs", "Orange, blue and yellow in every zone", "autoOrbs", E.setAutoOrbs)
+	StateToggle(auto, 2, false, "Auto gems", "Collect gems in every zone", "autoGems", E.setAutoGems)
+	StateToggle(auto, 3, false, "Auto rebirth", "Rebirth as soon as you can", "autoRebirth", E.setAutoRebirth)
 
 	local sp = Card(cols[1], "Speed", 2)
-	SliderRow(sp, 1, true, { "Rounds per frame", 1, 10, FARM.burst, "×" }, FARM.burst, function(v) FARM.burst = v end)
+	SliderRow(sp, 1, true, { "Collect calls per second", 20, 500, CFG.farmRate, "/s" }, CFG.farmRate, function(v) CFG.farmRate = v end)
+	SubLabel(sp, 2, "Shared by orbs and gems. Higher is faster but delays other features.")
 
 	local st = Card(cols[1], "Status", 3)
 	local function statRow(label, order, first)
