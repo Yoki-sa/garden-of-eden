@@ -1,52 +1,57 @@
--- Garden of Eden
--- loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))()
+-- Garden of Eden / Adam
+-- loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))("adam")
 
-local REPO = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/"
-local ASSET_NAMES = {
-	"glow",
-	"hand",
-	"hand_mask",
-	"icon_activity",
-	"icon_at_sign",
-	"icon_check",
-	"icon_chevron_down",
-	"icon_circle_alert",
-	"icon_circle_check",
-	"icon_gamepad_2",
-	"icon_gauge",
-	"icon_headphones",
-	"icon_house",
-	"icon_keyboard",
-	"icon_loader_circle",
-	"icon_log_out",
-	"icon_mail",
-	"icon_message_square",
-	"icon_minus",
-	"icon_monitor",
-	"icon_play",
-	"icon_rotate_ccw",
-	"icon_save",
-	"icon_scan",
-	"icon_server",
-	"icon_shield",
-	"icon_sliders_horizontal",
-	"icon_square",
-	"icon_tag",
-	"icon_trash_2",
-	"icon_undo_2",
-	"icon_user",
-	"icon_user_round",
-	"icon_volume_2",
-	"icon_wifi",
-	"icon_x",
+local REPO  = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/"
+local CACHE = "GardenOfEden"      -- executor workspace folder; mirrors the repo's paths
+
+-- every image this project uses: IMG key -> path in the repo
+local ASSETS = {
+	glow      = "shared/assets/glow.png",
+	hand      = "adam/assets/hand.png",
+	hand_mask = "adam/assets/hand-mask.png",
 }
+for _, name in ipairs({
+	"activity",
+	"at-sign",
+	"check",
+	"chevron-down",
+	"circle-alert",
+	"circle-check",
+	"gamepad-2",
+	"gauge",
+	"headphones",
+	"house",
+	"keyboard",
+	"loader-circle",
+	"log-out",
+	"mail",
+	"message-square",
+	"minus",
+	"monitor",
+	"play",
+	"rotate-ccw",
+	"save",
+	"scan",
+	"server",
+	"shield",
+	"sliders-horizontal",
+	"square",
+	"tag",
+	"trash-2",
+	"undo-2",
+	"user",
+	"user-round",
+	"volume-2",
+	"wifi",
+	"x",
+}) do
+	ASSETS["icon_" .. (string.gsub(name, "-", "_"))] = "shared/assets/icons/" .. name .. ".png"
+end
 
 local function main()
 
 local CONFIG = {
 	ToggleKey = Enum.KeyCode.RightShift,
-	Folder = "AdamUI",
-	Version = "1",
 	CustomFonts = true,          -- false: use Roblox's built-in fonts instead of downloading Inter / Pinyon Script
 }
 
@@ -65,7 +70,7 @@ local LocalPlayer       = Players.LocalPlayer
 ------------------------------------------------------------------------------------------------ sUNC
 local IMG, F, SCRIPT = {}, nil, nil
 do
-local DIR = CONFIG.Folder .. "/v" .. CONFIG.Version
+local FONTS = CACHE .. "/shared/fonts"
 local function need(fn, name)
 	if type(fn) ~= "function" then error("[Adam] your executor is missing " .. name, 0) end
 	return fn
@@ -80,7 +85,7 @@ local function ensureDir(path)
 		if not isfolder(acc) then makefolder(acc) end
 	end
 end
-ensureDir(DIR)
+ensureDir(FONTS)
 local function exists(path) return isfile and isfile(path) end
 
 local httpRequest = request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
@@ -92,29 +97,28 @@ local function httpGet(url)
 	return game:HttpGet(url)
 end
 
--- images
--- downloaded from the repo once, then cached in the executor's workspace folder
+-- images: downloaded from the repo once (in parallel), then cached under CACHE
 do
 	local missing = {}
-	for _, name in ipairs(ASSET_NAMES) do
-		if not exists(DIR .. "/" .. name .. ".png") then missing[#missing + 1] = name end
+	for _, path in pairs(ASSETS) do
+		if not exists(CACHE .. "/" .. path) then missing[#missing + 1] = path end
 	end
 	local left = #missing
-	for _, name in ipairs(missing) do
+	for _, path in ipairs(missing) do
 		task.spawn(function()
-			local ok, body = pcall(httpGet, REPO .. "assets/" .. name .. ".png")
+			local ok, body = pcall(httpGet, REPO .. path)
 			if ok and type(body) == "string" and string.sub(body, 2, 4) == "PNG" then
-				writefile(DIR .. "/" .. name .. ".png", body)
+				ensureDir((string.match(CACHE .. "/" .. path, "^(.*)/[^/]+$")))
+				writefile(CACHE .. "/" .. path, body)
 			else
-				warn("[Adam] couldn't download asset " .. name)
+				warn("[Adam] couldn't download " .. path)
 			end
 			left -= 1
 		end)
 	end
 	while left > 0 do task.wait() end
-	for _, name in ipairs(ASSET_NAMES) do
-		local path = DIR .. "/" .. name .. ".png"
-		IMG[name] = exists(path) and getcustomasset(path) or ""
+	for key, path in pairs(ASSETS) do
+		IMG[key] = exists(CACHE .. "/" .. path) and getcustomasset(CACHE .. "/" .. path) or ""
 	end
 end
 
@@ -122,11 +126,11 @@ end
 local function loadFamily(family, faces)
 	local list = {}
 	for _, f in ipairs(faces) do
-		local path = DIR .. "/" .. f.file
+		local path = FONTS .. "/" .. f.file
 		if not exists(path) then writefile(path, httpGet(f.url)) end
 		table.insert(list, { name = f.name, weight = f.weight, style = "normal", assetId = getcustomasset(path) })
 	end
-	local json = DIR .. "/" .. family .. ".json"
+	local json = FONTS .. "/" .. family .. ".json"
 	writefile(json, HttpService:JSONEncode({ name = family, faces = list }))
 	return getcustomasset(json)
 end
