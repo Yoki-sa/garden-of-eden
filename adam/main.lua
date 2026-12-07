@@ -1,5 +1,5 @@
 -- Garden of Eden / Adam
--- loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))("adam")
+-- loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))()
 
 local REPO  = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/"
 local CACHE = "GardenOfEden"      -- executor workspace folder; mirrors the repo's paths

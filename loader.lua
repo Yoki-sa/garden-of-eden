@@ -1,26 +1,47 @@
 -- Garden of Eden: a library of Roblox projects.
--- loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))("adam")
--- With no project name it loads Adam.
+--
+--   loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))()
+--
+-- Detects which game you're in and loads that game's project. To load one by name instead
+-- (e.g. for testing), pass it: loadstring(...)("adam")
 
 local REPO = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/"
 
--- project name -> its entry script in the repo
+-- Each project lists the game it's for. gameIds are universe ids (game.GameId, shared by every
+-- place in a game); placeIds (game.PlaceId) are a fallback for places whose GameId isn't listed.
 local PROJECTS = {
-	adam = "adam/main.lua",
+	adam = {
+		path = "adam/main.lua",
+		game = "Legends Of Speed",
+		gameIds = { 1119466531 },
+		placeIds = { 3101667897, 3276265788, 3232996272 },   -- main city, desert, space
+	},
 }
 
-local name = string.lower(tostring((...) or "adam"))
-local path = PROJECTS[name]
-if not path then
+local function forThisGame()
+	for name, p in pairs(PROJECTS) do
+		if table.find(p.gameIds or {}, game.GameId) or table.find(p.placeIds or {}, game.PlaceId) then return name end
+	end
+end
+
+local requested = ...
+local name = requested and string.lower(tostring(requested)) or forThisGame()
+local project = name and PROJECTS[name]
+if not project then
 	local list = {}
-	for k in pairs(PROJECTS) do list[#list + 1] = k end
+	for n, p in pairs(PROJECTS) do list[#list + 1] = ("%s (%s)"):format(n, p.game) end
 	table.sort(list)
-	warn(("[Garden of Eden] no project called %q. Projects: %s"):format(name, table.concat(list, ", ")))
+	if requested then
+		warn(("[Garden of Eden] no project called %q. Projects: %s"):format(name, table.concat(list, ", ")))
+	else
+		warn(("[Garden of Eden] nothing for this game yet (PlaceId %d, GameId %d). Supported: %s")
+			:format(game.PlaceId, game.GameId, table.concat(list, ", ")))
+	end
 	return
 end
 
 local ok, err = pcall(function()
-	local fn, compileErr = loadstring(game:HttpGet(REPO .. path), "@GardenOfEden/" .. path)
+	local fn, compileErr = loadstring(game:HttpGet(REPO .. project.path), "@GardenOfEden/" .. project.path)
 	if not fn then error(compileErr, 0) end
 	return fn()
 end)

@@ -1,9 +1,9 @@
 # Adam
 
-Hub UI for Legends of Speed, part of [Garden of Eden](../).
+Hub UI for Legends of Speed (all three places: city, desert, space), part of [Garden of Eden](../). The loader picks it automatically in that game.
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))("adam")
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))()
 ```
 
 Needs an executor with `getcustomasset`, `writefile`, `isfile`, `makefolder` (sUNC). **Right Shift** shows / hides the window.
