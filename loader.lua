@@ -16,6 +16,12 @@ local PROJECTS = {
 		gameIds = { 1119466531 },
 		placeIds = { 3101667897, 3276265788, 3232996272 },   -- main city, desert, space
 	},
+	eve = {
+		path = "eve/main.lua",
+		game = "Deadline",
+		gameIds = { 4283416256 },
+		placeIds = { 12144402492 },
+	},
 }
 
 local function forThisGame()

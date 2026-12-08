@@ -15,6 +15,7 @@ The loader checks which game you're in (`game.GameId`, falling back to `game.Pla
 | Name | Game | What it is |
 |------|------|------------|
 | [`adam`](adam/) | Legends Of Speed (GameId 1119466531) | Hub UI: auto orbs / gems / rebirth, races, hoops, chests, crystals, pets & trails, teleports, ESP, movement |
+| [`eve`](eve/) | Deadline (GameId 4283416256) | ESP (nearest-first highlights, name / team / distance / health tags), lighting & fog, sound rings, no spread / recoil, hitmarker |
 
 ## Layout
 
@@ -23,6 +24,8 @@ loader.lua            entry point: picks the project for the current game
 adam/
   main.lua            the project's script
   assets/             images only Adam uses (the hand)
+eve/
+  main.lua            Eve's script (uses only shared assets)
 shared/
   assets/
     glow.png          soft radial glow
