@@ -233,7 +233,7 @@ local W, H, BAR = 1280, 720, 45
 local HOME_TABS_W, SET_TABS_W = 238, 217
 local root = Maid()
 
-local guiParent = (gethui and gethui()) or CoreGui
+local guiParent = CoreGui            -- every GUI this script makes lives in CoreGui
 do
 	local old = guiParent:FindFirstChild("Adam.")
 	if old then old:Destroy() end
@@ -1347,12 +1347,15 @@ local function crystalColor(inst)
 	local p = crystalPart(inst)
 	return p and p.Color or Color3.new(1, 1, 1)
 end
+-- highlights and tags live in a CoreGui folder and point at the crystal with Adornee
+local espFolder = new("Folder", { Name = "Adam.ESP", Parent = CoreGui })
+root:add(espFolder)
+local crystalMarks = {}
 local function removeCrystalESP(inst)
-	local part = crystalPart(inst)
-	if not part then return end
-	local a, b = part:FindFirstChild("AdamCrystalHL"), part:FindFirstChild("AdamCrystalTag")
-	if a then a:Destroy() end
-	if b then b:Destroy() end
+	local m = crystalMarks[inst]
+	if not m then return end
+	crystalMarks[inst] = nil
+	m.hl:Destroy(); m.bb:Destroy()
 end
 local function addCrystalESP(inst)
 	task.defer(function()
@@ -1360,13 +1363,14 @@ local function addCrystalESP(inst)
 		if not part or not S.crystalESP then return end
 		removeCrystalESP(inst)
 		local color = crystalColor(inst)
-		new("Highlight", { Name = "AdamCrystalHL", FillTransparency = 0.6, OutlineTransparency = 0.2, FillColor = color, OutlineColor = color,
-			DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, Parent = part })
+		local hl = new("Highlight", { Name = "AdamCrystalHL", FillTransparency = 0.6, OutlineTransparency = 0.2, FillColor = color, OutlineColor = color,
+			DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, Adornee = part, Parent = espFolder })
 		local bb = new("BillboardGui", { Name = "AdamCrystalTag", Size = UDim2.new(0, 200, 0, 50), StudsOffset = Vector3.new(0, 5, 0),
 			AlwaysOnTop = true, Adornee = part, MaxDistance = math.huge })
 		local lbl = new("TextLabel", { Size = UDim2.fromScale(1, 1), TextScaled = true, TextStrokeTransparency = 0, TextColor3 = color,
 			FontFace = Font.fromEnum(Enum.Font.SourceSansBold), TextXAlignment = Enum.TextXAlignment.Center, Parent = bb })
-		bb.Parent = part
+		bb.Parent = espFolder
+		crystalMarks[inst] = { hl = hl, bb = bb }
 		task.spawn(function()
 			while bb.Parent and S.crystalESP and ALIVE do
 				local r = hrp()
@@ -1528,28 +1532,33 @@ local function teleport()
 end
 
 -- player ESP ------------------------------------------------------------------------------------
+local playerMarks = {}                     -- player -> { char, hl, bb } (in the CoreGui ESP folder)
 local function removePlayerESP(plr)
-	local c = plr.Character
-	if not c then return end
-	local hl = c:FindFirstChild("AdamESP")
-	if hl then hl:Destroy() end
-	local head = c:FindFirstChild("Head")
-	local tag = head and head:FindFirstChild("AdamNameTag")
-	if tag then tag:Destroy() end
+	local m = playerMarks[plr]
+	if not m then return end
+	playerMarks[plr] = nil
+	m.hl:Destroy()
+	if m.bb then m.bb:Destroy() end
 end
 local function addPlayerESP(plr)
 	if plr == LocalPlayer or not S.playerESP then return end
 	local c = plr.Character
-	if not c or c:FindFirstChild("AdamESP") then return end
-	new("Highlight", { Name = "AdamESP", FillTransparency = 0.5, OutlineTransparency = 0, FillColor = CFG.espColor, Parent = c })
+	if not c then return end
+	local m = playerMarks[plr]
+	if m and m.char == c then return end
+	removePlayerESP(plr)                   -- respawned: drop the marks on the old body
+	m = { char = c }
+	m.hl = new("Highlight", { Name = "AdamESP", FillTransparency = 0.5, OutlineTransparency = 0, FillColor = CFG.espColor,
+		Adornee = c, Parent = espFolder })
 	local head = c:FindFirstChild("Head")
 	if head then
-		local bb = new("BillboardGui", { Name = "AdamNameTag", Size = UDim2.new(0, 100, 0, 25), StudsOffset = Vector3.new(0, 2, 0),
+		m.bb = new("BillboardGui", { Name = "AdamNameTag", Size = UDim2.new(0, 100, 0, 25), StudsOffset = Vector3.new(0, 2, 0),
 			AlwaysOnTop = true, Adornee = head })
 		new("TextLabel", { Size = UDim2.fromScale(1, 1), TextColor3 = Color3.new(1, 1, 1), TextStrokeTransparency = 0, TextScaled = true,
-			Text = plr.Name, TextXAlignment = Enum.TextXAlignment.Center, Parent = bb })
-		bb.Parent = head
+			Text = plr.Name, TextXAlignment = Enum.TextXAlignment.Center, Parent = m.bb })
+		m.bb.Parent = espFolder
 	end
+	playerMarks[plr] = m
 end
 local _espConns = {}
 local function hookPlayer(p)

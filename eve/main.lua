@@ -225,7 +225,7 @@ local W, H, BAR = 1280, 720, 45
 local HOME_TABS_W, SET_TABS_W = 238, 217
 local root = Maid()
 
-local guiParent = (gethui and gethui()) or CoreGui
+local guiParent = CoreGui            -- every GUI this script makes lives in CoreGui
 do
 	local old = guiParent:FindFirstChild("Eve.")
 	if old then old:Destroy() end
@@ -773,7 +773,6 @@ local ContextActionService = ref(game:GetService("ContextActionService"))
 local CollectionService    = ref(game:GetService("CollectionService"))
 local Workspace            = workspace
 local LP                   = LocalPlayer
-local PlayerGui            = LP:WaitForChild("PlayerGui")
 
 local PRESETS = {
 	["Default"] = {
@@ -941,9 +940,7 @@ CFG = {
 				local Workspace = game:GetService("Workspace")
 				local TweenService = game:GetService("TweenService")
 				local LP = Players.LocalPlayer
-				local PlayerGui = LP:WaitForChild("PlayerGui")
-
-				local existing = PlayerGui:FindFirstChild("Hitmarker")
+				local existing = CoreGui:FindFirstChild("Hitmarker")       -- CoreGui (the original used PlayerGui)
 				if existing then existing:Destroy() end
 				if _G.HitmarkerConns then
 					for _, c in ipairs(_G.HitmarkerConns) do
@@ -958,7 +955,7 @@ CFG = {
 				gui.Name = "Hitmarker"
 				gui.ResetOnSpawn = false
 				gui.IgnoreGuiInset = true
-				gui.Parent = PlayerGui
+				gui.Parent = CoreGui
 
 				local container = Instance.new("Frame")
 				container.Size = UDim2.fromOffset(32, 32)
@@ -1039,11 +1036,11 @@ CFG = {
 	},
 }
 
-local hlContainer = PlayerGui:FindFirstChild("ESP_Highlights")
+local hlContainer = CoreGui:FindFirstChild("ESP_Highlights")    -- CoreGui (the original used PlayerGui)
 if not hlContainer then
 	hlContainer = Instance.new("Folder")
 	hlContainer.Name = "ESP_Highlights"
-	hlContainer.Parent = PlayerGui
+	hlContainer.Parent = CoreGui
 end
 
 local vizFolder = Workspace:FindFirstChild("ESP_SoundViz")
