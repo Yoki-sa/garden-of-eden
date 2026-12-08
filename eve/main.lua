@@ -819,11 +819,12 @@ end
 --  * Highlight objects are pooled and reused instead of destroyed and re-created.
 --  * Tags show health (bar) as well as name, team and distance; dead = in the ragdoll folder,
 --    tagged dead, OR a Humanoid at 0 health.
-local espFolder = new("Folder", { Name = "Eve.ESP", Parent = guiParent })
+-- in PlayerGui like the original script: highlights and billboards placed in the executor's hidden UI
+-- container (gethui) aren't guaranteed to render
+local espFolder = new("Folder", { Name = "Eve.ESP", Parent = LocalPlayer:WaitForChild("PlayerGui") })
 root:add(espFolder)
 local myId = tostring(LocalPlayer.UserId)
 local ID_ATTRS   = { "userid", "UserId", "user_id", "PlayerId", "OwnerId" }
-local TEAM_ATTRS = { "team", "Team", "TEAM", "faction", "Faction", "side", "Side", "team_id", "TeamId" }
 
 local function findAttribute(model, names)
 	for _, n in ipairs(names) do
@@ -838,8 +839,8 @@ local function findAttribute(model, names)
 	end
 end
 local function rootOf(model)
-	return model.PrimaryPart or model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
-		or model:FindFirstChildWhichIsA("BasePart")
+	return model.PrimaryPart or model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head", true)
+		or model:FindFirstChildWhichIsA("BasePart", true)
 end
 local function camPos()
 	local cam = workspace.CurrentCamera
@@ -859,19 +860,6 @@ local function ownerOf(model)
 	p = Players:FindFirstChild(model.Name)
 	if p and p:IsA("Player") then return p end
 end
-local function teamValue(inst)
-	if not inst then return nil end
-	for _, n in ipairs(TEAM_ATTRS) do
-		local v = inst:GetAttribute(n)
-		if v ~= nil and tostring(v) ~= "" then return tostring(v) end
-	end
-	for _, n in ipairs(TEAM_ATTRS) do
-		local o = inst:FindFirstChild(n)
-		if o and o:IsA("ValueBase") and o.Value ~= nil then
-			return typeof(o.Value) == "Instance" and o.Value.Name or tostring(o.Value)
-		end
-	end
-end
 local selfCache = setmetatable({}, { __mode = "k" })
 local function isMine(model)
 	local c = LocalPlayer.Character
@@ -882,23 +870,15 @@ local function isMine(model)
 	selfCache[model] = mine
 	return mine
 end
--- friendly?, team colour (Roblox teams only), display name, team label
+-- friendly?, team colour (Roblox teams only), display name, team label.
+-- Deadline draws an overhead BillboardGui inside teammates' characters and never inside enemies',
+-- so a character with one is a teammate and one without is an enemy. (Eve's own tags live in
+-- PlayerGui, not in the character, so they don't count.)
 local function relation(model)
 	local owner = ownerOf(model)
-	local name = owner and owner.DisplayName or model.Name
-	if owner and LocalPlayer.Team and owner.Team and not LocalPlayer.Neutral and not owner.Neutral then
-		return owner.Team == LocalPlayer.Team, owner.TeamColor.Color, name, owner.Team.Name
-	end
-	local chars = workspace:FindFirstChild("characters")
-	local myRig = LocalPlayer.Character or (chars and chars:FindFirstChild(LocalPlayer.Name))
-	local mine = teamValue(myRig) or teamValue(LocalPlayer) or (LocalPlayer.Team and LocalPlayer.Team.Name)
-	local theirs = teamValue(model) or (owner and (teamValue(owner) or (owner.Team and owner.Team.Name)))
-	if mine and theirs then return string.lower(mine) == string.lower(theirs), nil, name, theirs end
-	-- the game only draws its own overhead tag on teammates
-	for _, d in ipairs(model:GetDescendants()) do
-		if d:IsA("BillboardGui") and d.Enabled then return true, nil, name, "Ally" end
-	end
-	return false, nil, name, theirs or "Enemy"
+	local friendly = model:FindFirstChildWhichIsA("BillboardGui", true) ~= nil
+	return friendly, owner and owner.Team and owner.TeamColor.Color or nil,
+		owner and owner.DisplayName or model.Name, friendly and "Team" or "Enemy"
 end
 
 local ents = {}                  -- model -> entity
@@ -1001,7 +981,7 @@ local function think()
 			e.dist = r and (r.Position - cp).Magnitude or math.huge
 			e.hum = model:FindFirstChildOfClass("Humanoid")
 			e.dead = e.srcDead or (e.hum ~= nil and e.hum.Health <= 0)
-			if now - e.relAt > 1 then
+			if now - e.relAt > 0.5 then        -- teammate tags can appear a moment after spawning
 				e.friendly, e.tcolor, e.name, e.team = relation(model)
 				e.relAt = now
 			end
@@ -1075,13 +1055,19 @@ local function draw(dt)
 	end
 end
 
-local thinkAcc, scanAcc = 0, 0
+local thinkAcc, scanAcc, reported = 0, 0, false
 root:add(RunService.RenderStepped:Connect(function(dt)
 	if not S.esp then return end
 	scanAcc += dt; thinkAcc += dt
-	if scanAcc >= 1 then scanAcc = 0; fullScan() end
-	if thinkAcc >= 0.15 then thinkAcc = 0; think() end
-	draw(dt)
+	local ok, err = true, nil
+	if scanAcc >= 1 then scanAcc = 0; ok, err = pcall(fullScan) end
+	if ok and thinkAcc >= 0.15 then thinkAcc = 0; ok, err = pcall(think) end
+	if ok then ok, err = pcall(draw, dt) end
+	if not ok and not reported then           -- say what broke once, instead of failing silently every frame
+		reported = true
+		warn("[Eve] ESP error: " .. tostring(err))
+		notify("ESP error", tostring(err))
+	end
 end))
 root:add(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
 	for _, e in pairs(ents) do e.relAt = -1 end      -- re-check everyone's side next tick
@@ -1092,7 +1078,13 @@ local function setESP(on)
 	pulseToken += 1
 	S.esp = on
 	if on then
-		fullScan(); think()
+		pcall(fullScan); pcall(think)
+		local my = pulseToken
+		task.delay(2, function()                -- nothing found: tell the user where we looked
+			if S.esp and pulseToken == my and stats.tracked == 0 then
+				notify("ESP", "No players found in workspace.characters or the ragdoll folder yet.")
+			end
+		end)
 	else
 		for m in pairs(ents) do untrack(m) end
 		stats.tracked, stats.highlighted = 0, 0
