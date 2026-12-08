@@ -49,7 +49,6 @@ end
 local function main()
 
 local CONFIG = {
-	ToggleKey = Enum.KeyCode.RightShift,
 	CustomFonts = true,          -- false: use Roblox's built-in fonts instead of downloading Inter / Pinyon Script
 }
 local KEYCAP = { active = false }  -- true while a keybind button is waiting for a key
@@ -328,9 +327,7 @@ local function setShown(v)
 	end
 end
 bMin.MouseButton1Click:Connect(function() setShown(false) end)
-root:add(UIS.InputBegan:Connect(function(i)
-	if i.KeyCode == CONFIG.ToggleKey and not KEYCAP.active and not UIS:GetFocusedTextBox() then setShown(not shown) end
-end))
+-- show / hide key: bound with ContextActionService in the engine (CFG.MenuKey), as in the original script
 
 -- toasts (bottom-right of the window)
 local toastHolder = new("Frame", { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -18, 1, -18), Size = UDim2.fromOffset(300, 400),
@@ -463,10 +460,11 @@ end
 local function Slider(parent, def, value, onChange, maid)
 	local self = {}
 	local mn, mx, suffix = def[2], def[3], def[5]
+	local mult, fmt = 10 ^ (def[6] or 0), "%." .. (def[6] or 0) .. "f"     -- def[6]: decimal places
 	local T = 19
 	local row = new("Frame", { Size = UDim2.new(1, 0, 0, 60), BackgroundTransparency = 1, Parent = parent })
 	text({ Text = def[1], FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 10), Size = UDim2.new(1, -80, 0, 16), Parent = row })
-	local out = text({ Text = tostring(value) .. suffix, TextSize = 13, TextColor3 = C.g3, AnchorPoint = Vector2.new(1, 0),
+	local out = text({ Text = string.format(fmt, value) .. suffix, TextSize = 13, TextColor3 = C.g3, AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, 0, 0, 10), Size = UDim2.fromOffset(80, 16), TextXAlignment = Enum.TextXAlignment.Right, Parent = row })
 	local rng = new("TextButton", { Position = UDim2.fromOffset(0, 26), Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, Parent = row })
 	local track = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 8),
@@ -510,9 +508,9 @@ local function Slider(parent, def, value, onChange, maid)
 	pn.Changed:Connect(render); render()
 	local current = value
 	local function show(v)
-		local r = math.floor(v + 0.5)
+		local r = math.floor(v * mult + 0.5) / mult
 		if r ~= current then current = r; onChange(r) end
-		out.Text = tostring(r) .. suffix; bText.Text = out.Text
+		out.Text = string.format(fmt, r) .. suffix; bText.Text = out.Text
 		bubble.Size = UDim2.fromOffset(math.max(34, ulen(out.Text) * 6.4 + 16), 26)
 	end
 	show(value)
@@ -557,7 +555,7 @@ local function Slider(parent, def, value, onChange, maid)
 	maid:add(UIS.InputEnded:Connect(function(i)
 		if dragging and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
 			dragging = false; knobState()
-			to(math.floor(last + 0.5), 0.28)
+			to(math.floor(last * mult + 0.5) / mult, 0.28)
 		end
 	end))
 	maid:add(RunService.RenderStepped:Connect(function()
@@ -765,565 +763,1038 @@ local function Button(parent, def, order, size)
 end
 
 ------------------------------------------------------------------------------------------------ engine
-local TOGGLES, S, CFG = {}, nil, nil     -- TOGGLES: stateKey -> toggle on the open panel
+-- Ported from the original ESP Suite script. Everything except the ESP is the original code, nearly
+-- line for line (only its UI calls were swapped for this window's). ESP changes are marked "ESP:".
+local TOGGLES, S, CFG = {}, {}, nil      -- TOGGLES: key -> toggle on the open panel (to flip it from code)
 local E = {}                             -- engine functions the panels call
 do
-local Lighting          = ref(game:GetService("Lighting"))
-local CollectionService = ref(game:GetService("CollectionService"))
-local SoundService      = ref(game:GetService("SoundService"))
+local Lighting             = ref(game:GetService("Lighting"))
+local ContextActionService = ref(game:GetService("ContextActionService"))
+local CollectionService    = ref(game:GetService("CollectionService"))
+local Workspace            = workspace
+local LP                   = LocalPlayer
+local PlayerGui            = LP:WaitForChild("PlayerGui")
 
 local PRESETS = {
-	["Default"]       = { Enemy = Color3.fromRGB(255, 65, 65),  Teammate = Color3.fromRGB(60, 175, 255), Dead = Color3.fromRGB(130, 130, 130), Stroke = Color3.fromRGB(255, 255, 255) },
-	["Neon Cyber"]    = { Enemy = Color3.fromRGB(255, 0, 140),  Teammate = Color3.fromRGB(0, 255, 210),  Dead = Color3.fromRGB(110, 95, 140),  Stroke = Color3.fromRGB(255, 255, 255) },
-	["High Contrast"] = { Enemy = Color3.fromRGB(255, 230, 0),  Teammate = Color3.fromRGB(0, 140, 255),  Dead = Color3.fromRGB(160, 160, 160), Stroke = Color3.fromRGB(0, 0, 0) },
-	["Stealth"]       = { Enemy = Color3.fromRGB(195, 70, 70),  Teammate = Color3.fromRGB(75, 120, 170), Dead = Color3.fromRGB(90, 90, 95),    Stroke = Color3.fromRGB(200, 200, 210) },
+	["Default"] = {
+		Enemy    = Color3.fromRGB(255, 65, 65),
+		Teammate = Color3.fromRGB(60, 175, 255),
+		Dead     = Color3.fromRGB(130, 130, 130),
+		Stroke   = Color3.fromRGB(255, 255, 255),
+	},
+	["Neon Cyber"] = {
+		Enemy    = Color3.fromRGB(255, 0, 140),
+		Teammate = Color3.fromRGB(0, 255, 210),
+		Dead     = Color3.fromRGB(110, 95, 140),
+		Stroke   = Color3.fromRGB(255, 255, 255),
+	},
+	["High Contrast"] = {
+		Enemy    = Color3.fromRGB(255, 230, 0),
+		Teammate = Color3.fromRGB(0, 140, 255),
+		Dead     = Color3.fromRGB(160, 160, 160),
+		Stroke   = Color3.fromRGB(0, 0, 0),
+	},
+	["Stealth"] = {
+		Enemy    = Color3.fromRGB(195, 70, 70),
+		Teammate = Color3.fromRGB(75, 120, 170),
+		Dead     = Color3.fromRGB(90, 90, 95),
+		Stroke   = Color3.fromRGB(200, 200, 210),
+	},
 }
+local PRESET_ORDER = { "Default", "Neon Cyber", "High Contrast", "Stealth" }
 
-S = {
-	esp = false, showEnemies = true, showTeammates = true, showDead = true, showTags = true,
-	throughWalls = true, teamColor = false, distanceFilter = true, rangeFade = true,
-	fullbright = false, timeOverride = false, fogOverride = false, soundRings = false,
-	noSpread = false, noRecoil = false, hitmarker = true,
-}
 CFG = {
-	presetOrder = { "Default", "Neon Cyber", "High Contrast", "Stealth" },
-	preset = "Default",
-	colors = table.clone(PRESETS.Default),
-	maxDistance = 500,         -- studs
-	fillTransparency = 60,     -- percent
-	outlineTransparency = 20,  -- percent
-	fadeIn = 0.25,             -- seconds for a new highlight to fade in
-	pulseTime = 3,             -- seconds the pulse scan stays on
-	maxHighlights = 30,        -- Roblox draws at most 31 Highlights per client
-	clockTime = 14,
-	fogEnd = 2000,
-	soundRange = 250,
-	espKey = Enum.KeyCode.X,
-	aliveTag = "AliveCharacter",
-	deadTag = "DeadRagdoll",
+	ToggleKey     = Enum.KeyCode.X,
+	MenuKey       = Enum.KeyCode.RightShift,
+	ActionName    = "ToggleESP",
+	MenuAction    = "ToggleESPMenu",
+	MaxHighlights = 30,
+
+	ShowEnemies    = true,
+	ShowTeammates  = true,
+	ShowDead       = true,
+	ShowNameTags   = true,
+	SkipSelf       = true,
+	ThroughWalls   = true,
+	UseTeamColor   = false,
+
+	DistanceFilter = true,
+	RangeFade      = true,
+	MaxDistance    = 500,
+	FillAlpha      = 0.60,
+	StrokeAlpha    = 0.20,
+	FadeInTime     = 0.25,
+	FadeOutTime    = 0.20,
+	PulseDuration  = 3.0,
+
+	ActivePreset   = "Default",
+	ColorEnemy     = PRESETS["Default"].Enemy,
+	ColorTeammate  = PRESETS["Default"].Teammate,
+	ColorDead      = PRESETS["Default"].Dead,
+	ColorStroke    = PRESETS["Default"].Stroke,
+
+	TimeOverrideEnabled = false,
+	ClockTime           = 14.0,
+	FogOverrideEnabled  = false,
+	FogEnd              = 400,
+	SoundVizEnabled     = false,
+	SoundVizMaxDist     = 250,
+
+	AliveTag = "AliveCharacter",
+	DeadTag  = "DeadRagdoll",
+
+	MiscModules = {
+		{
+			Name    = "Fullbright / Ambient Boost",
+			Default = false,
+			OnToggle = function(state)
+				if state then
+					Lighting:SetAttribute("OrigAmbient", Lighting.Ambient)
+					Lighting.Ambient = Color3.fromRGB(185, 185, 185)
+				else
+					local orig = Lighting:GetAttribute("OrigAmbient")
+					if typeof(orig) == "Color3" then
+						Lighting.Ambient = orig
+					end
+				end
+			end,
+		},
+		{
+			Name    = "No Spread / Deviation",
+			Default = false,
+			OnToggle = function(state)
+				local rs = game:GetService("ReplicatedStorage")
+				local success, module = pcall(function()
+					return require(rs.module.shared_state)
+				end)
+
+				if not success or not module or not module.SHARED_STATE then
+					warn("[Custom Slot 1] Could not load SHARED_STATE")
+					return
+				end
+
+				local stats = module.SHARED_STATE
+
+				if state then
+					if stats.plr_barrel_deviation then
+						if _G.OrigBarrelDev == nil then
+							_G.OrigBarrelDev = stats.plr_barrel_deviation.value
+						end
+						stats.plr_barrel_deviation.value = 0
+					end
+
+					if stats.plr_buck_barrel_deviation then
+						if _G.OrigBuckDev == nil then
+							_G.OrigBuckDev = stats.plr_buck_barrel_deviation.value
+						end
+						stats.plr_buck_barrel_deviation.value = 0
+					end
+				else
+					if stats.plr_barrel_deviation and _G.OrigBarrelDev ~= nil then
+						stats.plr_barrel_deviation.value = _G.OrigBarrelDev
+						_G.OrigBarrelDev = nil
+					end
+
+					if stats.plr_buck_barrel_deviation and _G.OrigBuckDev ~= nil then
+						stats.plr_buck_barrel_deviation.value = _G.OrigBuckDev
+						_G.OrigBuckDev = nil
+					end
+				end
+			end,
+		},
+		{
+			Name    = "No Recoil",
+			Default = false,
+			OnToggle = function(state)
+				local rs = game:GetService("ReplicatedStorage")
+				local success, module = pcall(function()
+					return require(rs.module.shared_state)
+				end)
+
+				if not success or not module or not module.SHARED_STATE then
+					warn("[No Recoil] Could not load SHARED_STATE")
+					return
+				end
+
+				local stats = module.SHARED_STATE
+
+				if state then
+					if typeof(stats.plr_recoil) == "table" and stats.plr_recoil.value ~= nil then
+						if _G.OrigRecoil == nil then
+							_G.OrigRecoil = stats.plr_recoil.value
+						end
+						stats.plr_recoil.value = 0
+					end
+				else
+					if typeof(stats.plr_recoil) == "table" and _G.OrigRecoil ~= nil then
+						stats.plr_recoil.value = _G.OrigRecoil
+						_G.OrigRecoil = nil
+					end
+				end
+			end,
+		},
+		{
+			Name    = "Client Hitmarker",
+			Default = true,
+			OnToggle = function(state)
+				local Players = game:GetService("Players")
+				local Workspace = game:GetService("Workspace")
+				local TweenService = game:GetService("TweenService")
+				local LP = Players.LocalPlayer
+				local PlayerGui = LP:WaitForChild("PlayerGui")
+
+				local existing = PlayerGui:FindFirstChild("Hitmarker")
+				if existing then existing:Destroy() end
+				if _G.HitmarkerConns then
+					for _, c in ipairs(_G.HitmarkerConns) do
+						if c.Connected then c:Disconnect() end
+					end
+				end
+				_G.HitmarkerConns = {}
+
+				if not state then return end
+
+				local gui = Instance.new("ScreenGui")
+				gui.Name = "Hitmarker"
+				gui.ResetOnSpawn = false
+				gui.IgnoreGuiInset = true
+				gui.Parent = PlayerGui
+
+				local container = Instance.new("Frame")
+				container.Size = UDim2.fromOffset(32, 32)
+				container.Position = UDim2.fromScale(0.5, 0.5)
+				container.AnchorPoint = Vector2.new(0.5, 0.5)
+				container.BackgroundTransparency = 1
+				container.Parent = gui
+
+				local scale = Instance.new("UIScale")
+				scale.Scale = 1
+				scale.Parent = container
+
+				local sfx = Instance.new("Sound")
+				sfx.SoundId = "rbxassetid://72389531719096"
+				sfx.Volume = 0.6
+				sfx.Parent = gui
+
+				local lines = {}
+				local angles = { 45, 135, 225, 315 }
+				for _, deg in ipairs(angles) do
+					local rad = math.rad(deg)
+					local line = Instance.new("Frame")
+					line.Size = UDim2.fromOffset(10, 2)
+					line.AnchorPoint = Vector2.new(0.5, 0.5)
+					line.Position = UDim2.new(0.5, math.cos(rad) * 8, 0.5, math.sin(rad) * 8)
+					line.Rotation = deg
+					line.BackgroundColor3 = Color3.new(1, 1, 1)
+					line.BackgroundTransparency = 1
+					line.BorderSizePixel = 0
+					line.Parent = container
+					table.insert(lines, line)
+				end
+
+				local fadeTweens = {}
+				local function triggerHitmarker(isKill)
+					local color = isKill and Color3.fromRGB(255, 65, 65) or Color3.new(1, 1, 1)
+					scale.Scale = isKill and 1.35 or 1.15
+					TweenService:Create(scale, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+
+					sfx.Pitch = isKill and 0.85 or 1.05
+					sfx:Play()
+
+					for i, line in ipairs(lines) do
+						if fadeTweens[i] then fadeTweens[i]:Cancel() end
+						line.BackgroundColor3 = color
+						line.BackgroundTransparency = 0
+						local tw = TweenService:Create(line, TweenInfo.new(0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+							BackgroundTransparency = 1
+						})
+						fadeTweens[i] = tw
+						tw:Play()
+					end
+				end
+
+				local function trackCharacter(model)
+					if not model:IsA("Model") or model == LP.Character then return end
+					local hum = model:FindFirstChildOfClass("Humanoid") or model:WaitForChild("Humanoid", 3)
+					if not hum then return end
+
+					local lastHealth = hum.Health
+					table.insert(_G.HitmarkerConns, hum.HealthChanged:Connect(function(newHealth)
+						if newHealth < lastHealth and lastHealth > 0 then
+							triggerHitmarker(newHealth <= 0)
+						end
+						lastHealth = newHealth
+					end))
+				end
+
+				local charsFolder = Workspace:FindFirstChild("characters")
+				if charsFolder then
+					for _, m in ipairs(charsFolder:GetChildren()) do
+						task.spawn(trackCharacter, m)
+					end
+					table.insert(_G.HitmarkerConns, charsFolder.ChildAdded:Connect(trackCharacter))
+				end
+			end,
+		},
+	},
 }
 
-local function syncToggle(key)
-	local tg = TOGGLES[key]
-	if tg then tg.set(S[key]) end
+local hlContainer = PlayerGui:FindFirstChild("ESP_Highlights")
+if not hlContainer then
+	hlContainer = Instance.new("Folder")
+	hlContainer.Name = "ESP_Highlights"
+	hlContainer.Parent = PlayerGui
 end
 
--- ESP ------------------------------------------------------------------------------------------
--- Rewritten from the original:
---  * Roblox only draws 31 Highlights at once. Instead of first-come-first-served, every tick the
---    nearest living players get the highlights; everyone else still gets a name tag.
---  * Team / owner lookups (attribute searches, descendant scans) ran several times per player
---    every 0.4 s. They're now cached per player and refreshed once a second.
---  * The full folder rescan runs once a second; new / removed players are picked up instantly
---    by ChildAdded / ChildRemoved and CollectionService signals.
---  * Highlight objects are pooled and reused instead of destroyed and re-created.
---  * Tags show health (bar) as well as name, team and distance; dead = in the ragdoll folder,
---    tagged dead, OR a Humanoid at 0 health.
--- in PlayerGui like the original script: highlights and billboards placed in the executor's hidden UI
--- container (gethui) aren't guaranteed to render
-local espFolder = new("Folder", { Name = "Eve.ESP", Parent = LocalPlayer:WaitForChild("PlayerGui") })
-root:add(espFolder)
-local myId = tostring(LocalPlayer.UserId)
-local ID_ATTRS   = { "userid", "UserId", "user_id", "PlayerId", "OwnerId" }
+local vizFolder = Workspace:FindFirstChild("ESP_SoundViz")
+if not vizFolder then
+	vizFolder = Instance.new("Folder")
+	vizFolder.Name = "ESP_SoundViz"
+	vizFolder.Parent = Workspace
+end
+
+local enabled       = false
+local pulseToken    = 0
+local active        = {}
+local deadQueue     = {}
+local ignoreSelf    = {}
+local myUserId      = tostring(LP.UserId)
+local idAttrNames   = { "userid", "UserId", "user_id", "PlayerId" }
+
+local conns              = {}
+local function syncMasterToggleUI(state)
+	local tg = TOGGLES.esp
+	if tg then tg.set(state) end
+end
 
 local function findAttribute(model, names)
-	for _, n in ipairs(names) do
-		local v = model:GetAttribute(n)
+	for i = 1, #names do
+		local v = model:GetAttribute(names[i])
 		if v ~= nil then return v end
 	end
 	for _, ch in ipairs(model:GetChildren()) do
-		for _, n in ipairs(names) do
-			local v = ch:GetAttribute(n)
+		for i = 1, #names do
+			local v = ch:GetAttribute(names[i])
 			if v ~= nil then return v end
 		end
 	end
+	return nil
 end
-local function rootOf(model)
-	return model.PrimaryPart or model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head", true)
-		or model:FindFirstChildWhichIsA("BasePart", true)
+
+local function getModelRoot(model)
+	if not model or not model:IsA("Model") then return nil end
+	return model.PrimaryPart
+		or model:FindFirstChild("HumanoidRootPart")
+		or model:FindFirstChild("Head")
+		or model:FindFirstChildWhichIsA("BasePart")
+		or model:FindFirstChildWhichIsA("BasePart", true)       -- ESP: rigs with parts nested in sub-models
 end
-local function camPos()
-	local cam = workspace.CurrentCamera
-	if cam then return cam.CFrame.Position end
-	local c = LocalPlayer.Character
-	local r = c and rootOf(c)
-	return r and r.Position or Vector3.zero
-end
-local function ownerOf(model)
-	local p = Players:GetPlayerFromCharacter(model)
-	if p then return p end
-	local id = tonumber(findAttribute(model, ID_ATTRS))
-	if id then
-		p = Players:GetPlayerByUserId(id)
-		if p then return p end
+
+local function getCameraOrigin()
+	local cam = Workspace.CurrentCamera
+	if cam then
+		return cam.CFrame.Position
 	end
-	p = Players:FindFirstChild(model.Name)
-	if p and p:IsA("Player") then return p end
-end
-local selfCache = setmetatable({}, { __mode = "k" })
-local function isMine(model)
-	local c = LocalPlayer.Character
-	if c and (model == c or model:IsDescendantOf(c)) then return true end
-	if selfCache[model] ~= nil then return selfCache[model] end
-	local id = findAttribute(model, ID_ATTRS)
-	local mine = (id ~= nil and tostring(id) == myId) or model.Name == LocalPlayer.Name
-	selfCache[model] = mine
-	return mine
-end
--- friendly?, team colour (Roblox teams only), display name, team label.
--- Deadline draws an overhead BillboardGui inside teammates' characters and never inside enemies',
--- so a character with one is a teammate and one without is an enemy. (Eve's own tags live in
--- PlayerGui, not in the character, so they don't count.)
-local function relation(model)
-	local owner = ownerOf(model)
-	local friendly = model:FindFirstChildWhichIsA("BillboardGui", true) ~= nil
-	return friendly, owner and owner.Team and owner.TeamColor.Color or nil,
-		owner and owner.DisplayName or model.Name, friendly and "Team" or "Enemy"
+	local charRoot = LP.Character and getModelRoot(LP.Character)
+	return charRoot and charRoot.Position or Vector3.zero
 end
 
-local ents = {}                  -- model -> entity
-local hlPool = {}
-local function takeHL()
-	local h = table.remove(hlPool) or new("Highlight", { Name = "EveHL", Parent = espFolder })
-	h.FillTransparency, h.OutlineTransparency, h.Enabled = 1, 1, true
-	return h
-end
-local function giveHL(h)
-	h.Enabled = false; h.Adornee = nil
-	hlPool[#hlPool + 1] = h
+local function getDistanceToModel(model)
+	local root = getModelRoot(model)
+	if not root then return math.huge end
+	return (root.Position - getCameraOrigin()).Magnitude
 end
 
-local function makeTag(e)
-	local bb = new("BillboardGui", { Name = "EveTag", Size = UDim2.fromOffset(160, 44), StudsOffset = Vector3.new(0, 2.8, 0),
-		AlwaysOnTop = true, LightInfluence = 0, MaxDistance = math.huge, Parent = espFolder })
-	e.tagName = text({ Size = UDim2.new(1, 0, 0, 16), TextSize = 13, FontFace = F(Enum.FontWeight.SemiBold),
-		TextXAlignment = Enum.TextXAlignment.Center, TextStrokeTransparency = 0.35, Parent = bb })
-	e.tagInfo = text({ Position = UDim2.fromOffset(0, 16), Size = UDim2.new(1, 0, 0, 14), TextSize = 11, TextColor3 = Color3.fromRGB(230, 235, 245),
-		TextXAlignment = Enum.TextXAlignment.Center, TextStrokeTransparency = 0.4, Parent = bb })
-	local back = new("Frame", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 34), Size = UDim2.fromOffset(60, 4),
-		BackgroundColor3 = Color3.fromRGB(20, 20, 20), BackgroundTransparency = 0.2, Parent = bb })
-	corner(back, 99)
-	e.hpFill = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(90, 220, 110), Parent = back })
-	corner(e.hpFill, 99)
-	e.hpBack = back
-	e.tag = bb
+local function isMyModel(model)
+	if not CFG.SkipSelf then return false end
+	if ignoreSelf[model] then return true end
+
+	if LP.Character and (model == LP.Character or model:IsDescendantOf(LP.Character)) then
+		ignoreSelf[model] = true
+		return true
+	end
+
+	local uid = findAttribute(model, idAttrNames)
+	if uid ~= nil and tostring(uid) == myUserId then
+		ignoreSelf[model] = true
+		return true
+	end
+
+	return false
 end
 
-local function hideEnt(e)
-	e.shown = false
-	if e.hl then giveHL(e.hl); e.hl = nil end
-	if e.tag then e.tag.Enabled = false end
-	e.vis = 0
-end
-local function untrack(model)
-	local e = ents[model]
-	if not e then return end
-	ents[model] = nil
-	if e.hl then giveHL(e.hl) end
-	if e.tag then e.tag:Destroy() end
-end
-local function track(model, dead)
-	if not (S.esp and model:IsA("Model")) then return end
-	local e = ents[model]
-	if e then e.srcDead = e.srcDead or dead; return end
-	ents[model] = { model = model, srcDead = dead, vis = 0, relAt = -1, dist = math.huge }
+local function resolveModelOwner(model)
+	local plr = Players:GetPlayerFromCharacter(model)
+	if plr then return plr end
+
+	local uid = findAttribute(model, idAttrNames)
+	if uid ~= nil then
+		local numId = tonumber(uid)
+		if numId then
+			return Players:GetPlayerByUserId(numId)
+		end
+	end
+
+	return nil
 end
 
-local hooked = {}
-local function hookFolder(folder, dead)
-	if not folder or hooked[folder] then return end
-	hooked[folder] = true
-	root:add(folder.ChildAdded:Connect(function(m) track(m, dead) end))
-	root:add(folder.ChildRemoved:Connect(untrack))
-	root:add(folder.Destroying:Connect(function() hooked[folder] = nil end))
-end
-local function folders()
-	local alive = workspace:FindFirstChild("characters")
-	local ignore = workspace:FindFirstChild("ignore")
-	local dead = (ignore and ignore:FindFirstChild("ragdolls")) or workspace:FindFirstChild("ragdolls")
-	hookFolder(alive, false); hookFolder(dead, true)
-	return alive, dead
-end
-local function fullScan()
-	local alive, dead = folders()
-	if alive then for _, m in ipairs(alive:GetChildren()) do track(m, false) end end
-	if dead then for _, m in ipairs(dead:GetChildren()) do track(m, true) end end
-	for _, m in ipairs(CollectionService:GetTagged(CFG.aliveTag)) do track(m, false) end
-	for _, m in ipairs(CollectionService:GetTagged(CFG.deadTag)) do track(m, true) end
-end
-root:add(workspace.ChildAdded:Connect(function(c)
-	if c.Name == "characters" or c.Name == "ragdolls" or c.Name == "ignore" then task.defer(folders) end
-end))
-root:add(CollectionService:GetInstanceAddedSignal(CFG.aliveTag):Connect(function(m) track(m, false) end))
-root:add(CollectionService:GetInstanceAddedSignal(CFG.deadTag):Connect(function(m) track(m, true) end))
-root:add(CollectionService:GetInstanceRemovedSignal(CFG.aliveTag):Connect(untrack))
-root:add(CollectionService:GetInstanceRemovedSignal(CFG.deadTag):Connect(untrack))
+local function safeResolveOwner(model)
+	if resolveModelOwner then
+		local ok, res = pcall(resolveModelOwner, model)
+		if ok and res then return res end
+	end
 
-local stats = { tracked = 0, highlighted = 0 }
-local function colorOf(e)
-	if e.dead then return CFG.colors.Dead end
-	if S.teamColor and e.tcolor then return e.tcolor end
-	return e.friendly and CFG.colors.Teammate or CFG.colors.Enemy
+	local plr = Players:GetPlayerFromCharacter(model)
+	if plr then return plr end
+
+	local byName = Players:FindFirstChild(model.Name)
+	if byName and byName:IsA("Player") then return byName end
+
+	local userIdAttr = model:GetAttribute("UserId") or model:GetAttribute("OwnerId") or model:GetAttribute("PlayerId")
+	if userIdAttr then
+		return Players:GetPlayerByUserId(tonumber(userIdAttr))
+	end
+
+	return nil
 end
 
--- every 0.15 s: who to show, who gets the highlights, refresh tag text
-local function think()
-	local now, cp, list = os.clock(), camPos(), {}
-	local tracked = 0
-	for model, e in pairs(ents) do
-		if not model.Parent then
-			untrack(model)
-		elseif isMine(model) then
-			hideEnt(e)
+-- ESP: Deadline puts an overhead BillboardGui inside teammates' characters and never inside enemies',
+-- so that decides the side (the original only used it as a last resort, after team attributes that
+-- this game doesn't set reliably). Cached per model for 0.5 s: the original re-ran this, including a
+-- full GetDescendants() walk, several times per player every 0.4 s.
+local relCache = setmetatable({}, { __mode = "k" })
+local function getTeamRelation(model)
+	local c = relCache[model]
+	local now = os.clock()
+	if c and now - c.t < 0.5 then return c.friendly, c.color, c.name, c.team end
+
+	local owner = safeResolveOwner(model)
+	local displayName = (owner and owner.DisplayName) or model.Name
+	local tColor = owner and owner.Team and owner.TeamColor and owner.TeamColor.Color or nil
+	local isFriendly = false
+	for _, desc in ipairs(model:GetDescendants()) do
+		if desc:IsA("BillboardGui") and desc.Name ~= "ESP_Tag" then
+			isFriendly = true
+			break
+		end
+	end
+	local teamLabel = isFriendly and "Ally" or "Enemy"
+	relCache[model] = { t = now, friendly = isFriendly, color = tColor, name = displayName, team = teamLabel }
+	return isFriendly, tColor, displayName, teamLabel
+end
+
+local function countActive()
+	local n = 0
+	for _ in pairs(active) do
+		n += 1
+	end
+	return n
+end
+
+local function removeFromDeadQueue(model)
+	for i = #deadQueue, 1, -1 do
+		if deadQueue[i] == model then
+			table.remove(deadQueue, i)
+		end
+	end
+end
+
+local function removeESP(model)
+	local entry = active[model]
+	if not entry then return end
+
+	active[model] = nil
+	removeFromDeadQueue(model)
+
+	if entry.hl and entry.hl.Parent then
+		entry.hl:Destroy()
+	end
+	if entry.tag and entry.tag.Parent then
+		entry.tag:Destroy()
+	end
+end
+
+-- ESP: when the 30 highlights are used up, a nearer living player takes the farthest one's highlight
+-- (the original dropped any newcomer once the list was full of living players, however close).
+local function enforceHighlightBudget(incomingIsDead, incomingDist)
+	while countActive() >= CFG.MaxHighlights do
+		local oldestDead = table.remove(deadQueue, 1)
+		if oldestDead and active[oldestDead] then
+			removeESP(oldestDead)
 		else
-			tracked += 1
-			local r = rootOf(model)
-			e.dist = r and (r.Position - cp).Magnitude or math.huge
-			e.hum = model:FindFirstChildOfClass("Humanoid")
-			e.dead = e.srcDead or (e.hum ~= nil and e.hum.Health <= 0)
-			if now - e.relAt > 0.5 then        -- teammate tags can appear a moment after spawning
-				e.friendly, e.tcolor, e.name, e.team = relation(model)
-				e.relAt = now
+			if incomingIsDead then return false end
+			local far, farDist = nil, incomingDist or math.huge
+			for m, entry in pairs(active) do
+				if not entry.isDead and (entry.dist or 0) > farDist then far, farDist = m, entry.dist end
 			end
-			local show
-			if e.dead then show = S.showDead
-			elseif e.friendly then show = S.showTeammates
-			else show = S.showEnemies end
-			if show and S.distanceFilter and e.dist > CFG.maxDistance then show = false end
-			if show and r then list[#list + 1] = e else hideEnt(e) end
+			if not far then return false end
+			removeESP(far)
 		end
 	end
-	-- living players first, nearest first
-	table.sort(list, function(a, b)
-		if a.dead ~= b.dead then return not a.dead end
-		return a.dist < b.dist
+	return true
+end
+
+local function computeFillColor(model, isDead)
+	if isDead then
+		return CFG.ColorDead
+	end
+
+	local isTeammate, teamColor = getTeamRelation(model)
+	if CFG.UseTeamColor and teamColor then
+		return teamColor
+	end
+
+	return isTeammate and CFG.ColorTeammate or CFG.ColorEnemy
+end
+
+-- ESP: the tag also has a health bar
+local function createBillboardTag(model, displayName, teamName, fillColor)
+	local adorneePart = model:FindFirstChild("Head") or getModelRoot(model)
+	if not adorneePart then return nil, nil, nil end
+	local bb = Instance.new("BillboardGui")
+	bb.Name = "ESP_Tag"
+	bb.Adornee = adorneePart
+	bb.Size = UDim2.fromOffset(150, 40)
+	bb.StudsOffset = Vector3.new(0, 2.6, 0)
+	bb.AlwaysOnTop = true
+	bb.Enabled = CFG.ShowNameTags
+	bb.Parent = hlContainer
+	local nameLbl = Instance.new("TextLabel")
+	nameLbl.Size = UDim2.new(1, 0, 0, 16)
+	nameLbl.BackgroundTransparency = 1
+	nameLbl.Font = Enum.Font.GothamBold
+	nameLbl.Text = displayName
+	nameLbl.TextColor3 = fillColor
+	nameLbl.TextStrokeTransparency = 0.35
+	nameLbl.TextSize = 12
+	nameLbl.Parent = bb
+	local distLbl = Instance.new("TextLabel")
+	distLbl.Size = UDim2.new(1, 0, 0, 14)
+	distLbl.Position = UDim2.fromOffset(0, 16)
+	distLbl.BackgroundTransparency = 1
+	distLbl.Font = Enum.Font.GothamMedium
+	distLbl.Text = string.format("[%s] • 0m", teamName)
+	distLbl.TextColor3 = Color3.fromRGB(230, 235, 245)
+	distLbl.TextStrokeTransparency = 0.4
+	distLbl.TextSize = 10
+	distLbl.Parent = bb
+	local hpBack = Instance.new("Frame")
+	hpBack.AnchorPoint = Vector2.new(0.5, 0)
+	hpBack.Position = UDim2.new(0.5, 0, 0, 32)
+	hpBack.Size = UDim2.fromOffset(56, 4)
+	hpBack.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+	hpBack.BackgroundTransparency = 0.2
+	hpBack.BorderSizePixel = 0
+	hpBack.Visible = false
+	hpBack.Parent = bb
+	local hpFill = Instance.new("Frame")
+	hpFill.Size = UDim2.fromScale(1, 1)
+	hpFill.BackgroundColor3 = Color3.fromRGB(90, 220, 110)
+	hpFill.BorderSizePixel = 0
+	hpFill.Parent = hpBack
+	return bb, nameLbl, distLbl, hpBack, hpFill
+end
+
+local function shouldShowModel(model, isDead)
+	if isDead then
+		if not CFG.ShowDead then return false end
+	else
+		local isTeammate = getTeamRelation(model)
+		if isTeammate and not CFG.ShowTeammates then return false end
+		if (not isTeammate) and not CFG.ShowEnemies then return false end
+	end
+	if CFG.DistanceFilter then
+		local dist = getDistanceToModel(model)
+		if dist > CFG.MaxDistance then
+			return false
+		end
+	end
+	return true
+end
+
+local function addOrUpdateESP(model, isDead)
+	if not enabled then return end
+	if not model or not model:IsA("Model") or not model.Parent then return end
+	if isMyModel(model) then return end
+	if not shouldShowModel(model, isDead) then
+		removeESP(model)
+		return
+	end
+	local fillColor = computeFillColor(model, isDead)
+	local _, _, displayName, teamName = getTeamRelation(model)
+	if isDead then
+		teamName = "Ragdoll"
+	end
+	local existing = active[model]
+	if existing then
+		existing.isDead = isDead
+		existing.teamName = teamName
+		existing.hl.FillColor = fillColor
+		existing.hl.OutlineColor = CFG.ColorStroke
+		existing.hl.DepthMode = CFG.ThroughWalls
+			and Enum.HighlightDepthMode.AlwaysOnTop
+			or  Enum.HighlightDepthMode.Occluded
+		if existing.tag then
+			existing.tag.Enabled = CFG.ShowNameTags
+			existing.nameLbl.Text = displayName
+			existing.nameLbl.TextColor3 = fillColor
+		end
+		removeFromDeadQueue(model)
+		if isDead then
+			table.insert(deadQueue, model)
+		end
+		return
+	end
+	if not enforceHighlightBudget(isDead, getDistanceToModel(model)) then return end
+	local hl = Instance.new("Highlight")
+	hl.Name = "ESP_HL"
+	hl.Adornee = model
+	hl.FillColor = fillColor
+	hl.OutlineColor = CFG.ColorStroke
+	hl.FillTransparency = 1
+	hl.OutlineTransparency = 1
+	hl.DepthMode = CFG.ThroughWalls
+		and Enum.HighlightDepthMode.AlwaysOnTop
+		or  Enum.HighlightDepthMode.Occluded
+	hl.Parent = hlContainer
+	local bb, nameLbl, distLbl, hpBack, hpFill = createBillboardTag(model, displayName, teamName, fillColor)
+	active[model] = {
+		hl         = hl,
+		tag        = bb,
+		nameLbl    = nameLbl,
+		distLbl    = distLbl,
+		hpBack     = hpBack,
+		hpFill     = hpFill,
+		teamName   = teamName,
+		isDead     = isDead,
+		fadeFactor = 0,
+		dist       = getDistanceToModel(model),
+	}
+	if isDead then
+		table.insert(deadQueue, model)
+	end
+end
+
+local function clearAll()
+	for model in pairs(active) do
+		removeESP(model)
+	end
+	hlContainer:ClearAllChildren()
+	deadQueue = {}
+	ignoreSelf = {}
+end
+
+local hookedFolders = {}
+local function onModelAdded(model, isDead)
+	if not enabled or not model:IsA("Model") then return end
+	task.defer(function()
+		if not enabled or not model.Parent then return end
+		if isMyModel(model) then
+			removeESP(model)
+			return
+		end
+		addOrUpdateESP(model, isDead)
 	end)
-	local hlCount = 0
-	for i, e in ipairs(list) do
-		local color = colorOf(e)
-		if i <= CFG.maxHighlights then
-			if not e.hl then e.hl = takeHL(); e.hl.Adornee = e.model end
-			hlCount += 1
-			e.hl.FillColor = color
-			e.hl.OutlineColor = CFG.colors.Stroke
-			e.hl.DepthMode = S.throughWalls and Enum.HighlightDepthMode.AlwaysOnTop or Enum.HighlightDepthMode.Occluded
-		elseif e.hl then
-			giveHL(e.hl); e.hl = nil
+end
+local function onModelRemoved(model)
+	removeESP(model)
+	ignoreSelf[model] = nil
+end
+
+local function hookFolder(folder, isDead)
+	if not folder or hookedFolders[folder] then return end
+	hookedFolders[folder] = true
+	table.insert(conns, folder.ChildAdded:Connect(function(m)
+		onModelAdded(m, isDead)
+	end))
+	table.insert(conns, folder.ChildRemoved:Connect(onModelRemoved))
+	table.insert(conns, folder.Destroying:Connect(function()
+		hookedFolders[folder] = nil
+	end))
+end
+
+local function refreshFolders()
+	local aliveFolder = Workspace:FindFirstChild("characters")
+	if aliveFolder then
+		hookFolder(aliveFolder, false)
+	end
+	local ignore = Workspace:FindFirstChild("ignore")
+	local deadFolder = (ignore and ignore:FindFirstChild("ragdolls"))
+		or Workspace:FindFirstChild("ragdolls")
+	if deadFolder then
+		hookFolder(deadFolder, true)
+	end
+	return aliveFolder, deadFolder
+end
+
+table.insert(conns, Workspace.ChildAdded:Connect(function(child)
+	if child.Name == "characters" or child.Name == "ragdolls" or child.Name == "ignore" then
+		task.defer(refreshFolders)
+	end
+end))
+table.insert(conns, Workspace.DescendantAdded:Connect(function(desc)
+	if desc.Name == "ragdolls" and desc.Parent and desc.Parent.Name == "ignore" then
+		hookFolder(desc, true)
+	end
+end))
+table.insert(conns, CollectionService:GetInstanceAddedSignal(CFG.AliveTag):Connect(function(m)
+	onModelAdded(m, false)
+end))
+table.insert(conns, CollectionService:GetInstanceRemovedSignal(CFG.AliveTag):Connect(onModelRemoved))
+table.insert(conns, CollectionService:GetInstanceAddedSignal(CFG.DeadTag):Connect(function(m)
+	onModelAdded(m, true)
+end))
+table.insert(conns, CollectionService:GetInstanceRemovedSignal(CFG.DeadTag):Connect(onModelRemoved))
+
+local function scan()
+	local aliveFolder, deadFolder = refreshFolders()
+	if aliveFolder then
+		for _, m in ipairs(aliveFolder:GetChildren()) do
+			if m:IsA("Model") then
+				addOrUpdateESP(m, false)
+			end
 		end
-		if S.showTags then
-			if not e.tag then makeTag(e) end
-			e.tag.Adornee = e.model:FindFirstChild("Head") or rootOf(e.model)
-			e.tagName.Text = e.name or e.model.Name
-			e.tagName.TextColor3 = color
-			e.tagInfo.Text = ("[%s] • %dm"):format(e.dead and "Dead" or (e.team or "?"), math.floor(e.dist))
-			local hum = e.hum
-			if hum and not e.dead and hum.MaxHealth > 0 then
-				local f = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
-				e.hpBack.Visible = true
-				e.hpFill.Size = UDim2.fromScale(f, 1)
-				e.hpFill.BackgroundColor3 = Color3.fromRGB(235, 70, 60):Lerp(Color3.fromRGB(90, 220, 110), f)
+	end
+	for _, m in ipairs(CollectionService:GetTagged(CFG.AliveTag)) do
+		if m:IsA("Model") then
+			addOrUpdateESP(m, false)
+		end
+	end
+	if deadFolder then
+		for _, m in ipairs(deadFolder:GetChildren()) do
+			if m:IsA("Model") then
+				addOrUpdateESP(m, true)
+			end
+		end
+	end
+	for _, m in ipairs(CollectionService:GetTagged(CFG.DeadTag)) do
+		if m:IsA("Model") then
+			addOrUpdateESP(m, true)
+		end
+	end
+end
+
+table.insert(conns, LP:GetPropertyChangedSignal("Team"):Connect(function()
+	table.clear(relCache)
+	if enabled then
+		scan()
+	end
+end))
+
+local function setEnabled(state)
+	pulseToken += 1
+	if enabled == state then return end
+	enabled = state
+	if enabled then
+		scan()
+	else
+		clearAll()
+	end
+	if syncMasterToggleUI then
+		syncMasterToggleUI(enabled)
+	end
+end
+
+local function triggerTacticalPulse()
+	setEnabled(true)
+	local myToken = pulseToken
+	task.delay(CFG.PulseDuration, function()
+		if pulseToken == myToken and enabled then
+			setEnabled(false)
+		end
+	end)
+end
+
+local lastScanCheck = 0
+local reported = false
+local function espStep(dt)
+	if not enabled then return end
+	local camPos = getCameraOrigin()
+	local fadeSpeed = (CFG.FadeInTime > 0) and (dt / CFG.FadeInTime) or 1
+	lastScanCheck += dt
+	if lastScanCheck >= 0.4 then
+		lastScanCheck = 0
+		scan()
+	end
+	for model, entry in pairs(active) do
+		if not model or not model.Parent then
+			removeESP(model)
+		else
+			local root = getModelRoot(model)
+			local dist = root and (root.Position - camPos).Magnitude or math.huge
+			entry.dist = dist
+			if CFG.DistanceFilter and dist > CFG.MaxDistance then
+				removeESP(model)
 			else
-				e.hpBack.Visible = false
+				entry.fadeFactor = math.min(1, entry.fadeFactor + fadeSpeed)
+				local rangeMultiplier = 1
+				if CFG.DistanceFilter and CFG.RangeFade and CFG.MaxDistance > 0 then
+					local fadeStart = CFG.MaxDistance * 0.70
+					if dist > fadeStart then
+						rangeMultiplier = math.clamp(1 - ((dist - fadeStart) / (CFG.MaxDistance - fadeStart)), 0, 1)
+					end
+				end
+				local visibility = entry.fadeFactor * rangeMultiplier
+				entry.hl.FillTransparency = 1 - ((1 - CFG.FillAlpha) * visibility)
+				entry.hl.OutlineTransparency = 1 - ((1 - CFG.StrokeAlpha) * visibility)
+				if entry.tag then
+					entry.tag.Enabled = CFG.ShowNameTags and (visibility > 0.15)
+					if entry.tag.Enabled and entry.distLbl then
+						entry.distLbl.Text = string.format("[%s] • %dm", entry.teamName, math.floor(dist))
+						-- ESP: health bar (living players with a Humanoid)
+						local hum = model:FindFirstChildOfClass("Humanoid")
+						if entry.hpBack then
+							if hum and not entry.isDead and hum.MaxHealth > 0 then
+								local f = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+								entry.hpBack.Visible = true
+								entry.hpFill.Size = UDim2.fromScale(f, 1)
+								entry.hpFill.BackgroundColor3 = Color3.fromRGB(235, 70, 60):Lerp(Color3.fromRGB(90, 220, 110), f)
+							else
+								entry.hpBack.Visible = false
+							end
+						end
+					end
+				end
 			end
-		elseif e.tag then
-			e.tag.Enabled = false
 		end
-		e.shown = true
-	end
-	stats.tracked, stats.highlighted = tracked, hlCount
-end
-
--- every frame: fade in, fade out near the range limit
-local function draw(dt)
-	local step = CFG.fadeIn > 0 and dt / CFG.fadeIn or 1
-	local fill, outline = CFG.fillTransparency / 100, CFG.outlineTransparency / 100
-	for _, e in pairs(ents) do
-		if e.shown then
-			e.vis = math.min(1, e.vis + step)
-			local range = 1
-			if S.distanceFilter and S.rangeFade and CFG.maxDistance > 0 then
-				local start = CFG.maxDistance * 0.7
-				if e.dist > start then range = math.clamp(1 - (e.dist - start) / (CFG.maxDistance - start), 0, 1) end
-			end
-			local v = e.vis * range
-			if e.hl then
-				e.hl.FillTransparency = 1 - (1 - fill) * v
-				e.hl.OutlineTransparency = 1 - (1 - outline) * v
-			end
-			if e.tag then e.tag.Enabled = S.showTags and v > 0.15 end
-		end
 	end
 end
-
-local thinkAcc, scanAcc, reported = 0, 0, false
-root:add(RunService.RenderStepped:Connect(function(dt)
-	if not S.esp then return end
-	scanAcc += dt; thinkAcc += dt
-	local ok, err = true, nil
-	if scanAcc >= 1 then scanAcc = 0; ok, err = pcall(fullScan) end
-	if ok and thinkAcc >= 0.15 then thinkAcc = 0; ok, err = pcall(think) end
-	if ok then ok, err = pcall(draw, dt) end
-	if not ok and not reported then           -- say what broke once, instead of failing silently every frame
+table.insert(conns, RunService.RenderStepped:Connect(function(dt)
+	local ok, err = pcall(espStep, dt)
+	if not ok and not reported then        -- ESP: say what broke once instead of failing silently every frame
 		reported = true
 		warn("[Eve] ESP error: " .. tostring(err))
 		notify("ESP error", tostring(err))
 	end
 end))
-root:add(LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
-	for _, e in pairs(ents) do e.relAt = -1 end      -- re-check everyone's side next tick
+
+local origClockTime = Lighting.ClockTime
+local origFogEnd    = Lighting.FogEnd
+
+local function applyWorldOverrides()
+	if CFG.TimeOverrideEnabled then
+		Lighting.ClockTime = CFG.ClockTime
+	end
+	if CFG.FogOverrideEnabled then
+		Lighting.FogEnd = CFG.FogEnd
+	end
+end
+
+table.insert(conns, Lighting:GetPropertyChangedSignal("ClockTime"):Connect(function()
+	if CFG.TimeOverrideEnabled and math.abs(Lighting.ClockTime - CFG.ClockTime) > 0.05 then
+		Lighting.ClockTime = CFG.ClockTime
+	end
+end))
+table.insert(conns, Lighting:GetPropertyChangedSignal("FogEnd"):Connect(function()
+	if CFG.FogOverrideEnabled and math.abs(Lighting.FogEnd - CFG.FogEnd) > 1 then
+		Lighting.FogEnd = CFG.FogEnd
+	end
 end))
 
-local pulseToken = 0
-local function setESP(on)
-	pulseToken += 1
-	S.esp = on
-	if on then
-		pcall(fullScan); pcall(think)
-		local my = pulseToken
-		task.delay(2, function()                -- nothing found: tell the user where we looked
-			if S.esp and pulseToken == my and stats.tracked == 0 then
-				notify("ESP", "No players found in workspace.characters or the ragdoll folder yet.")
-			end
-		end)
-	else
-		for m in pairs(ents) do untrack(m) end
-		stats.tracked, stats.highlighted = 0, 0
-	end
-end
-local function pulse()
-	setESP(true); syncToggle("esp")
-	local my = pulseToken
-	task.delay(CFG.pulseTime, function()
-		if pulseToken == my and S.esp then setESP(false); syncToggle("esp") end
-	end)
-end
-local function setPreset(name)
-	local p = PRESETS[name]
-	if not p then return end
-	CFG.preset = name
-	CFG.colors = table.clone(p)
-end
-local function rescan()
-	table.clear(selfCache)
-	folders()
-	if S.esp then fullScan(); think() end
-end
-root:add(UIS.InputBegan:Connect(function(i, processed)
-	if processed or KEYCAP.active or UIS:GetFocusedTextBox() then return end
-	if i.KeyCode == CFG.espKey then setESP(not S.esp); syncToggle("esp") end
-end))
-
--- lighting --------------------------------------------------------------------------------------
--- originals are saved on the way in and restored on the way out (and when the window closes)
-local orig = {}
-local function setFullbright(on)
-	S.fullbright = on
-	if on then
-		orig.ambient = orig.ambient or Lighting.Ambient
-		orig.outdoor = orig.outdoor or Lighting.OutdoorAmbient
-		Lighting.Ambient = Color3.fromRGB(185, 185, 185)
-		Lighting.OutdoorAmbient = Color3.fromRGB(185, 185, 185)
-	elseif orig.ambient then
-		Lighting.Ambient, Lighting.OutdoorAmbient = orig.ambient, orig.outdoor
-		orig.ambient, orig.outdoor = nil, nil
-	end
-end
-local function setTimeOverride(on)
-	S.timeOverride = on
-	if on then
-		orig.clock = orig.clock or Lighting.ClockTime
-		Lighting.ClockTime = CFG.clockTime
-	elseif orig.clock then
-		Lighting.ClockTime = orig.clock; orig.clock = nil
-	end
-end
--- FogEnd alone does nothing while the map has an Atmosphere, so that's cleared too
-local function setFogOverride(on)
-	S.fogOverride = on
-	local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
-	if on then
-		orig.fogEnd = orig.fogEnd or Lighting.FogEnd
-		Lighting.FogEnd = CFG.fogEnd
-		if atmo and not orig.atmo then
-			orig.atmo = { inst = atmo, density = atmo.Density, haze = atmo.Haze }
-			atmo.Density, atmo.Haze = 0, 0
+local function spawnSoundRing(worldPos)
+	if not CFG.SoundVizEnabled then return end
+	if (worldPos - getCameraOrigin()).Magnitude > CFG.SoundVizMaxDist then return end
+	local ring = Instance.new("Part")
+	ring.Name = "SoundPing"
+	ring.Anchored = true
+	ring.CanCollide = false
+	ring.CanQuery = false
+	ring.CanTouch = false
+	ring.CastShadow = false
+	ring.Shape = Enum.PartType.Cylinder
+	ring.Material = Enum.Material.Neon
+	ring.Color = Color3.fromRGB(90, 220, 255)
+	ring.Transparency = 0.25
+	ring.Size = Vector3.new(0.15, 1.5, 1.5)
+	ring.CFrame = CFrame.new(worldPos) * CFrame.Angles(0, 0, math.rad(90))
+	ring.Parent = vizFolder
+	local expandTween = TweenService:Create(ring, TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Size = Vector3.new(0.05, 14, 14),
+		Transparency = 1,
+	})
+	expandTween.Completed:Connect(function()
+		if ring and ring.Parent then
+			ring:Destroy()
 		end
-	else
-		if orig.fogEnd then Lighting.FogEnd = orig.fogEnd; orig.fogEnd = nil end
-		if orig.atmo then
-			local a = orig.atmo
-			if a.inst.Parent then a.inst.Density, a.inst.Haze = a.density, a.haze end
-			orig.atmo = nil
+	end)
+	expandTween:Play()
+end
+
+local hookedSounds = setmetatable({}, { __mode = "k" })
+local function hookSoundInstance(inst)
+	if not inst:IsA("Sound") or hookedSounds[inst] then return end
+	hookedSounds[inst] = true
+	local function onPlayed()
+		if not CFG.SoundVizEnabled then return end
+		local p = inst.Parent
+		if p and p:IsA("BasePart") then
+			spawnSoundRing(p.Position)
+		elseif p and p:IsA("Attachment") then
+			spawnSoundRing(p.WorldPosition)
 		end
 	end
+	table.insert(conns, inst.Played:Connect(onPlayed))
+	if inst.IsPlaying then
+		onPlayed()
+	end
 end
--- the game resets lighting (round changes, zones); put the overrides straight back
-root:add(Lighting.Changed:Connect(function(prop)
-	if prop == "ClockTime" and S.timeOverride and math.abs(Lighting.ClockTime - CFG.clockTime) > 0.05 then
-		Lighting.ClockTime = CFG.clockTime
-	elseif prop == "FogEnd" and S.fogOverride and math.abs(Lighting.FogEnd - CFG.fogEnd) > 1 then
-		Lighting.FogEnd = CFG.fogEnd
-	elseif (prop == "Ambient" or prop == "OutdoorAmbient") and S.fullbright and Lighting[prop] ~= Color3.fromRGB(185, 185, 185) then
-		Lighting[prop] = Color3.fromRGB(185, 185, 185)
+
+for _, desc in ipairs(Workspace:GetDescendants()) do
+	if desc:IsA("Sound") then
+		hookSoundInstance(desc)
+	end
+end
+table.insert(conns, Workspace.DescendantAdded:Connect(function(desc)
+	if desc:IsA("Sound") then
+		hookSoundInstance(desc)
 	end
 end))
-local function setClockTime(v) CFG.clockTime = v; if S.timeOverride then Lighting.ClockTime = v end end
-local function setFogEnd(v) CFG.fogEnd = v; if S.fogOverride then Lighting.FogEnd = v end end
 
--- sound rings -----------------------------------------------------------------------------------
--- Only hooks sounds while it's on (the original hooked every sound in the game permanently).
-local vizFolder = new("Folder", { Name = "Eve.SoundViz" })
-root:add(vizFolder)
-local soundConns, hookedSounds = {}, setmetatable({}, { __mode = "k" })
-local function ring(pos)
-	if (pos - camPos()).Magnitude > CFG.soundRange then return end
-	local p = new("Part", { Name = "SoundPing", Anchored = true, CanCollide = false, CanQuery = false, CanTouch = false, CastShadow = false,
-		Shape = Enum.PartType.Cylinder, Material = Enum.Material.Neon, Color = Color3.fromRGB(90, 220, 255), Transparency = 0.25,
-		Size = Vector3.new(0.15, 1.5, 1.5), CFrame = CFrame.new(pos) * CFrame.Angles(0, 0, math.rad(90)), Parent = vizFolder })
-	local tw = tween(p, 0.65, { Size = Vector3.new(0.05, 14, 14), Transparency = 1 }, Enum.EasingStyle.Quad)
-	tw.Completed:Connect(function() p:Destroy() end)
+-- keybinds (ContextActionService, as in the original)
+local function bindActionKey(actionName, keyCode, handler)
+	ContextActionService:UnbindAction(actionName)
+	ContextActionService:BindAction(actionName, handler, false, keyCode)
 end
-local function hookSound(s)
-	if not s:IsA("Sound") or hookedSounds[s] then return end
-	local c = LocalPlayer.Character
-	if c and s:IsDescendantOf(c) then return end         -- your own footsteps / shots
-	hookedSounds[s] = true
-	soundConns[#soundConns + 1] = s.Played:Connect(function()
-		local p = s.Parent
-		if p and p:IsA("BasePart") then ring(p.Position)
-		elseif p and p:IsA("Attachment") then ring(p.WorldPosition) end
-	end)
-end
-local function setSoundRings(on)
-	S.soundRings = on
-	for _, c in ipairs(soundConns) do c:Disconnect() end
-	table.clear(soundConns); table.clear(hookedSounds)
-	if on then
-		vizFolder.Parent = workspace
-		for _, d in ipairs(workspace:GetDescendants()) do hookSound(d) end
-		soundConns[#soundConns + 1] = workspace.DescendantAdded:Connect(hookSound)
-	else
-		vizFolder:ClearAllChildren()
-		vizFolder.Parent = nil
+local function handleToggle(_, inputState, _)
+	if inputState ~= Enum.UserInputState.Begin or KEYCAP.active then
+		return Enum.ContextActionResult.Pass
 	end
+	setEnabled(not enabled)
+	return Enum.ContextActionResult.Sink
+end
+local function handleMenuToggle(_, inputState, _)
+	if inputState ~= Enum.UserInputState.Begin or KEYCAP.active then
+		return Enum.ContextActionResult.Pass
+	end
+	setShown(not shown)
+	return Enum.ContextActionResult.Sink
 end
 
--- weapon ---------------------------------------------------------------------------------------
--- Deadline keeps gun stats in ReplicatedStorage.module.shared_state; needs an executor that can require()
-local function sharedState()
-	local ok, mod = pcall(function() return require(ReplicatedStorage.module.shared_state) end)
-	if ok and type(mod) == "table" and type(mod.SHARED_STATE) == "table" then return mod.SHARED_STATE end
-	notify("Weapon", "Couldn't read the game's gun stats (shared_state).")
-end
-local gunOrig = {}
-local function zeroStat(st, key, on)
-	local s = st[key]
-	if type(s) ~= "table" or s.value == nil then return end
-	if on then
-		if gunOrig[key] == nil then gunOrig[key] = s.value end
-		s.value = 0
-	elseif gunOrig[key] ~= nil then
-		s.value = gunOrig[key]; gunOrig[key] = nil
-	end
-end
-local function setNoSpread(on)
-	S.noSpread = on
-	local st = sharedState()
-	if not st then S.noSpread = false; syncToggle("noSpread"); return end
-	zeroStat(st, "plr_barrel_deviation", on)
-	zeroStat(st, "plr_buck_barrel_deviation", on)
-end
-local function setNoRecoil(on)
-	S.noRecoil = on
-	local st = sharedState()
-	if not st then S.noRecoil = false; syncToggle("noRecoil"); return end
-	zeroStat(st, "plr_recoil", on)
-end
-
--- hitmarker -------------------------------------------------------------------------------------
-local hm = { conns = {} }
-local function hmFlash(kill)
-	if not hm.gui then return end
-	local color = kill and Color3.fromRGB(255, 65, 65) or Color3.new(1, 1, 1)
-	hm.scale.Scale = kill and 1.35 or 1.15
-	tween(hm.scale, 0.18, { Scale = 1 }, Enum.EasingStyle.Quad)
-	hm.sfx.PlaybackSpeed = kill and 0.85 or 1.05
-	hm.sfx:Play()
-	for _, line in ipairs(hm.lines) do
-		line.BackgroundColor3 = color; line.BackgroundTransparency = 0
-		tween(line, 0.28, { BackgroundTransparency = 1 }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-	end
-end
-local function hmTrack(model)
-	if not model:IsA("Model") or isMine(model) then return end
+local activeMiscCleanups = {}
+local miscState = {}
+local function runModuleCallback(mod, state)
+	miscState[mod.Name] = state
+	if type(mod.OnToggle) ~= "function" then return end
 	task.spawn(function()
-		local hum = model:FindFirstChildOfClass("Humanoid") or model:WaitForChild("Humanoid", 3)
-		if not hum or not hm.gui then return end
-		local last = hum.Health
-		hm.conns[#hm.conns + 1] = hum.HealthChanged:Connect(function(h)
-			if h < last and last > 0 then hmFlash(h <= 0) end
-			last = h
-		end)
+		local ok, err = pcall(mod.OnToggle, state)
+		if not ok then
+			warn("[ESP] Error in '" .. mod.Name .. "': " .. tostring(err))
+		end
 	end)
 end
-local function setHitmarker(on)
-	S.hitmarker = on
-	for _, c in ipairs(hm.conns) do c:Disconnect() end
-	table.clear(hm.conns)
-	if hm.gui then hm.gui:Destroy(); hm.gui = nil end
-	if hm.sfx then hm.sfx:Destroy(); hm.sfx = nil end
-	if not on then return end
-	hm.gui = new("ScreenGui", { Name = "Eve.Hitmarker", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 998, Parent = guiParent })
-	local box = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(32, 32),
-		BackgroundTransparency = 1, Parent = hm.gui })
-	hm.scale = new("UIScale", { Parent = box })
-	hm.sfx = new("Sound", { SoundId = "rbxassetid://72389531719096", Volume = 0.6, Parent = SoundService })
-	hm.lines = {}
-	for _, deg in ipairs({ 45, 135, 225, 315 }) do
-		local rad = math.rad(deg)
-		hm.lines[#hm.lines + 1] = new("Frame", { Size = UDim2.fromOffset(10, 2), AnchorPoint = Vector2.new(0.5, 0.5),
-			Position = UDim2.new(0.5, math.cos(rad) * 8, 0.5, math.sin(rad) * 8), Rotation = deg,
-			BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 1, Parent = box })
+for _, mod in ipairs(CFG.MiscModules) do
+	miscState[mod.Name] = mod.Default == true
+	if mod.Default == true then
+		runModuleCallback(mod, true)
 	end
-	local chars = workspace:FindFirstChild("characters")
-	if chars then
-		for _, m in ipairs(chars:GetChildren()) do hmTrack(m) end
-		hm.conns[#hm.conns + 1] = chars.ChildAdded:Connect(hmTrack)
-	end
+	table.insert(activeMiscCleanups, function()
+		runModuleCallback(mod, false)
+	end)
 end
-if S.hitmarker then task.spawn(setHitmarker, true) end
 
--- closing the window turns everything off and restores the game
+refreshFolders()
+bindActionKey(CFG.ActionName, CFG.ToggleKey, handleToggle)
+bindActionKey(CFG.MenuAction, CFG.MenuKey, handleMenuToggle)
+
+-- closing the window (the original did this on script.Destroying)
 root:add(function()
-	pcall(setESP, false)
-	pcall(setFullbright, false)
-	pcall(setTimeOverride, false)
-	pcall(setFogOverride, false)
-	pcall(setSoundRings, false)
-	pcall(setHitmarker, false)
-	if next(gunOrig) then
-		pcall(function()
-			local st = require(ReplicatedStorage.module.shared_state).SHARED_STATE
-			for key in pairs(gunOrig) do zeroStat(st, key, false) end
-		end)
+	ContextActionService:UnbindAction(CFG.ActionName)
+	ContextActionService:UnbindAction(CFG.MenuAction)
+	if CFG.TimeOverrideEnabled then Lighting.ClockTime = origClockTime end
+	if CFG.FogOverrideEnabled then Lighting.FogEnd = origFogEnd end
+	for _, cleanupFn in ipairs(activeMiscCleanups) do
+		pcall(cleanupFn)
 	end
-	for k in pairs(S) do S[k] = false end
+	for _, c in ipairs(conns) do
+		if c.Connected then
+			c:Disconnect()
+		end
+	end
+	clearAll()
+	if hlContainer then hlContainer:Destroy() end
+	if vizFolder then vizFolder:Destroy() end
 end)
 
-E.setESP = function(v) setESP(v) end
-E.pulse = pulse
-E.setPreset = setPreset
-E.rescan = rescan
-E.stats = stats
-E.setFullbright = setFullbright
-E.setTimeOverride = setTimeOverride
-E.setFogOverride = setFogOverride
-E.setClockTime = setClockTime
-E.setFogEnd = setFogEnd
-E.setSoundRings = setSoundRings
-E.setNoSpread = setNoSpread
-E.setNoRecoil = setNoRecoil
-E.setHitmarker = setHitmarker
+-- what the panels call (each is the body of the matching original UI callback)
+CFG.PresetOrder = PRESET_ORDER
+E.isEnabled = function() return enabled end
+E.count = countActive
+E.setEnabled = setEnabled
+E.pulse = triggerTacticalPulse
+E.setShowNameTags = function(state)
+	CFG.ShowNameTags = state
+	for _, entry in pairs(active) do
+		if entry.tag then
+			entry.tag.Enabled = state
+		end
+	end
+end
+E.setFilter = function(key, state)       -- ShowEnemies / ShowTeammates / ShowDead / ThroughWalls / DistanceFilter / UseTeamColor
+	CFG[key] = state
+	if enabled then scan() end
+end
+E.setMaxDistance = function(val)
+	CFG.MaxDistance = val
+	if enabled then scan() end
+end
+E.setPreset = function(presetName)
+	local p = PRESETS[presetName]
+	if p then
+		CFG.ActivePreset = presetName
+		CFG.ColorEnemy = p.Enemy
+		CFG.ColorTeammate = p.Teammate
+		CFG.ColorDead = p.Dead
+		CFG.ColorStroke = p.Stroke
+		if enabled then scan() end
+	end
+end
+E.setTimeOverride = function(state)
+	CFG.TimeOverrideEnabled = state
+	if state then
+		origClockTime = Lighting.ClockTime
+		applyWorldOverrides()
+	else
+		Lighting.ClockTime = origClockTime
+	end
+end
+E.setClockTime = function(val)
+	CFG.ClockTime = val
+	applyWorldOverrides()
+end
+E.setFogOverride = function(state)
+	CFG.FogOverrideEnabled = state
+	if state then
+		origFogEnd = Lighting.FogEnd
+		applyWorldOverrides()
+	else
+		Lighting.FogEnd = origFogEnd
+	end
+end
+E.setFogEnd = function(val)
+	CFG.FogEnd = val
+	applyWorldOverrides()
+end
+E.setSoundViz = function(state)
+	CFG.SoundVizEnabled = state
+	if not state then
+		vizFolder:ClearAllChildren()
+	end
+end
+E.setToggleKey = function(newKey)
+	CFG.ToggleKey = newKey
+	bindActionKey(CFG.ActionName, newKey, handleToggle)
+end
+E.setMenuKey = function(newKey)
+	CFG.MenuKey = newKey
+	bindActionKey(CFG.MenuAction, newKey, handleMenuToggle)
+end
+E.rescan = function()
+	refreshFolders()
+	if enabled then scan() end
+end
+E.miscModules = CFG.MiscModules
+E.miscState = miscState
+E.setMisc = runModuleCallback
 end
 
 ------------------------------------------------------------------------------------------------ panel
@@ -1387,7 +1858,9 @@ local function SubLabel(card, order, txt)
 end
 
 ------------------------------------------------------------------------------------------------ tab contents
--- keybind row: click, then press a key (Escape cancels)
+-- Same tabs, sections and controls as the original ESP Suite panel.
+
+-- keybind row: click, then press a key (Escape cancels) - like the original's AddKeybind
 local function KeyRow(card, order, first, label, desc, get, set)
 	local r = Row(card, 52, order, first)
 	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 9), Size = UDim2.new(1, -150, 0, 18), Parent = r })
@@ -1401,14 +1874,14 @@ local function KeyRow(card, order, first, label, desc, get, set)
 	local conn
 	local function stop()
 		if conn then conn:Disconnect(); conn = nil end
-		task.defer(function() KEYCAP.active = false end)   -- the press that set the key mustn't also trigger it
+		task.defer(function() KEYCAP.active = false end)   -- the press that sets the key mustn't also trigger it
 	end
 	b.MouseEnter:Connect(function() if not conn then tween(bs, 0.2, { Color = C.g1 }) end end)
 	b.MouseLeave:Connect(function() if not conn then tween(bs, 0.2, { Color = C.line2 }) end end)
 	b.MouseButton1Click:Connect(function()
 		if conn then return end
 		KEYCAP.active = true
-		b.Text = "Press a key…"; tween(bs, 0.2, { Color = C.g3 })
+		b.Text = "[ Press Key ]"; tween(bs, 0.2, { Color = C.g3 })
 		conn = UIS.InputBegan:Connect(function(i)
 			if i.UserInputType ~= Enum.UserInputType.Keyboard then return end
 			stop()
@@ -1418,91 +1891,78 @@ local function KeyRow(card, order, first, label, desc, get, set)
 	end)
 	panelMaid:add(function() if conn then stop() end end)
 end
+local function CfgToggle(card, order, first, label, desc, key)
+	return ToggleRow(card, order, first, label, desc, CFG[key], function(v) E.setFilter(key, v) end)
+end
 
 local function buildVisuals(cols)
-	local esp = Card(cols[1], "ESP", 1)
-	StateToggle(esp, 1, true, "Enable ESP", "Highlight players through the map (" .. CFG.espKey.Name .. ")", "esp", E.setESP)
-	StateToggle(esp, 2, false, "Name tags", "Name, team, distance and health bar", "showTags")
-	StateToggle(esp, 3, false, "Through walls", "Off: only highlight what you can see", "throughWalls")
-	ButtonRow(esp, 4, { { "Pulse scan (" .. CFG.pulseTime .. " s)", "scan", true, E.pulse } })
+	local vc = Card(cols[1], "Vision Controls", 1)
+	ToggleRow(vc, 1, true, "Enable Vision", "Highlight players (" .. CFG.ToggleKey.Name .. ")", E.isEnabled(), E.setEnabled, "esp")
+	ButtonRow(vc, 2, { { "Tactical Pulse (" .. CFG.PulseDuration .. "s Scan)", "scan", true, E.pulse } })
+	ToggleRow(vc, 3, false, "Overhead Name & Distance", "Name, side, distance and health", CFG.ShowNameTags, E.setShowNameTags)
 
-	local who = Card(cols[1], "Show", 2)
-	StateToggle(who, 1, true, "Enemies", "Players on the other side", "showEnemies")
-	StateToggle(who, 2, false, "Teammates", "Players on your side", "showTeammates")
-	StateToggle(who, 3, false, "Ragdolls", "Downed and dead players", "showDead")
+	local tf = Card(cols[1], "Target Filters", 2)
+	CfgToggle(tf, 1, true, "Show Enemies", "Players without a team tag", "ShowEnemies")
+	CfgToggle(tf, 2, false, "Show Teammates", "Players with the game's team tag over them", "ShowTeammates")
+	CfgToggle(tf, 3, false, "Show Ragdolls", "Dead bodies", "ShowDead")
+	CfgToggle(tf, 4, false, "Through Walls", "Off: only highlight what you can see", "ThroughWalls")
 
 	local st = Card(cols[1], "Status", 3)
-	local function statRow(label, order, first)
-		local r = Row(st, 40, order, first)
-		text({ Text = label, TextColor3 = C.g3, Size = UDim2.new(1, -120, 1, 0), Parent = r })
-		return text({ Text = "", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 120, 1, 0),
-			TextXAlignment = Enum.TextXAlignment.Right, Parent = r })
-	end
-	local tracked = statRow("Players tracked", 1, true)
-	local lit = statRow("Highlighted", 2)
+	local r = Row(st, 40, 1, true)
+	text({ Text = "Highlighted", TextColor3 = C.g3, Size = UDim2.new(1, -120, 1, 0), Parent = r })
+	local count = text({ Text = "", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 120, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Right, Parent = r })
 	local acc = 1
 	panelMaid:add(RunService.Heartbeat:Connect(function(dt)
 		acc += dt
 		if acc < 0.3 then return end
 		acc = 0
-		tracked.Text = S.esp and tostring(E.stats.tracked) or "ESP off"
-		lit.Text = S.esp and (E.stats.highlighted .. " / " .. CFG.maxHighlights) or "-"
+		count.Text = E.isEnabled() and (E.count() .. " / " .. CFG.MaxHighlights) or "Vision off"
 	end))
 
-	local rg = Card(cols[2], "Range", 1)
-	StateToggle(rg, 1, true, "Max distance", "Ignore players further than this", "distanceFilter")
-	SliderRow(rg, 2, false, { "Distance", 50, 1500, CFG.maxDistance, " studs" }, CFG.maxDistance, function(v) CFG.maxDistance = v end)
-	StateToggle(rg, 3, false, "Fade near the limit", "Highlights fade out over the last 30%", "rangeFade")
-
-	local sty = Card(cols[2], "Style", 2)
-	DropRow(sty, 1, true, "Colours", CFG.presetOrder, CFG.preset, E.setPreset)
-	StateToggle(sty, 2, false, "Use team colours", "Colour by the game's team colour when it has teams", "teamColor")
-	SliderRow(sty, 3, false, { "Fill transparency", 0, 100, CFG.fillTransparency, "%" }, CFG.fillTransparency,
-		function(v) CFG.fillTransparency = v end)
-	SliderRow(sty, 4, false, { "Outline transparency", 0, 100, CFG.outlineTransparency, "%" }, CFG.outlineTransparency,
-		function(v) CFG.outlineTransparency = v end)
+	local ds = Card(cols[2], "Distance & Style", 1)
+	CfgToggle(ds, 1, true, "Enable Max Distance Filter", "Ignore players further than the distance below", "DistanceFilter")
+	ToggleRow(ds, 2, false, "Smooth Range Fade", "Fade out over the last 30% of the range", CFG.RangeFade, function(v) CFG.RangeFade = v end)
+	SliderRow(ds, 3, false, { "Max Distance (Studs)", 50, 1500, CFG.MaxDistance, "", 0 }, CFG.MaxDistance, E.setMaxDistance)
+	DropRow(ds, 4, false, "Color Preset", CFG.PresetOrder, CFG.ActivePreset, E.setPreset)
+	CfgToggle(ds, 5, false, "Use Roblox TeamColor", "Colour by the player's Roblox team colour", "UseTeamColor")
+	SliderRow(ds, 6, false, { "Fill Transparency", 0, 1, CFG.FillAlpha, "", 2 }, CFG.FillAlpha, function(v) CFG.FillAlpha = v end)
+	SliderRow(ds, 7, false, { "Outline Transparency", 0, 1, CFG.StrokeAlpha, "", 2 }, CFG.StrokeAlpha, function(v) CFG.StrokeAlpha = v end)
 end
 
 local function buildWorld(cols)
-	local li = Card(cols[1], "Lighting", 1)
-	StateToggle(li, 1, true, "Fullbright", "Brighten shadows and dark rooms", "fullbright", E.setFullbright)
-	StateToggle(li, 2, false, "Time of day", "Lock the clock to the time below", "timeOverride", E.setTimeOverride)
-	SliderRow(li, 3, false, { "Clock time", 0, 24, CFG.clockTime, ":00" }, CFG.clockTime, E.setClockTime)
-	StateToggle(li, 4, false, "Remove fog", "Push fog back and clear the atmosphere haze", "fogOverride", E.setFogOverride)
-	SliderRow(li, 5, false, { "Fog distance", 50, 5000, CFG.fogEnd, " studs" }, CFG.fogEnd, E.setFogEnd)
+	local tod = Card(cols[1], "Time of Day Override", 1)
+	ToggleRow(tod, 1, true, "Enable Time Override", "Lock the clock to the time below", CFG.TimeOverrideEnabled, E.setTimeOverride)
+	SliderRow(tod, 2, false, { "Clock Time (0 - 24h)", 0, 24, CFG.ClockTime, "", 1 }, CFG.ClockTime, E.setClockTime)
 
-	local snd = Card(cols[2], "Sound", 1)
-	StateToggle(snd, 1, true, "Sound rings", "Show a ring wherever a sound plays (steps, shots)", "soundRings", E.setSoundRings)
-	SliderRow(snd, 2, false, { "Ring range", 50, 600, CFG.soundRange, " studs" }, CFG.soundRange, function(v) CFG.soundRange = v end)
+	local fog = Card(cols[1], "Fog Override", 2)
+	ToggleRow(fog, 1, true, "Enable Fog Override", "Set the fog distance below", CFG.FogOverrideEnabled, E.setFogOverride)
+	SliderRow(fog, 2, false, { "Fog End Distance", 50, 5000, CFG.FogEnd, "", 0 }, CFG.FogEnd, E.setFogEnd)
+
+	local au = Card(cols[2], "Audio Diagnostics", 1)
+	ToggleRow(au, 1, true, "3D Sound & Footstep Rings", "A ring wherever a sound plays", CFG.SoundVizEnabled, E.setSoundViz)
+	SliderRow(au, 2, false, { "Sound Ring Range", 50, 600, CFG.SoundVizMaxDist, "", 0 }, CFG.SoundVizMaxDist, function(v) CFG.SoundVizMaxDist = v end)
 end
 
-local function buildCombat(cols)
-	local wp = Card(cols[1], "Weapon", 1)
-	StateToggle(wp, 1, true, "No spread", "Zero barrel deviation (rifles and shotguns)", "noSpread", E.setNoSpread)
-	StateToggle(wp, 2, false, "No recoil", "Zero weapon recoil", "noRecoil", E.setNoRecoil)
-	SubLabel(wp, 3, "Edits the game's gun stats module, so your executor needs require().")
+local function buildMisc(cols)
+	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 1)
+	KeyRow(kb, 1, true, "Toggle Vision Key", "Turns Vision on and off", function() return CFG.ToggleKey end, E.setToggleKey)
+	KeyRow(kb, 2, false, "Hide / Show Menu Key", "Hides this window", function() return CFG.MenuKey end, E.setMenuKey)
 
-	local fb = Card(cols[2], "Feedback", 1)
-	StateToggle(fb, 1, true, "Hitmarker", "Cross and sound when a player takes damage", "hitmarker", E.setHitmarker)
-end
+	local qa = Card(cols[1], "Quick Actions", 2)
+	ButtonRow(qa, 1, { { "Force Rescan Folders", "rotate-ccw", false, E.rescan } })
 
-local function buildSettings(cols)
-	local kb = Card(cols[1], "Keybinds", 1)
-	KeyRow(kb, 1, true, "Toggle ESP", "Turns the ESP on and off", function() return CFG.espKey end, function(k) CFG.espKey = k end)
-	KeyRow(kb, 2, false, "Show / hide window", "Hides this window", function() return CONFIG.ToggleKey end, function(k) CONFIG.ToggleKey = k end)
-
-	local lim = Card(cols[2], "ESP", 1)
-	SliderRow(lim, 1, true, { "Max highlights", 1, 31, CFG.maxHighlights, "" }, CFG.maxHighlights, function(v) CFG.maxHighlights = v end)
-	SubLabel(lim, 2, "Roblox draws at most 31 highlights. The nearest players get them; everyone else still gets a name tag.")
-	ButtonRow(lim, 3, { { "Rescan players", "rotate-ccw", false, E.rescan } })
+	local mm = Card(cols[2], "Custom Misc Modules", 1)
+	for i, mod in ipairs(E.miscModules) do
+		ToggleRow(mm, i, i == 1, mod.Name, mod.Desc or "", E.miscState[mod.Name], function(v) E.setMisc(mod, v) end)
+	end
 end
 
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
-	{ id = "visuals", icon = "scan", name = "Visuals", desc = "Player ESP: highlights, name tags, health and distance.", build = buildVisuals },
-	{ id = "world", icon = "monitor", name = "World", desc = "Lighting, fog and sound.", build = buildWorld },
-	{ id = "combat", icon = "shield", name = "Combat", desc = "Weapon tweaks and hit feedback.", build = buildCombat },
-	{ id = "settings", icon = "keyboard", name = "Settings", desc = "Keybinds and ESP limits.", build = buildSettings },
+	{ id = "visuals", icon = "scan", name = "Visuals", desc = "Vision controls, target filters, distance and style.", build = buildVisuals },
+	{ id = "world", icon = "monitor", name = "World", desc = "Time of day, fog and sound rings.", build = buildWorld },
+	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, quick actions and misc modules.", build = buildMisc },
 }
 
 local function buildPanel(t)
