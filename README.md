@@ -15,7 +15,7 @@ The loader checks which game you're in (`game.GameId`, falling back to `game.Pla
 | Name | Game | What it is |
 |------|------|------------|
 | [`adam`](adam/) | Legends Of Speed (GameId 1119466531) | Hub UI: auto orbs / gems / rebirth, races, hoops, chests, crystals, pets & trails, teleports, ESP, movement |
-| [`eve`](eve/) | Deadline (GameId 4283416256) | ESP Suite port: ESP (team by teammate tags, health bars), time & fog override, sound rings, fullbright, no spread / recoil, hitmarker |
+| [`eve`](eve/) | Deadline (GameId 4283416256) | ESP Suite port: ESP of living players (teams from the on-screen name tags, health bars), time & fog override, sound rings, fullbright, no spread / recoil, hitmarker |
 
 ## Layout
 

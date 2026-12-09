@@ -1426,6 +1426,12 @@ end
 local function addOrUpdateESP(model, isDead)
 	if not enabled then return end
 	if not model or not model:IsA("Model") or not model.Parent then return end
+	-- ESP: no ragdolls or dead players at all
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if isDead or (hum and hum.Health <= 0) then
+		removeESP(model)
+		return
+	end
 	if isMyModel(model) then return end
 	if not shouldShowModel(model, isDead) then
 		removeESP(model)
@@ -1532,9 +1538,7 @@ local function refreshFolders()
 	local ignore = Workspace:FindFirstChild("ignore")
 	local deadFolder = (ignore and ignore:FindFirstChild("ragdolls"))
 		or Workspace:FindFirstChild("ragdolls")
-	if deadFolder then
-		hookFolder(deadFolder, true)
-	end
+	-- ESP: ragdolls are never shown, so the ragdoll folder isn't hooked
 	return aliveFolder, deadFolder
 end
 
@@ -1543,22 +1547,14 @@ table.insert(conns, Workspace.ChildAdded:Connect(function(child)
 		task.defer(refreshFolders)
 	end
 end))
-table.insert(conns, Workspace.DescendantAdded:Connect(function(desc)
-	if desc.Name == "ragdolls" and desc.Parent and desc.Parent.Name == "ignore" then
-		hookFolder(desc, true)
-	end
-end))
 table.insert(conns, CollectionService:GetInstanceAddedSignal(CFG.AliveTag):Connect(function(m)
 	onModelAdded(m, false)
 end))
 table.insert(conns, CollectionService:GetInstanceRemovedSignal(CFG.AliveTag):Connect(onModelRemoved))
-table.insert(conns, CollectionService:GetInstanceAddedSignal(CFG.DeadTag):Connect(function(m)
-	onModelAdded(m, true)
-end))
 table.insert(conns, CollectionService:GetInstanceRemovedSignal(CFG.DeadTag):Connect(onModelRemoved))
 
 local function scan()
-	local aliveFolder, deadFolder = refreshFolders()
+	local aliveFolder = refreshFolders()
 	if aliveFolder then
 		for _, m in ipairs(aliveFolder:GetChildren()) do
 			if m:IsA("Model") then
@@ -1569,18 +1565,6 @@ local function scan()
 	for _, m in ipairs(CollectionService:GetTagged(CFG.AliveTag)) do
 		if m:IsA("Model") then
 			addOrUpdateESP(m, false)
-		end
-	end
-	if deadFolder then
-		for _, m in ipairs(deadFolder:GetChildren()) do
-			if m:IsA("Model") then
-				addOrUpdateESP(m, true)
-			end
-		end
-	end
-	for _, m in ipairs(CollectionService:GetTagged(CFG.DeadTag)) do
-		if m:IsA("Model") then
-			addOrUpdateESP(m, true)
 		end
 	end
 end
@@ -1628,7 +1612,8 @@ local function espStep(dt)
 		scan()
 	end
 	for model, entry in pairs(active) do
-		if not model or not model.Parent then
+		local hum = model and model.Parent and model:FindFirstChildOfClass("Humanoid")
+		if not model or not model.Parent or (hum and hum.Health <= 0) then   -- ESP: died since the last scan
 			removeESP(model)
 		else
 			local root = getModelRoot(model)
@@ -2132,8 +2117,7 @@ local function buildVisuals(cols)
 	local tf = Card(cols[1], "Target Filters", 2)
 	CfgToggle(tf, 1, true, "Show Enemies", "Players without a team tag", "ShowEnemies")
 	CfgToggle(tf, 2, false, "Show Teammates", "Players with the game's team tag over them", "ShowTeammates")
-	CfgToggle(tf, 3, false, "Show Ragdolls", "Dead bodies", "ShowDead")
-	CfgToggle(tf, 4, false, "Through Walls", "Off: only highlight what you can see", "ThroughWalls")
+	CfgToggle(tf, 3, false, "Through Walls", "Off: only highlight what you can see", "ThroughWalls")
 
 	local st = Card(cols[1], "Status", 3)
 	local r = Row(st, 40, 1, true)

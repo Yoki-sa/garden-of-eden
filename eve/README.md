@@ -10,12 +10,12 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-ede
 
 A port of the original ESP Suite script onto the Garden of Eden UI. World, Misc and keybinds are the original code; the ESP is the original with these changes:
 
-- Teammates are players with the game's overhead BillboardGui in their character; everyone else is an enemy.
+- Teammates are found from the game's on-screen name tags (each tag is matched to the rig under it); everyone else is an enemy. Ragdolls and dead players are never shown.
 - Team lookups are cached for 0.5 s instead of re-run (with a full descendant walk) several times per player every 0.4 s.
 - When all 30 highlights are taken, a nearer living player takes the farthest one's highlight.
 - Name tags show a health bar; character parts nested inside the rig are found.
 - An ESP error is shown once in a toast instead of failing silently.
 
-Tabs match the original: **Visuals** (Vision Controls, Target Filters, Distance & Style), **World** (Time of Day, Fog, Audio Diagnostics), **Misc** (Keybinds, Quick Actions, Custom Misc Modules: Fullbright, No Spread, No Recoil, Client Hitmarker).
+Tabs match the original: **Visuals** (Vision Controls, Target Filters: enemies, teammates, through walls; Distance & Style), **World** (Time of Day, Fog, Audio Diagnostics), **Misc** (Keybinds, Quick Actions, Custom Misc Modules: Fullbright, No Spread, No Recoil, Client Hitmarker).
 
 Uses `shared/assets/glow.png` and icons from `shared/assets/icons/`.
