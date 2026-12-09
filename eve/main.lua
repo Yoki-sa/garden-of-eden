@@ -1179,14 +1179,17 @@ end
 -- ESP: teams come from Deadline itself. Its client keeps a controller table per rig in script memory:
 -- humanoid_root_part identifies the rig and is_player_friendly is true for your team; another table
 -- pairs ingame_id (the rig's number) with its Player.
---  * One full getgc() pass finds them, plus the "registry" tables that hold all of them.
---  * After that, new rigs are picked up by re-reading just those registries (cheap). A full getgc pass
---    (which can hitch) only runs again if a rig stays unknown, and at most every 15 s.
+--  * Fast path: every rig has its own network channel (ReplicatedStorage.actions.replication_streams.<rig
+--    number>). The game's handler for it is read with getconnections + debug.getupvalues to reach that
+--    rig's controller directly - no memory scan, right when the rig appears.
+--  * Fallback: a getgc() pass, at most every 5 s and only while some rig is still unknown.
 --  * is_player_friendly is read live from the controller, so team scrambles show up straight away.
 local rigCtl = setmetatable({}, { __mode = "k" })       -- rig model -> controller table
 local rigOwner = {}                                       -- rig number (string) -> Player
-local ctlRegistry, ownerRegistry
+local memAvailable = getgc ~= nil or (getconnections ~= nil and debug ~= nil and debug.getupvalues ~= nil)
 local gcBusy, gcLastFull, gcWanted = false, -100, true
+local fastWorks                                           -- nil until known; printed once
+local function isController(t) return type(t) == "table" and rawget(t, "is_player_friendly") ~= nil end
 local function adoptController(t, chars)
 	local root = rawget(t, "humanoid_root_part")
 	if typeof(root) == "Instance" then
@@ -1198,75 +1201,104 @@ local function adoptOwner(t)
 	local id, plr = rawget(t, "ingame_id"), rawget(t, "player")
 	if id ~= nil and typeof(plr) == "Instance" then rigOwner[tostring(id)] = plr end
 end
-local function readRegistries(chars)
-	local found = 0
-	if ctlRegistry then
-		for _, v in next, ctlRegistry do
-			if type(v) == "table" and rawget(v, "is_player_friendly") ~= nil then adoptController(v, chars); found += 1 end
-		end
-		if found == 0 then ctlRegistry = nil end            -- the game replaced it; find it again
+
+-- fast path ----------------------------------------------------------------------------------------
+local streamsFolder
+local function streamOf(model)
+	if not (streamsFolder and streamsFolder.Parent) then
+		local actions = ReplicatedStorage:FindFirstChild("actions")
+		streamsFolder = actions and actions:FindFirstChild("replication_streams")
 	end
-	if ownerRegistry then
-		local n = 0
-		for _, v in next, ownerRegistry do
-			if type(v) == "table" and rawget(v, "ingame_id") ~= nil then adoptOwner(v); n += 1 end
-		end
-		if n == 0 then ownerRegistry = nil end
-	end
-	return found > 0
+	return streamsFolder and streamsFolder:FindFirstChild(model.Name)
 end
+-- look through a function's upvalues (and one level into the tables / functions they hold)
+local function controllerIn(fn, depth, seen)
+	if depth > 2 or seen[fn] then return nil end
+	seen[fn] = true
+	local ok, ups = pcall(debug.getupvalues, fn)
+	if not ok or type(ups) ~= "table" then return nil end
+	for _, v in pairs(ups) do
+		if type(v) == "table" then
+			if isController(v) then return v end
+			if rawget(v, "ingame_id") ~= nil then adoptOwner(v) end
+			if not seen[v] then
+				seen[v] = true
+				local c = 0
+				for _, w in next, v do
+					c += 1
+					if c > 64 then break end
+					if isController(w) then return w end
+					if type(w) == "table" and rawget(w, "ingame_id") ~= nil then adoptOwner(w) end
+				end
+			end
+		elseif type(v) == "function" then
+			local r = controllerIn(v, depth + 1, seen)
+			if r then return r end
+		end
+	end
+	return nil
+end
+local nextTry = setmetatable({}, { __mode = "k" })       -- rig -> time of the next fast-path attempt
+local function fastLookup(model)
+	if not (getconnections and debug and debug.getupvalues) then return nil end
+	local now = os.clock()
+	if now < (nextTry[model] or 0) then return nil end
+	nextTry[model] = now + 1
+	local remote = streamOf(model)
+	if not remote then return nil end
+	local ok, list = pcall(getconnections, remote.OnClientEvent)
+	if not ok or type(list) ~= "table" then return nil end
+	for _, c in ipairs(list) do
+		local fn = c.Function
+		if type(fn) == "function" then
+			local t = controllerIn(fn, 0, {})
+			if t then return t end
+		end
+	end
+	return nil
+end
+
+-- fallback: one getgc pass ---------------------------------------------------------------------------
 local function fullMemoryScan(chars)
 	local ok, objs = pcall(getgc, true)
 	if not ok then return end
-	local bestCtl, bestCtlN, bestOwn, bestOwnN = nil, 1, nil, 1
 	for i, t in ipairs(objs) do
 		if type(t) == "table" then
-			if rawget(t, "is_player_friendly") ~= nil then
-				adoptController(t, chars)
-			elseif rawget(t, "ingame_id") ~= nil then
-				adoptOwner(t)
-			else
-				-- does this table hold controllers / owner records? (look at its first 32 entries)
-				local nc, no, c = 0, 0, 0
-				for _, v in next, t do
-					c += 1
-					if c > 32 then break end
-					if type(v) == "table" then
-						if rawget(v, "is_player_friendly") ~= nil then nc += 1
-						elseif rawget(v, "ingame_id") ~= nil then no += 1 end
-					end
-				end
-				if nc > bestCtlN then bestCtl, bestCtlN = t, nc end
-				if no > bestOwnN then bestOwn, bestOwnN = t, no end
-			end
+			if rawget(t, "is_player_friendly") ~= nil then adoptController(t, chars)
+			elseif rawget(t, "ingame_id") ~= nil then adoptOwner(t) end
 		end
-		if i % 6000 == 0 then task.wait() end               -- spread the walk over frames
+		if i % 8000 == 0 then task.wait() end               -- spread the walk over frames
 	end
-	ctlRegistry = bestCtl or ctlRegistry
-	ownerRegistry = bestOwn or ownerRegistry
 	gcLastFull = os.clock()
 end
 task.spawn(function()
 	while hlContainer.Parent do
-		if enabled and gcWanted and not gcBusy and getgc then
+		if enabled and gcWanted and not gcBusy and getgc and os.clock() - gcLastFull > 5 then
 			gcBusy, gcWanted = true, false
 			local chars = Workspace:FindFirstChild("characters")
 			if chars then
-				pcall(readRegistries, chars)
 				local missing = false
 				for _, m in ipairs(chars:GetChildren()) do
 					if m:IsA("Model") and not rigCtl[m] and not isMyModel(m) then missing = true; break end
 				end
-				if missing and os.clock() - gcLastFull > 15 then pcall(fullMemoryScan, chars) end
+				if missing then pcall(fullMemoryScan, chars) end
 			end
 			gcBusy = false
 		end
 		task.wait(0.5)
 	end
 end)
+
 -- true / false from the game, or nil while this rig's controller hasn't been found yet
 local function memFriendly(model)
 	local t = rigCtl[model]
+	if not t then
+		t = fastLookup(model)
+		if t then
+			rigCtl[model] = t
+			if fastWorks == nil then fastWorks = true; print("[Eve] team lookup: fast path (network handler)") end
+		end
+	end
 	if t then
 		local f = rawget(t, "is_player_friendly")
 		if f ~= nil then return f == true end
@@ -1288,7 +1320,7 @@ local function getTeamRelation(model)
 	local owner = c.owner
 	local f = memFriendly(model)
 	local tColor = owner and owner.Team and owner.TeamColor and owner.TeamColor.Color or nil
-	return f == true, tColor, (owner and owner.DisplayName) or model.Name, (f == nil and "?") or (f and "Ally" or "Enemy")
+	return f == true, tColor, (owner and owner.DisplayName) or model.Name, (f == nil and "?") or (f and "Ally" or "Enemy"), f ~= nil
 end
 
 local function countActive()
@@ -1407,7 +1439,9 @@ local function shouldShowModel(model, isDead)
 	if isDead then
 		if not CFG.ShowDead then return false end
 	else
-		local isTeammate = getTeamRelation(model)
+		local isTeammate, _, _, _, known = getTeamRelation(model)
+		-- ESP: never guess - a player isn't shown until the game says which side they're on
+		if not known and memAvailable then return false end
 		if isTeammate and not CFG.ShowTeammates then return false end
 		if (not isTeammate) and not CFG.ShowEnemies then return false end
 	end
