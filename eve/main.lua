@@ -1111,6 +1111,19 @@ local function isMyModel(model)
 		return true
 	end
 
+	-- ESP: Deadline's rigs are all named "StarterCharacter" and LP.Character isn't one of them, so
+	-- also treat as yours the rig your camera follows, or any rig right at the camera (first person).
+	local cam = Workspace.CurrentCamera
+	local subj = cam and cam.CameraSubject
+	if subj and (subj == model or subj:IsDescendantOf(model)) then
+		ignoreSelf[model] = true
+		return true
+	end
+	local root = getModelRoot(model)
+	if cam and root and (root.Position - cam.CFrame.Position).Magnitude < 4 then
+		return true
+	end
+
 	local uid = findAttribute(model, idAttrNames)
 	if uid ~= nil and tostring(uid) == myUserId then
 		ignoreSelf[model] = true
@@ -1814,25 +1827,36 @@ end
 E.inspect = function()
 	local chars = Workspace:FindFirstChild("characters")
 	if not chars then notify("Inspect", "workspace.characters not found."); return false end
-	local best, bestDist
+	local others, mine = {}, {}
 	for _, m in ipairs(chars:GetChildren()) do
-		if m:IsA("Model") and not isMyModel(m) then
-			local d = getDistanceToModel(m)
-			if not bestDist or d < bestDist then best, bestDist = m, d end
+		if m:IsA("Model") then
+			if isMyModel(m) then mine[#mine + 1] = m:GetFullName()
+			else others[#others + 1] = { m = m, d = getDistanceToModel(m) } end
 		end
 	end
-	if not best then notify("Inspect", "No other players in workspace.characters."); return false end
-	relCache[best] = nil
-	local inside, adorned = teamTagsOf(best)
-	local lines = { ("[Eve] Inspect %s (%dm): %s"):format(best:GetFullName(), math.floor(bestDist), hasTeamTag(best) and "ALLY" or "ENEMY") }
-	for _, g in ipairs(inside) do
-		lines[#lines + 1] = ("  in character: %s %s (Enabled=%s)"):format(g.ClassName, g:GetFullName(), tostring(g.Enabled))
+	table.sort(others, function(a, b) return a.d < b.d end)
+	local lines = { ("[Eve] Inspect: %d rig(s) in workspace.characters, skipped as you: %s"):format(
+		#chars:GetChildren(), #mine > 0 and table.concat(mine, ", ") or "none") }
+	for n = 1, math.min(3, #others) do
+		local m, d = others[n].m, others[n].d
+		relCache[m] = nil
+		local inside, adorned = teamTagsOf(m)
+		local owner = safeResolveOwner(m)
+		lines[#lines + 1] = ("[Eve] #%d %s (%dm, owner %s): %s"):format(n, m:GetFullName(), math.floor(d),
+			owner and owner.Name or "?", hasTeamTag(m) and "ALLY" or "ENEMY")
+		for _, g in ipairs(inside) do
+			lines[#lines + 1] = ("    in character: %s %s (Enabled=%s)"):format(g.ClassName, g:GetFullName(), tostring(g.Enabled))
+		end
+		for _, a in ipairs(adorned) do lines[#lines + 1] = "    PlayerGui tag adorned to: " .. a:GetFullName() end
+		for k, v in pairs(m:GetAttributes()) do lines[#lines + 1] = ("    attribute %s = %s"):format(k, tostring(v)) end
+		for _, ch in ipairs(m:GetChildren()) do
+			if not ch:IsA("BasePart") then lines[#lines + 1] = ("    child %s (%s)"):format(ch.Name, ch.ClassName) end
+		end
 	end
-	for _, a in ipairs(adorned) do lines[#lines + 1] = "  PlayerGui tag adorned to: " .. a:GetFullName() end
-	for k, v in pairs(best:GetAttributes()) do lines[#lines + 1] = ("  attribute %s = %s"):format(k, tostring(v)) end
+	if #others == 0 then lines[#lines + 1] = "[Eve] no other players found" end
 	print(table.concat(lines, "\n"))
-	notify("Inspect: " .. best.Name, ("%s - %d tag(s) in character, %d from PlayerGui. Full list in the console (F9).")
-		:format(hasTeamTag(best) and "Ally" or "Enemy", #inside, #adorned))
+	notify("Inspect", ("Listed the %d nearest other players in the console (F9). You: %s"):format(
+		math.min(3, #others), #mine > 0 and "recognised" or "NOT recognised"))
 end
 E.rescan = function()
 	refreshFolders()
