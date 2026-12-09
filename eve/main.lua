@@ -1198,7 +1198,82 @@ local function teamTagsOf(model)
 	end
 	return inside, adorned
 end
+-- ESP: Deadline draws teammate name tags as flat 2D TextLabels in a PlayerGui ScreenGui (text = the
+-- teammate's name), positioned over their head. The rigs themselves carry no name. So: collect the
+-- visible labels whose text is another player's name, project every rig's head to the screen, and
+-- give each label to the rig whose head is closest to it. Two matches make it stick for that rig's
+-- life, so teammates stay known while their tag is off screen; this also tells us who owns the rig.
+local GuiService = ref(game:GetService("GuiService"))
+local tagMates = setmetatable({}, { __mode = "k" })      -- rig -> { hits = n, plr = Player }
+local candAt, candLabels = -1, {}
+local matchAt = -1
+local function labelShown(lbl, top)
+	local cur = lbl
+	while cur and cur ~= top do
+		if cur:IsA("GuiObject") and not cur.Visible then return false end
+		if cur:IsA("LayerCollector") and not cur.Enabled then return false end
+		cur = cur.Parent
+	end
+	return true
+end
+local function matchTeammateTags()
+	local now = os.clock()
+	if now - matchAt < 0.25 then return end
+	matchAt = now
+	local pg = LP:FindFirstChildOfClass("PlayerGui")
+	local cam = Workspace.CurrentCamera
+	local chars = Workspace:FindFirstChild("characters")
+	if not (pg and cam and chars) then return end
+	local names = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= LP then names[plr.Name] = plr; names[plr.DisplayName] = plr end
+	end
+	if now - candAt > 2 then                     -- refresh the list of text labels every 2 s
+		candAt, candLabels = now, {}
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("TextLabel") then candLabels[#candLabels + 1] = d end
+		end
+	end
+	local inset = GuiService:GetGuiInset()
+	local heads = {}
+	for _, m in ipairs(chars:GetChildren()) do
+		if m:IsA("Model") and not isMyModel(m) then
+			local head = m:FindFirstChild("Head", true) or getModelRoot(m)
+			if head then
+				local sp, onScreen = cam:WorldToViewportPoint(head.Position)
+				if onScreen then heads[#heads + 1] = { m = m, x = sp.X, y = sp.Y } end
+			end
+		end
+	end
+	if #heads == 0 then return end
+	for _, lbl in ipairs(candLabels) do
+		local plr = lbl.Parent and names[lbl.ContentText] or nil
+		if plr and labelShown(lbl, pg) then
+			local sg = lbl:FindFirstAncestorWhichIsA("ScreenGui")
+			local c = lbl.AbsolutePosition + lbl.AbsoluteSize / 2
+			if sg and not sg.IgnoreGuiInset then c += inset end
+			local best, bestD
+			for _, h in ipairs(heads) do
+				local dx, dy = c.X - h.x, h.y - c.Y            -- tag is drawn above the head: dy > 0
+				if math.abs(dx) < 80 and dy > -40 and dy < 200 then
+					local d = dx * dx + dy * dy
+					if not bestD or d < bestD then best, bestD = h.m, d end
+				end
+			end
+			if best then
+				local t = tagMates[best]
+				if t and t.plr == plr then t.hits += 1 else tagMates[best] = { hits = 1, plr = plr } end
+			end
+		end
+	end
+end
+local function tagMateOf(model)
+	matchTeammateTags()
+	local t = tagMates[model]
+	if t and t.hits >= 2 then return t.plr end
+end
 local function hasTeamTag(model)
+	if tagMateOf(model) then return true end
 	local inside, adorned = teamTagsOf(model)
 	return #inside > 0 or #adorned > 0
 end
@@ -1210,6 +1285,7 @@ local function getTeamRelation(model)
 	if c and now - c.t < 0.5 then return c.friendly, c.color, c.name, c.team end
 
 	local owner = safeResolveOwner(model)
+	owner = owner or tagMateOf(model)
 	local displayName = (owner and owner.DisplayName) or model.Name
 	local tColor = owner and owner.Team and owner.TeamColor and owner.TeamColor.Color or nil
 	local isFriendly = hasTeamTag(model)
@@ -1842,8 +1918,9 @@ E.inspect = function()
 		relCache[m] = nil
 		local inside, adorned = teamTagsOf(m)
 		local owner = safeResolveOwner(m)
-		lines[#lines + 1] = ("[Eve] #%d %s (%dm, owner %s): %s"):format(n, m:GetFullName(), math.floor(d),
-			owner and owner.Name or "?", hasTeamTag(m) and "ALLY" or "ENEMY")
+		local mate = tagMateOf(m)
+		lines[#lines + 1] = ("[Eve] #%d %s (%dm, owner %s, name tag %s): %s"):format(n, m:GetFullName(), math.floor(d),
+			owner and owner.Name or "?", mate and mate.Name or "none", hasTeamTag(m) and "ALLY" or "ENEMY")
 		for _, g in ipairs(inside) do
 			lines[#lines + 1] = ("    in character: %s %s (Enabled=%s)"):format(g.ClassName, g:GetFullName(), tostring(g.Enabled))
 		end
