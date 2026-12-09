@@ -1858,6 +1858,84 @@ E.inspect = function()
 	notify("Inspect", ("Listed the %d nearest other players in the console (F9). You: %s"):format(
 		math.min(3, #others), #mine > 0 and "recognised" or "NOT recognised"))
 end
+-- Team probe: Deadline's rigs are numbered with nothing inside them, so search the rest of the game
+-- for whatever marks teammates (overhead tags, team folders, links to the rigs) and print it.
+E.probe = function()
+	local chars = Workspace:FindFirstChild("characters")
+	if not chars then notify("Team probe", "workspace.characters not found."); return false end
+	local rigs, rigByName = {}, {}
+	for _, m in ipairs(chars:GetChildren()) do
+		if m:IsA("Model") then
+			rigs[m] = true
+			rigByName[m.Name] = m
+		end
+	end
+	local out = {}
+	local function add(line) out[#out + 1] = line end
+	local function rigOf(inst)                     -- the rig an instance sits in or points at, if any
+		local cur = inst
+		while cur and cur ~= game do
+			if rigs[cur] then return cur end
+			cur = cur.Parent
+		end
+	end
+	local function texts(gui)
+		local t = {}
+		for _, d in ipairs(gui:GetDescendants()) do
+			if d:IsA("TextLabel") or d:IsA("TextButton") then
+				if d.Text ~= "" then t[#t + 1] = string.format("%q", d.Text) end
+				if #t >= 3 then break end
+			end
+		end
+		return table.concat(t, " ")
+	end
+
+	add(("[Eve] Probe - you: %s, Team=%s, Neutral=%s"):format(LP.Name, tostring(LP.Team), tostring(LP.Neutral)))
+	for k, v in pairs(LP:GetAttributes()) do add(("    you: attribute %s = %s"):format(k, tostring(v))) end
+	local myRig
+	for m in pairs(rigs) do if isMyModel(m) then myRig = m end end
+	if myRig then
+		add("    your rig: " .. myRig:GetFullName())
+		for k, v in pairs(myRig:GetAttributes()) do add(("    your rig: attribute %s = %s"):format(k, tostring(v))) end
+	end
+
+	local places = { Workspace, ReplicatedStorage, Players }
+	local pg = LP:FindFirstChildOfClass("PlayerGui")
+	local guiCount, linkCount, nameCount = 0, 0, 0
+	for _, place in ipairs(places) do
+		local ok, all = pcall(function() return place:GetDescendants() end)
+		if ok then
+			for _, d in ipairs(all) do
+				if (d:IsA("BillboardGui") or d:IsA("SurfaceGui")) and guiCount < 40 then
+					guiCount += 1
+					local target = d:IsA("BillboardGui") and d.Adornee or nil
+					local rig = rigOf(d) or (target and rigOf(target))
+					add(("[Eve] GUI %s %s | adornee %s | enabled %s | rig %s | %s"):format(d.ClassName, d:GetFullName(),
+						target and target:GetFullName() or "-", tostring(d.Enabled), rig and rig.Name or "-", texts(d)))
+				elseif d:IsA("ObjectValue") and d.Value and rigOf(d.Value) and not rigOf(d) and linkCount < 40 then
+					linkCount += 1
+					add(("[Eve] LINK %s -> %s"):format(d:GetFullName(), d.Value:GetFullName()))
+				elseif rigByName[d.Name] and not rigOf(d) and nameCount < 40 then
+					nameCount += 1
+					add(("[Eve] SAME NAME %s (%s)"):format(d:GetFullName(), d.ClassName))
+				elseif d:IsA("ValueBase") and not d:IsA("ObjectValue") and rigByName[tostring(d.Value)] and nameCount < 40 then
+					nameCount += 1
+					add(("[Eve] VALUE %s = %s"):format(d:GetFullName(), tostring(d.Value)))
+				end
+			end
+		end
+	end
+	if pg then
+		local names = {}
+		for _, g in ipairs(pg:GetChildren()) do names[#names + 1] = g.Name end
+		add("[Eve] PlayerGui children: " .. table.concat(names, ", "))
+	end
+	add(("[Eve] Probe done: %d tag GUIs, %d links, %d name matches"):format(guiCount, linkCount, nameCount))
+	for i = 1, #out, 25 do                       -- the console clips very long prints, so print in chunks
+		print(table.concat(out, "\n", i, math.min(i + 24, #out)))
+	end
+	notify("Team probe", ("Found %d tag GUIs, %d links, %d name matches. Details in the console (F9)."):format(guiCount, linkCount, nameCount))
+end
 E.rescan = function()
 	refreshFolders()
 	if enabled then scan() end
@@ -2022,6 +2100,7 @@ local function buildMisc(cols)
 	local qa = Card(cols[1], "Quick Actions", 2)
 	ButtonRow(qa, 1, { { "Force Rescan Folders", "rotate-ccw", false, E.rescan } })
 	ButtonRow(qa, 2, { { "Inspect nearest player", "scan", false, E.inspect } })
+	ButtonRow(qa, 3, { { "Team probe", "activity", false, E.probe } })
 
 	local mm = Card(cols[2], "Custom Misc Modules", 1)
 	for i, mod in ipairs(E.miscModules) do
