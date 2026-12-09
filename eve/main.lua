@@ -2001,6 +2001,130 @@ E.probe = function()
 	end
 	notify("Team probe", "Done - details in the console (F9).")
 end
+-- Team dumper: finds how Deadline stores teams ("ANTO" / "SYNO"). Writes everything to
+-- GardenOfEden/eve_team_dump.txt in the executor's workspace (too long for the console):
+--  1. every instance whose name, attribute, value or text mentions anto / syno
+--  2. the full tree of the scoreboard UI (the one with the ANTO / SYNO columns and player names)
+--  3. script memory (getgc): tables with a key or string value mentioning anto / syno
+E.dump = function()
+	local out = {}
+	local function add(line) out[#out + 1] = line end
+	local function hit(str)
+		if type(str) ~= "string" then return false end
+		local l = string.lower(str)
+		return string.find(l, "anto", 1, true) ~= nil or string.find(l, "syno", 1, true) ~= nil
+	end
+	local playerNames = {}
+	for _, plr in ipairs(Players:GetPlayers()) do playerNames[plr.Name] = true; playerNames[plr.DisplayName] = true end
+
+	-- 1. instances
+	add("==== 1. INSTANCES mentioning anto / syno ====")
+	local roots = { Workspace, ReplicatedStorage, Players, Lighting,
+		game:GetService("ReplicatedFirst"), game:GetService("Teams"), game:GetService("StarterGui"), game:GetService("SoundService") }
+	local nInst, scoreboards = 0, {}
+	local function checkInst(d)
+		local why = {}
+		if hit(d.Name) then why[#why + 1] = "name" end
+		local okA, attrs = pcall(d.GetAttributes, d)
+		if okA then
+			for k, v in pairs(attrs) do
+				if hit(k) or hit(tostring(v)) then why[#why + 1] = ("attr %s=%s"):format(k, tostring(v)) end
+			end
+		end
+		if d:IsA("ValueBase") then
+			local okV, v = pcall(function() return d.Value end)
+			if okV and hit(typeof(v) == "Instance" and v.Name or tostring(v)) then why[#why + 1] = "value=" .. tostring(v) end
+		end
+		if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+			if hit(d.Text) then
+				why[#why + 1] = ("text=%q"):format(d.Text)
+				local sg = d:FindFirstAncestorWhichIsA("LayerCollector")
+				if sg then scoreboards[sg] = true end
+			end
+		end
+		if #why > 0 and nInst < 300 then
+			nInst += 1
+			add(("%s (%s): %s"):format(d:GetFullName(), d.ClassName, table.concat(why, "; ")))
+		end
+	end
+	for _, r in ipairs(roots) do
+		local ok, all = pcall(function() return r:GetDescendants() end)
+		if ok then for _, d in ipairs(all) do pcall(checkInst, d) end end
+	end
+	if getnilinstances then
+		local ok, nils = pcall(getnilinstances)
+		if ok then for _, d in ipairs(nils) do pcall(checkInst, d) end end
+	end
+	add(("(%d matches)"):format(nInst))
+
+	-- 2. scoreboard tree(s)
+	for sg in pairs(scoreboards) do
+		add("")
+		add("==== 2. SCOREBOARD TREE " .. sg:GetFullName() .. " ====")
+		local n = 0
+		local function walk(inst, depth)
+			if n >= 900 then return end
+			n += 1
+			local extra = ""
+			if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+				extra = (" text=%q"):format(inst.Text)
+				if playerNames[inst.ContentText] then extra ..= "  <-- PLAYER" end
+			end
+			if inst:IsA("GuiObject") then
+				extra ..= (" vis=%s order=%d pos=%d,%d"):format(tostring(inst.Visible), inst.LayoutOrder,
+					math.floor(inst.AbsolutePosition.X), math.floor(inst.AbsolutePosition.Y))
+				if inst:IsA("ImageLabel") or inst:IsA("ImageButton") then extra ..= " img=" .. inst.Image end
+			end
+			for k, v in pairs(inst:GetAttributes()) do extra ..= (" @%s=%s"):format(k, tostring(v)) end
+			add(string.rep("  ", depth) .. inst.Name .. " (" .. inst.ClassName .. ")" .. extra)
+			for _, ch in ipairs(inst:GetChildren()) do walk(ch, depth + 1) end
+		end
+		walk(sg, 0)
+	end
+	if next(scoreboards) == nil then add(""); add("==== 2. no UI with ANTO / SYNO text found (open the scoreboard and dump again) ====") end
+
+	-- 3. script memory
+	add("")
+	add("==== 3. MEMORY (getgc tables mentioning anto / syno) ====")
+	if getgc then
+		local ok, objs = pcall(getgc, true)
+		local nT = 0
+		if ok then
+			for i, t in ipairs(objs) do
+				if nT >= 80 then break end
+				if type(t) == "table" then
+					local okP, found = pcall(function()
+						for k, v in next, t do
+							if hit(k) or (type(v) == "string" and hit(v)) then return { k = k, v = v } end
+						end
+					end)
+					if okP and found then
+						nT += 1
+						local keys, c = {}, 0
+						for k, v in next, t do
+							c += 1
+							if c > 12 then break end
+							local vs = typeof(v) == "Instance" and ("<" .. v:GetFullName() .. ">") or tostring(v)
+							keys[#keys + 1] = tostring(k) .. "=" .. string.sub(vs, 1, 50)
+						end
+						add(("[%d] %s=%s | %s"):format(nT, tostring(found.k), tostring(found.v), table.concat(keys, ", ")))
+					end
+				end
+				if i % 5000 == 0 then task.wait() end
+			end
+		end
+		add(("(%d tables)"):format(nT))
+	else
+		add("(your executor has no getgc)")
+	end
+
+	local path = CACHE .. "/eve_team_dump.txt"
+	local text = table.concat(out, "\n")
+	local okW = pcall(writefile, path, text)
+	print(("[Eve] Team dump: %d instance matches, %d scoreboard(s). Saved to %s"):format(nInst, (function()
+		local c = 0 for _ in pairs(scoreboards) do c += 1 end return c end)(), okW and path or "(write failed)"))
+	notify("Team dumper", okW and ("Saved to " .. path .. " in your executor's workspace folder.") or "Couldn't write the file.")
+end
 E.rescan = function()
 	refreshFolders()
 	if enabled then scan() end
@@ -2165,6 +2289,7 @@ local function buildMisc(cols)
 	ButtonRow(qa, 1, { { "Force Rescan Folders", "rotate-ccw", false, E.rescan } })
 	ButtonRow(qa, 2, { { "Inspect nearest player", "scan", false, E.inspect } })
 	ButtonRow(qa, 3, { { "Team probe", "activity", false, E.probe } })
+	ButtonRow(qa, 4, { { "Team dumper", "save", true, E.dump } })
 
 	local mm = Card(cols[2], "Custom Misc Modules", 1)
 	for i, mod in ipairs(E.miscModules) do
