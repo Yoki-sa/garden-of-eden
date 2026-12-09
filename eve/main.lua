@@ -1078,13 +1078,21 @@ local function findAttribute(model, names)
 	return nil
 end
 
+-- ESP: cached per rig (it was looked up from scratch several times per player per frame).
+-- Deadline's root part is "humanoid_root_part".
+local rootCache = setmetatable({}, { __mode = "k" })
 local function getModelRoot(model)
 	if not model or not model:IsA("Model") then return nil end
-	return model.PrimaryPart
+	local r = rootCache[model]
+	if r and r.Parent then return r end
+	r = model.PrimaryPart
+		or model:FindFirstChild("humanoid_root_part")
 		or model:FindFirstChild("HumanoidRootPart")
 		or model:FindFirstChild("Head")
 		or model:FindFirstChildWhichIsA("BasePart")
-		or model:FindFirstChildWhichIsA("BasePart", true)       -- ESP: rigs with parts nested in sub-models
+		or model:FindFirstChildWhichIsA("BasePart", true)
+	rootCache[model] = r
+	return r
 end
 
 local function getCameraOrigin()
@@ -1168,152 +1176,91 @@ local function safeResolveOwner(model)
 	return nil
 end
 
--- ESP: Deadline puts an overhead BillboardGui inside teammates' characters and never inside enemies',
--- so that decides the side (the original only used it as a last resort, after team attributes that
--- this game doesn't set reliably). Cached per model for 0.5 s: the original re-ran this, including a
--- full GetDescendants() walk, several times per player every 0.4 s.
--- ESP: a "team tag" is any BillboardGui / SurfaceGui inside the character, or a BillboardGui
--- anywhere in your PlayerGui pointed at the character with Adornee (many games keep teammate
--- name tags in PlayerGui rather than in the rig). Eve's own tags are in CoreGui, so never count.
-local adornees, adorneesAt = {}, -1
-local function playerGuiAdornees()
-	local now = os.clock()
-	if now - adorneesAt < 0.5 then return adornees end
-	adorneesAt, adornees = now, {}
-	local pg = LP:FindFirstChildOfClass("PlayerGui")
-	if pg then
-		for _, d in ipairs(pg:GetDescendants()) do
-			if d:IsA("BillboardGui") and d.Adornee then adornees[#adornees + 1] = d.Adornee end
-		end
-	end
-	return adornees
-end
-local function teamTagsOf(model)
-	local inside, adorned = {}, {}
-	for _, d in ipairs(model:GetDescendants()) do
-		if (d:IsA("BillboardGui") or d:IsA("SurfaceGui")) and d.Name ~= "ESP_Tag" then inside[#inside + 1] = d end
-	end
-	for _, a in ipairs(playerGuiAdornees()) do
-		if a == model or a:IsDescendantOf(model) then adorned[#adorned + 1] = a end
-	end
-	return inside, adorned
-end
--- ESP: Deadline draws teammate name tags as flat 2D TextLabels in a PlayerGui ScreenGui (text = the
--- teammate's name), positioned over their head. The rigs themselves carry no name. So: collect the
--- visible labels whose text is another player's name, project every rig's head to the screen, and
--- give each label to the rig whose head is closest to it. Two matches make it stick for that rig's
--- life, so teammates stay known while their tag is off screen; this also tells us who owns the rig.
-local GuiService = ref(game:GetService("GuiService"))
-local tagMates = setmetatable({}, { __mode = "k" })      -- rig -> { hits = n, plr = Player }
-local candAt, candLabels = -1, {}
-local matchAt = -1
-local function labelShown(lbl, top)
-	local cur = lbl
-	while cur and cur ~= top do
-		if cur:IsA("GuiObject") and not cur.Visible then return false end
-		if cur:IsA("LayerCollector") and not cur.Enabled then return false end
-		cur = cur.Parent
-	end
-	return true
-end
-local function matchTeammateTags()
-	local now = os.clock()
-	if now - matchAt < 0.25 then return end
-	matchAt = now
-	local pg = LP:FindFirstChildOfClass("PlayerGui")
-	local cam = Workspace.CurrentCamera
-	local chars = Workspace:FindFirstChild("characters")
-	if not (pg and cam and chars) then return end
-	local names = {}
-	for _, plr in ipairs(Players:GetPlayers()) do
-		if plr ~= LP then names[plr.Name] = plr; names[plr.DisplayName] = plr end
-	end
-	if now - candAt > 2 then                     -- refresh the list of text labels every 2 s
-		candAt, candLabels = now, {}
-		for _, d in ipairs(pg:GetDescendants()) do
-			if d:IsA("TextLabel") then candLabels[#candLabels + 1] = d end
-		end
-	end
-	local inset = GuiService:GetGuiInset()
-	local heads = {}
-	for _, m in ipairs(chars:GetChildren()) do
-		if m:IsA("Model") and not isMyModel(m) then
-			local head = m:FindFirstChild("Head", true) or getModelRoot(m)
-			if head then
-				local sp, onScreen = cam:WorldToViewportPoint(head.Position)
-				if onScreen then heads[#heads + 1] = { m = m, x = sp.X, y = sp.Y } end
-			end
-		end
-	end
-	if #heads == 0 then return end
-	for _, lbl in ipairs(candLabels) do
-		local plr = lbl.Parent and names[lbl.ContentText] or nil
-		if plr and labelShown(lbl, pg) then
-			local sg = lbl:FindFirstAncestorWhichIsA("ScreenGui")
-			local c = lbl.AbsolutePosition + lbl.AbsoluteSize / 2
-			if sg and not sg.IgnoreGuiInset then c += inset end
-			local best, bestD
-			for _, h in ipairs(heads) do
-				local dx, dy = c.X - h.x, h.y - c.Y            -- tag is drawn above the head: dy > 0
-				if math.abs(dx) < 80 and dy > -40 and dy < 200 then
-					local d = dx * dx + dy * dy
-					if not bestD or d < bestD then best, bestD = h.m, d end
-				end
-			end
-			if best then
-				local t = tagMates[best]
-				if t and t.plr == plr then t.hits += 1 else tagMates[best] = { hits = 1, plr = plr } end
-			end
-		end
-	end
-end
-local function tagMateOf(model)
-	matchTeammateTags()
-	local t = tagMates[model]
-	if t and t.hits >= 2 then return t.plr end
-end
-local function hasTeamTag(model)
-	if tagMateOf(model) then return true end
-	local inside, adorned = teamTagsOf(model)
-	return #inside > 0 or #adorned > 0
-end
-
--- ESP: Deadline's own answer. Its client keeps a controller table per rig in script memory with
--- humanoid_root_part (the rig's root part) and is_player_friendly (true = your team), and a second
--- table pairing ingame_id (the rig's number) with the Player. A background thread finds them with
--- getgc every few seconds (sooner when a new rig shows up); is_player_friendly is then read live.
+-- ESP: teams come from Deadline itself. Its client keeps a controller table per rig in script memory:
+-- humanoid_root_part identifies the rig and is_player_friendly is true for your team; another table
+-- pairs ingame_id (the rig's number) with its Player.
+--  * One full getgc() pass finds them, plus the "registry" tables that hold all of them.
+--  * After that, new rigs are picked up by re-reading just those registries (cheap). A full getgc pass
+--    (which can hitch) only runs again if a rig stays unknown, and at most every 15 s.
+--  * is_player_friendly is read live from the controller, so team scrambles show up straight away.
 local rigCtl = setmetatable({}, { __mode = "k" })       -- rig model -> controller table
 local rigOwner = {}                                       -- rig number (string) -> Player
-local gcBusy, gcLast, gcWanted = false, -100, false
-local function scanGameMemory()
-	if gcBusy or not getgc then return end
-	gcBusy = true
-	local chars = Workspace:FindFirstChild("characters")
-	local ok, objs = pcall(getgc, true)
-	if ok and chars then
-		for i, t in ipairs(objs) do
-			if type(t) == "table" then
-				pcall(function()
-					local friendly = rawget(t, "is_player_friendly")
-					if friendly ~= nil then
-						local root = rawget(t, "humanoid_root_part")
-						if typeof(root) == "Instance" and root.Parent and root.Parent.Parent == chars then
-							rigCtl[root.Parent] = t
-						end
-					else
-						local id, plr = rawget(t, "ingame_id"), rawget(t, "player")
-						if id ~= nil and typeof(plr) == "Instance" and plr:IsA("Player") then rigOwner[tostring(id)] = plr end
-					end
-				end)
-			end
-			if i % 20000 == 0 then task.wait() end   -- spread the scan over frames
-		end
+local ctlRegistry, ownerRegistry
+local gcBusy, gcLastFull, gcWanted = false, -100, true
+local function adoptController(t, chars)
+	local root = rawget(t, "humanoid_root_part")
+	if typeof(root) == "Instance" then
+		local rig = root.Parent
+		if rig and rig.Parent == chars then rigCtl[rig] = t end
 	end
-	gcLast, gcBusy, gcWanted = os.clock(), false, false
+end
+local function adoptOwner(t)
+	local id, plr = rawget(t, "ingame_id"), rawget(t, "player")
+	if id ~= nil and typeof(plr) == "Instance" then rigOwner[tostring(id)] = plr end
+end
+local function readRegistries(chars)
+	local found = 0
+	if ctlRegistry then
+		for _, v in next, ctlRegistry do
+			if type(v) == "table" and rawget(v, "is_player_friendly") ~= nil then adoptController(v, chars); found += 1 end
+		end
+		if found == 0 then ctlRegistry = nil end            -- the game replaced it; find it again
+	end
+	if ownerRegistry then
+		local n = 0
+		for _, v in next, ownerRegistry do
+			if type(v) == "table" and rawget(v, "ingame_id") ~= nil then adoptOwner(v); n += 1 end
+		end
+		if n == 0 then ownerRegistry = nil end
+	end
+	return found > 0
+end
+local function fullMemoryScan(chars)
+	local ok, objs = pcall(getgc, true)
+	if not ok then return end
+	local bestCtl, bestCtlN, bestOwn, bestOwnN = nil, 1, nil, 1
+	for i, t in ipairs(objs) do
+		if type(t) == "table" then
+			if rawget(t, "is_player_friendly") ~= nil then
+				adoptController(t, chars)
+			elseif rawget(t, "ingame_id") ~= nil then
+				adoptOwner(t)
+			else
+				-- does this table hold controllers / owner records? (look at its first 32 entries)
+				local nc, no, c = 0, 0, 0
+				for _, v in next, t do
+					c += 1
+					if c > 32 then break end
+					if type(v) == "table" then
+						if rawget(v, "is_player_friendly") ~= nil then nc += 1
+						elseif rawget(v, "ingame_id") ~= nil then no += 1 end
+					end
+				end
+				if nc > bestCtlN then bestCtl, bestCtlN = t, nc end
+				if no > bestOwnN then bestOwn, bestOwnN = t, no end
+			end
+		end
+		if i % 6000 == 0 then task.wait() end               -- spread the walk over frames
+	end
+	ctlRegistry = bestCtl or ctlRegistry
+	ownerRegistry = bestOwn or ownerRegistry
+	gcLastFull = os.clock()
 end
 task.spawn(function()
 	while hlContainer.Parent do
-		if enabled and (gcWanted or os.clock() - gcLast > 4) then scanGameMemory() end
+		if enabled and gcWanted and not gcBusy and getgc then
+			gcBusy, gcWanted = true, false
+			local chars = Workspace:FindFirstChild("characters")
+			if chars then
+				pcall(readRegistries, chars)
+				local missing = false
+				for _, m in ipairs(chars:GetChildren()) do
+					if m:IsA("Model") and not rigCtl[m] and not isMyModel(m) then missing = true; break end
+				end
+				if missing and os.clock() - gcLastFull > 15 then pcall(fullMemoryScan, chars) end
+			end
+			gcBusy = false
+		end
 		task.wait(0.5)
 	end
 end)
@@ -1328,21 +1275,20 @@ local function memFriendly(model)
 	return nil
 end
 
+-- owner / name are looked up once per rig; the side is read live
 local relCache = setmetatable({}, { __mode = "k" })
 local function getTeamRelation(model)
 	local c = relCache[model]
-	local now = os.clock()
-	if c and now - c.t < 0.5 then return c.friendly, c.color, c.name, c.team end
-
-	local owner = safeResolveOwner(model)
-	owner = owner or rigOwner[model.Name] or tagMateOf(model)
-	local displayName = (owner and owner.DisplayName) or model.Name
+	if not c then
+		c = { owner = rigOwner[model.Name] or safeResolveOwner(model) }
+		relCache[model] = c
+	elseif not c.owner then
+		c.owner = rigOwner[model.Name]
+	end
+	local owner = c.owner
+	local f = memFriendly(model)
 	local tColor = owner and owner.Team and owner.TeamColor and owner.TeamColor.Color or nil
-	local isFriendly = memFriendly(model)
-	if isFriendly == nil then isFriendly = hasTeamTag(model) end      -- fallback until memory is read
-	local teamLabel = isFriendly and "Ally" or "Enemy"
-	relCache[model] = { t = now, friendly = isFriendly, color = tColor, name = displayName, team = teamLabel }
-	return isFriendly, tColor, displayName, teamLabel
+	return f == true, tColor, (owner and owner.DisplayName) or model.Name, (f == nil and "?") or (f and "Ally" or "Enemy")
 end
 
 local function countActive()
@@ -1657,14 +1603,19 @@ local function espStep(dt)
 	if not enabled then return end
 	local camPos = getCameraOrigin()
 	local fadeSpeed = (CFG.FadeInTime > 0) and (dt / CFG.FadeInTime) or 1
+	local now = os.clock()
 	lastScanCheck += dt
-	if lastScanCheck >= 0.4 then
+	if lastScanCheck >= 0.5 then
 		lastScanCheck = 0
 		scan()
 	end
 	for model, entry in pairs(active) do
-		local hum = model and model.Parent and model:FindFirstChildOfClass("Humanoid")
-		if not model or not model.Parent or (hum and hum.Health <= 0) then   -- ESP: died since the last scan
+		local hum = entry.hum
+		if hum == nil or (hum and not hum.Parent) then          -- ESP: looked up once, not every frame
+			hum = model.Parent and model:FindFirstChildOfClass("Humanoid") or false
+			entry.hum = hum
+		end
+		if not model.Parent or (hum and hum.Health <= 0) then   -- ESP: died since the last scan
 			removeESP(model)
 		else
 			local root = getModelRoot(model)
@@ -1682,21 +1633,28 @@ local function espStep(dt)
 					end
 				end
 				local visibility = entry.fadeFactor * rangeMultiplier
-				entry.hl.FillTransparency = 1 - ((1 - CFG.FillAlpha) * visibility)
-				entry.hl.OutlineTransparency = 1 - ((1 - CFG.StrokeAlpha) * visibility)
+				-- ESP: only touch properties when they actually change
+				local fill = 1 - ((1 - CFG.FillAlpha) * visibility)
+				local outline = 1 - ((1 - CFG.StrokeAlpha) * visibility)
+				if entry.lastFill ~= fill then entry.hl.FillTransparency = fill; entry.lastFill = fill end
+				if entry.lastOutline ~= outline then entry.hl.OutlineTransparency = outline; entry.lastOutline = outline end
 				if entry.tag then
-					entry.tag.Enabled = CFG.ShowNameTags and (visibility > 0.15)
-					if entry.tag.Enabled and entry.distLbl then
-						entry.distLbl.Text = string.format("[%s] • %dm", entry.teamName, math.floor(dist))
-						-- ESP: health bar (living players with a Humanoid)
-						local hum = model:FindFirstChildOfClass("Humanoid")
+					local on = CFG.ShowNameTags and (visibility > 0.15)
+					if entry.tag.Enabled ~= on then entry.tag.Enabled = on end
+					if on and entry.distLbl and now >= (entry.nextText or 0) then
+						entry.nextText = now + 0.1                       -- ESP: text and health bar at 10 Hz
+						local text = string.format("[%s] • %dm", entry.teamName, math.floor(dist))
+						if entry.distLbl.Text ~= text then entry.distLbl.Text = text end
 						if entry.hpBack then
 							if hum and not entry.isDead and hum.MaxHealth > 0 then
 								local f = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
-								entry.hpBack.Visible = true
-								entry.hpFill.Size = UDim2.fromScale(f, 1)
-								entry.hpFill.BackgroundColor3 = Color3.fromRGB(235, 70, 60):Lerp(Color3.fromRGB(90, 220, 110), f)
-							else
+								if entry.lastHp ~= f then
+									entry.lastHp = f
+									entry.hpBack.Visible = true
+									entry.hpFill.Size = UDim2.fromScale(f, 1)
+									entry.hpFill.BackgroundColor3 = Color3.fromRGB(235, 70, 60):Lerp(Color3.fromRGB(90, 220, 110), f)
+								end
+							elseif entry.hpBack.Visible then
 								entry.hpBack.Visible = false
 							end
 						end
@@ -1767,11 +1725,14 @@ local function spawnSoundRing(worldPos)
 	expandTween:Play()
 end
 
+-- sound rings: only listens while they're on. The original hooked every Sound in the game at load and
+-- watched every object created anywhere in the world forever, which costs even when rings are off.
 local hookedSounds = setmetatable({}, { __mode = "k" })
+local soundConns = {}
 local function hookSoundInstance(inst)
 	if not inst:IsA("Sound") or hookedSounds[inst] then return end
 	hookedSounds[inst] = true
-	local function onPlayed()
+	soundConns[#soundConns + 1] = inst.Played:Connect(function()
 		if not CFG.SoundVizEnabled then return end
 		local p = inst.Parent
 		if p and p:IsA("BasePart") then
@@ -1779,23 +1740,24 @@ local function hookSoundInstance(inst)
 		elseif p and p:IsA("Attachment") then
 			spawnSoundRing(p.WorldPosition)
 		end
-	end
-	table.insert(conns, inst.Played:Connect(onPlayed))
-	if inst.IsPlaying then
-		onPlayed()
-	end
+	end)
 end
-
-for _, desc in ipairs(Workspace:GetDescendants()) do
-	if desc:IsA("Sound") then
-		hookSoundInstance(desc)
-	end
+local function setSoundHooks(on)
+	for _, c in ipairs(soundConns) do c:Disconnect() end
+	table.clear(soundConns); table.clear(hookedSounds)
+	if not on then return end
+	task.spawn(function()
+		local all = Workspace:GetDescendants()
+		for i, d in ipairs(all) do
+			if d:IsA("Sound") then hookSoundInstance(d) end
+			if i % 5000 == 0 then task.wait() end
+		end
+	end)
+	soundConns[#soundConns + 1] = Workspace.DescendantAdded:Connect(function(desc)
+		if desc:IsA("Sound") then hookSoundInstance(desc) end
+	end)
 end
-table.insert(conns, Workspace.DescendantAdded:Connect(function(desc)
-	if desc:IsA("Sound") then
-		hookSoundInstance(desc)
-	end
-end))
+table.insert(conns, { Connected = true, Disconnect = function() setSoundHooks(false) end })
 
 -- keybinds (ContextActionService, as in the original)
 local function bindActionKey(actionName, keyCode, handler)
@@ -1923,6 +1885,7 @@ E.setFogEnd = function(val)
 end
 E.setSoundViz = function(state)
 	CFG.SoundVizEnabled = state
+	setSoundHooks(state)
 	if not state then
 		vizFolder:ClearAllChildren()
 	end
@@ -1934,327 +1897,6 @@ end
 E.setMenuKey = function(newKey)
 	CFG.MenuKey = newKey
 	bindActionKey(CFG.MenuAction, newKey, handleMenuToggle)
-end
--- prints what the team check sees on the nearest other player, to tune it to the game
-E.inspect = function()
-	local chars = Workspace:FindFirstChild("characters")
-	if not chars then notify("Inspect", "workspace.characters not found."); return false end
-	local others, mine = {}, {}
-	for _, m in ipairs(chars:GetChildren()) do
-		if m:IsA("Model") then
-			if isMyModel(m) then mine[#mine + 1] = m:GetFullName()
-			else others[#others + 1] = { m = m, d = getDistanceToModel(m) } end
-		end
-	end
-	table.sort(others, function(a, b) return a.d < b.d end)
-	local lines = { ("[Eve] Inspect: %d rig(s) in workspace.characters, skipped as you: %s"):format(
-		#chars:GetChildren(), #mine > 0 and table.concat(mine, ", ") or "none") }
-	for n = 1, math.min(3, #others) do
-		local m, d = others[n].m, others[n].d
-		relCache[m] = nil
-		local inside, adorned = teamTagsOf(m)
-		local owner = safeResolveOwner(m)
-		local mate = tagMateOf(m)
-		lines[#lines + 1] = ("[Eve] #%d %s (%dm, owner %s, name tag %s): %s"):format(n, m:GetFullName(), math.floor(d),
-			owner and owner.Name or "?", mate and mate.Name or "none", hasTeamTag(m) and "ALLY" or "ENEMY")
-		for _, g in ipairs(inside) do
-			lines[#lines + 1] = ("    in character: %s %s (Enabled=%s)"):format(g.ClassName, g:GetFullName(), tostring(g.Enabled))
-		end
-		for _, a in ipairs(adorned) do lines[#lines + 1] = "    PlayerGui tag adorned to: " .. a:GetFullName() end
-		for k, v in pairs(m:GetAttributes()) do lines[#lines + 1] = ("    attribute %s = %s"):format(k, tostring(v)) end
-		for _, ch in ipairs(m:GetChildren()) do
-			if not ch:IsA("BasePart") then lines[#lines + 1] = ("    child %s (%s)"):format(ch.Name, ch.ClassName) end
-		end
-	end
-	if #others == 0 then lines[#lines + 1] = "[Eve] no other players found" end
-	print(table.concat(lines, "\n"))
-	notify("Inspect", ("Listed the %d nearest other players in the console (F9). You: %s"):format(
-		math.min(3, #others), #mine > 0 and "recognised" or "NOT recognised"))
-end
--- Team probe: rigs are numbered with nothing inside them, and no world GUI points at them, so the
--- teammate tags must be drawn from your PlayerGui (GUID-named UIs) or decided by game state.
--- This dumps both: every PlayerGui UI (billboards with what they're pointed at, screen UIs with
--- their visible text), and any team-like fields in the game's shared_state module.
-E.probe = function()
-	local chars = Workspace:FindFirstChild("characters")
-	local rigs = {}
-	if chars then for _, m in ipairs(chars:GetChildren()) do rigs[m] = true end end
-	local function rigOf(inst)
-		local cur = inst
-		while cur and cur ~= game do
-			if rigs[cur] then return cur end
-			cur = cur.Parent
-		end
-	end
-	local out = {}
-	local function add(line) out[#out + 1] = line end
-	local function sampleTexts(gui, n)
-		local t = {}
-		for _, d in ipairs(gui:GetDescendants()) do
-			if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" and d.Visible then
-				t[#t + 1] = string.format("%q", string.sub(d.Text, 1, 30))
-				if #t >= n then break end
-			end
-		end
-		return table.concat(t, " ")
-	end
-
-	add(("[Eve] Probe2 - you: %s, rigs in workspace.characters: %d"):format(LP.Name, chars and #chars:GetChildren() or 0))
-	local pg = LP:FindFirstChildOfClass("PlayerGui")
-	if pg then
-		for _, g in ipairs(pg:GetChildren()) do
-			local line = ("[Eve] PG %s (%s)"):format(g.Name, g.ClassName)
-			if g:IsA("LayerCollector") then line ..= " enabled=" .. tostring(g.Enabled) end
-			add(line .. " descendants=" .. #g:GetDescendants() .. " " .. sampleTexts(g, 4))
-			-- billboards anywhere inside it, and what they're pointed at
-			local shown = 0
-			for _, d in ipairs(g:GetDescendants()) do
-				if d:IsA("BillboardGui") and shown < 8 then
-					shown += 1
-					local a = d.Adornee
-					local rig = a and rigOf(a)
-					add(("[Eve]     billboard %s | adornee %s | rig %s | enabled %s | %s"):format(d.Name,
-						a and a:GetFullName() or "-", rig and rig.Name or "-", tostring(d.Enabled), sampleTexts(d, 2)))
-				end
-			end
-			if g:IsA("BillboardGui") then
-				local a = g.Adornee
-				local rig = a and rigOf(a)
-				add(("[Eve]     itself: adornee %s | rig %s"):format(a and a:GetFullName() or "-", rig and rig.Name or "-"))
-			end
-		end
-	end
-	-- team-like fields in the game's shared state (needs require)
-	local ok, mod = pcall(function() return require(ReplicatedStorage.module.shared_state) end)
-	if ok and type(mod) == "table" then
-		local found = 0
-		local function scanTable(t, path, depth)
-			if depth > 3 or found >= 40 then return end
-			for k, v in pairs(t) do
-				local key = tostring(k)
-				local lk = string.lower(key)
-				if string.find(lk, "team") or string.find(lk, "squad") or string.find(lk, "side") or string.find(lk, "faction")
-					or string.find(lk, "friend") or string.find(lk, "ally") then
-					found += 1
-					local shownV = type(v) == "table" and ("table{" .. (function() local c = 0 for _ in pairs(v) do c += 1 end return c end)() .. "}") or tostring(v)
-					add(("[Eve] STATE %s.%s = %s"):format(path, key, shownV))
-				end
-				if type(v) == "table" then scanTable(v, path .. "." .. key, depth + 1) end
-			end
-		end
-		scanTable(mod, "shared_state", 0)
-		add(("[Eve] STATE scan done: %d team-like fields"):format(found))
-	else
-		add("[Eve] STATE: couldn't require ReplicatedStorage.module.shared_state")
-	end
-	for n = 1, #out, 25 do
-		print(table.concat(out, "\n", n, math.min(n + 24, #out)))
-	end
-	notify("Team probe", "Done - details in the console (F9).")
-end
--- Team dumper: finds how Deadline stores teams ("ANTO" / "SYNO"). Writes everything to
--- GardenOfEden/eve_team_dump.txt in the executor's workspace (too long for the console):
---  1. every instance whose name, attribute, value or text mentions anto / syno
---  2. the full tree of the scoreboard UI (the one with the ANTO / SYNO columns and player names)
---  3. script memory (getgc): tables with a key or string value mentioning anto / syno
-E.dump = function()
-	local out = {}
-	local function add(line) out[#out + 1] = line end
-	local function hit(str)
-		if type(str) ~= "string" then return false end
-		local l = string.lower(str)
-		return string.find(l, "anto", 1, true) ~= nil or string.find(l, "syno", 1, true) ~= nil
-	end
-	local playerNames = {}
-	for _, plr in ipairs(Players:GetPlayers()) do playerNames[plr.Name] = true; playerNames[plr.DisplayName] = true end
-
-	-- 1. instances
-	add("==== 1. INSTANCES mentioning anto / syno ====")
-	local roots = { Workspace, ReplicatedStorage, Players, Lighting,
-		game:GetService("ReplicatedFirst"), game:GetService("Teams"), game:GetService("StarterGui"), game:GetService("SoundService") }
-	local nInst, scoreboards = 0, {}
-	local function checkInst(d)
-		local why = {}
-		if hit(d.Name) then why[#why + 1] = "name" end
-		local okA, attrs = pcall(d.GetAttributes, d)
-		if okA then
-			for k, v in pairs(attrs) do
-				if hit(k) or hit(tostring(v)) then why[#why + 1] = ("attr %s=%s"):format(k, tostring(v)) end
-			end
-		end
-		if d:IsA("ValueBase") then
-			local okV, v = pcall(function() return d.Value end)
-			if okV and hit(typeof(v) == "Instance" and v.Name or tostring(v)) then why[#why + 1] = "value=" .. tostring(v) end
-		end
-		if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
-			if hit(d.Text) then
-				why[#why + 1] = ("text=%q"):format(d.Text)
-				local sg = d:FindFirstAncestorWhichIsA("LayerCollector")
-				if sg then scoreboards[sg] = true end
-			end
-		end
-		if #why > 0 and nInst < 300 then
-			nInst += 1
-			add(("%s (%s): %s"):format(d:GetFullName(), d.ClassName, table.concat(why, "; ")))
-		end
-	end
-	for _, r in ipairs(roots) do
-		local ok, all = pcall(function() return r:GetDescendants() end)
-		if ok then for _, d in ipairs(all) do pcall(checkInst, d) end end
-	end
-	if getnilinstances then
-		local ok, nils = pcall(getnilinstances)
-		if ok then for _, d in ipairs(nils) do pcall(checkInst, d) end end
-	end
-	add(("(%d matches)"):format(nInst))
-
-	-- 2. scoreboard tree(s)
-	for sg in pairs(scoreboards) do
-		add("")
-		add("==== 2. SCOREBOARD TREE " .. sg:GetFullName() .. " ====")
-		local n = 0
-		local function walk(inst, depth)
-			if n >= 900 then return end
-			n += 1
-			local extra = ""
-			if inst:IsA("TextLabel") or inst:IsA("TextButton") then
-				extra = (" text=%q"):format(inst.Text)
-				if playerNames[inst.ContentText] then extra ..= "  <-- PLAYER" end
-			end
-			if inst:IsA("GuiObject") then
-				extra ..= (" vis=%s order=%d pos=%d,%d"):format(tostring(inst.Visible), inst.LayoutOrder,
-					math.floor(inst.AbsolutePosition.X), math.floor(inst.AbsolutePosition.Y))
-				if inst:IsA("ImageLabel") or inst:IsA("ImageButton") then extra ..= " img=" .. inst.Image end
-			end
-			for k, v in pairs(inst:GetAttributes()) do extra ..= (" @%s=%s"):format(k, tostring(v)) end
-			add(string.rep("  ", depth) .. inst.Name .. " (" .. inst.ClassName .. ")" .. extra)
-			for _, ch in ipairs(inst:GetChildren()) do walk(ch, depth + 1) end
-		end
-		walk(sg, 0)
-	end
-	if next(scoreboards) == nil then add(""); add("==== 2. no UI with ANTO / SYNO text found (open the scoreboard and dump again) ====") end
-
-	-- 3. script memory
-	add("")
-	add("==== 3. MEMORY (getgc tables mentioning anto / syno) ====")
-	if getgc then
-		local ok, objs = pcall(getgc, true)
-		local nT = 0
-		if ok then
-			for i, t in ipairs(objs) do
-				if nT >= 80 then break end
-				if type(t) == "table" then
-					local okP, found = pcall(function()
-						for k, v in next, t do
-							if hit(k) or (type(v) == "string" and hit(v)) then return { k = k, v = v } end
-						end
-					end)
-					if okP and found then
-						nT += 1
-						local keys, c = {}, 0
-						for k, v in next, t do
-							c += 1
-							if c > 12 then break end
-							local vs = typeof(v) == "Instance" and ("<" .. v:GetFullName() .. ">") or tostring(v)
-							keys[#keys + 1] = tostring(k) .. "=" .. string.sub(vs, 1, 50)
-						end
-						add(("[%d] %s=%s | %s"):format(nT, tostring(found.k), tostring(found.v), table.concat(keys, ", ")))
-					end
-				end
-				if i % 5000 == 0 then task.wait() end
-			end
-		end
-		add(("(%d tables)"):format(nT))
-	else
-		add("(your executor has no getgc)")
-	end
-
-	local path = CACHE .. "/eve_team_dump.txt"
-	local text = table.concat(out, "\n")
-	local okW = pcall(writefile, path, text)
-	print(("[Eve] Team dump: %d instance matches, %d scoreboard(s). Saved to %s"):format(nInst, (function()
-		local c = 0 for _ in pairs(scoreboards) do c += 1 end return c end)(), okW and path or "(write failed)"))
-	notify("Team dumper", okW and ("Saved to " .. path .. " in your executor's workspace folder.") or "Couldn't write the file.")
-end
--- Rig dumper: rigs in workspace.characters are numbered with an internal id, not the UserId the
--- scoreboard uses. This looks for what links the two: script-memory tables that contain a rig's id,
--- with any Player or UserId next to it marked, plus the rig's replication_streams remote.
--- Writes GardenOfEden/eve_rig_dump.txt.
-E.dumpRigs = function()
-	local out = {}
-	local function add(line) out[#out + 1] = line end
-	local chars = Workspace:FindFirstChild("characters")
-	if not chars then notify("Rig dumper", "workspace.characters not found."); return false end
-	local userIds = {}
-	for _, plr in ipairs(Players:GetPlayers()) do userIds[plr.UserId] = plr end
-	add(("you: %s UserId %d"):format(LP.Name, LP.UserId))
-	local ids, idSet = {}, {}
-	for _, m in ipairs(chars:GetChildren()) do
-		if m:IsA("Model") and tonumber(m.Name) and #ids < 6 then
-			ids[#ids + 1] = m.Name
-			idSet[m.Name] = true
-			idSet[tonumber(m.Name)] = m.Name
-		end
-	end
-	add("rigs checked: " .. table.concat(ids, ", "))
-	local streams = ReplicatedStorage:FindFirstChild("actions") and ReplicatedStorage.actions:FindFirstChild("replication_streams")
-	for _, id in ipairs(ids) do
-		local r = streams and streams:FindFirstChild(id)
-		if r then
-			local attrs = {}
-			for k, v in pairs(r:GetAttributes()) do attrs[#attrs + 1] = k .. "=" .. tostring(v) end
-			add(("stream %s (%s) attrs: %s children: %d"):format(id, r.ClassName, table.concat(attrs, ", "), #r:GetChildren()))
-		end
-	end
-	local function show(v)
-		if typeof(v) == "Instance" then
-			if v:IsA("Player") then return "<PLAYER " .. v.Name .. ">" end
-			return "<" .. v:GetFullName() .. ">"
-		end
-		if type(v) == "number" and userIds[v] then return tostring(v) .. " <USERID " .. userIds[v].Name .. ">" end
-		if type(v) == "string" and tonumber(v) and userIds[tonumber(v)] then return v .. " <USERID " .. userIds[tonumber(v)].Name .. ">" end
-		return string.sub(tostring(v), 1, 60)
-	end
-	add("")
-	add("==== memory tables containing a rig id ====")
-	if getgc then
-		local ok, objs = pcall(getgc, true)
-		local found = 0
-		if ok then
-			for i, t in ipairs(objs) do
-				if found >= 120 then break end
-				if type(t) == "table" then
-					local okP, rig = pcall(function()
-						for k, v in next, t do
-							if idSet[k] then return type(idSet[k]) == "string" and idSet[k] or tostring(k) end
-							if (type(v) == "string" or type(v) == "number") and idSet[v] then
-								return type(idSet[v]) == "string" and idSet[v] or tostring(v)
-							end
-						end
-					end)
-					if okP and rig then
-						found += 1
-						local parts, c, hasOwner = {}, 0, false
-						for k, v in next, t do
-							c += 1
-							if c > 16 then break end
-							local sv = show(v)
-							if string.find(sv, "<PLAYER", 1, true) or string.find(sv, "<USERID", 1, true) then hasOwner = true end
-							parts[#parts + 1] = tostring(k) .. "=" .. sv
-						end
-						add(("[rig %s]%s %s"):format(rig, hasOwner and " OWNER-LINK" or "", table.concat(parts, ", ")))
-					end
-				end
-				if i % 5000 == 0 then task.wait() end
-			end
-		end
-		add(("(%d tables)"):format(found))
-	else
-		add("(no getgc in this executor)")
-	end
-	local path = CACHE .. "/eve_rig_dump.txt"
-	local okW = pcall(writefile, path, table.concat(out, "\n"))
-	notify("Rig dumper", okW and ("Saved to " .. path) or "Couldn't write the file.")
 end
 E.rescan = function()
 	refreshFolders()
@@ -2418,10 +2060,6 @@ local function buildMisc(cols)
 
 	local qa = Card(cols[1], "Quick Actions", 2)
 	ButtonRow(qa, 1, { { "Force Rescan Folders", "rotate-ccw", false, E.rescan } })
-	ButtonRow(qa, 2, { { "Inspect nearest player", "scan", false, E.inspect } })
-	ButtonRow(qa, 3, { { "Team probe", "activity", false, E.probe } })
-	ButtonRow(qa, 4, { { "Team dumper", "save", true, E.dump } })
-	ButtonRow(qa, 5, { { "Rig dumper", "save", true, E.dumpRigs } })
 
 	local mm = Card(cols[2], "Custom Misc Modules", 1)
 	for i, mod in ipairs(E.miscModules) do
