@@ -1159,6 +1159,37 @@ end
 -- so that decides the side (the original only used it as a last resort, after team attributes that
 -- this game doesn't set reliably). Cached per model for 0.5 s: the original re-ran this, including a
 -- full GetDescendants() walk, several times per player every 0.4 s.
+-- ESP: a "team tag" is any BillboardGui / SurfaceGui inside the character, or a BillboardGui
+-- anywhere in your PlayerGui pointed at the character with Adornee (many games keep teammate
+-- name tags in PlayerGui rather than in the rig). Eve's own tags are in CoreGui, so never count.
+local adornees, adorneesAt = {}, -1
+local function playerGuiAdornees()
+	local now = os.clock()
+	if now - adorneesAt < 0.5 then return adornees end
+	adorneesAt, adornees = now, {}
+	local pg = LP:FindFirstChildOfClass("PlayerGui")
+	if pg then
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("BillboardGui") and d.Adornee then adornees[#adornees + 1] = d.Adornee end
+		end
+	end
+	return adornees
+end
+local function teamTagsOf(model)
+	local inside, adorned = {}, {}
+	for _, d in ipairs(model:GetDescendants()) do
+		if (d:IsA("BillboardGui") or d:IsA("SurfaceGui")) and d.Name ~= "ESP_Tag" then inside[#inside + 1] = d end
+	end
+	for _, a in ipairs(playerGuiAdornees()) do
+		if a == model or a:IsDescendantOf(model) then adorned[#adorned + 1] = a end
+	end
+	return inside, adorned
+end
+local function hasTeamTag(model)
+	local inside, adorned = teamTagsOf(model)
+	return #inside > 0 or #adorned > 0
+end
+
 local relCache = setmetatable({}, { __mode = "k" })
 local function getTeamRelation(model)
 	local c = relCache[model]
@@ -1168,13 +1199,7 @@ local function getTeamRelation(model)
 	local owner = safeResolveOwner(model)
 	local displayName = (owner and owner.DisplayName) or model.Name
 	local tColor = owner and owner.Team and owner.TeamColor and owner.TeamColor.Color or nil
-	local isFriendly = false
-	for _, desc in ipairs(model:GetDescendants()) do
-		if desc:IsA("BillboardGui") and desc.Name ~= "ESP_Tag" then
-			isFriendly = true
-			break
-		end
-	end
+	local isFriendly = hasTeamTag(model)
 	local teamLabel = isFriendly and "Ally" or "Enemy"
 	relCache[model] = { t = now, friendly = isFriendly, color = tColor, name = displayName, team = teamLabel }
 	return isFriendly, tColor, displayName, teamLabel
@@ -1785,6 +1810,30 @@ E.setMenuKey = function(newKey)
 	CFG.MenuKey = newKey
 	bindActionKey(CFG.MenuAction, newKey, handleMenuToggle)
 end
+-- prints what the team check sees on the nearest other player, to tune it to the game
+E.inspect = function()
+	local chars = Workspace:FindFirstChild("characters")
+	if not chars then notify("Inspect", "workspace.characters not found."); return false end
+	local best, bestDist
+	for _, m in ipairs(chars:GetChildren()) do
+		if m:IsA("Model") and not isMyModel(m) then
+			local d = getDistanceToModel(m)
+			if not bestDist or d < bestDist then best, bestDist = m, d end
+		end
+	end
+	if not best then notify("Inspect", "No other players in workspace.characters."); return false end
+	relCache[best] = nil
+	local inside, adorned = teamTagsOf(best)
+	local lines = { ("[Eve] Inspect %s (%dm): %s"):format(best:GetFullName(), math.floor(bestDist), hasTeamTag(best) and "ALLY" or "ENEMY") }
+	for _, g in ipairs(inside) do
+		lines[#lines + 1] = ("  in character: %s %s (Enabled=%s)"):format(g.ClassName, g:GetFullName(), tostring(g.Enabled))
+	end
+	for _, a in ipairs(adorned) do lines[#lines + 1] = "  PlayerGui tag adorned to: " .. a:GetFullName() end
+	for k, v in pairs(best:GetAttributes()) do lines[#lines + 1] = ("  attribute %s = %s"):format(k, tostring(v)) end
+	print(table.concat(lines, "\n"))
+	notify("Inspect: " .. best.Name, ("%s - %d tag(s) in character, %d from PlayerGui. Full list in the console (F9).")
+		:format(hasTeamTag(best) and "Ally" or "Enemy", #inside, #adorned))
+end
 E.rescan = function()
 	refreshFolders()
 	if enabled then scan() end
@@ -1948,6 +1997,7 @@ local function buildMisc(cols)
 
 	local qa = Card(cols[1], "Quick Actions", 2)
 	ButtonRow(qa, 1, { { "Force Rescan Folders", "rotate-ccw", false, E.rescan } })
+	ButtonRow(qa, 2, { { "Inspect nearest player", "scan", false, E.inspect } })
 
 	local mm = Card(cols[2], "Custom Misc Modules", 1)
 	for i, mod in ipairs(E.miscModules) do
