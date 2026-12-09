@@ -2125,6 +2125,86 @@ E.dump = function()
 		local c = 0 for _ in pairs(scoreboards) do c += 1 end return c end)(), okW and path or "(write failed)"))
 	notify("Team dumper", okW and ("Saved to " .. path .. " in your executor's workspace folder.") or "Couldn't write the file.")
 end
+-- Rig dumper: rigs in workspace.characters are numbered with an internal id, not the UserId the
+-- scoreboard uses. This looks for what links the two: script-memory tables that contain a rig's id,
+-- with any Player or UserId next to it marked, plus the rig's replication_streams remote.
+-- Writes GardenOfEden/eve_rig_dump.txt.
+E.dumpRigs = function()
+	local out = {}
+	local function add(line) out[#out + 1] = line end
+	local chars = Workspace:FindFirstChild("characters")
+	if not chars then notify("Rig dumper", "workspace.characters not found."); return false end
+	local userIds = {}
+	for _, plr in ipairs(Players:GetPlayers()) do userIds[plr.UserId] = plr end
+	add(("you: %s UserId %d"):format(LP.Name, LP.UserId))
+	local ids, idSet = {}, {}
+	for _, m in ipairs(chars:GetChildren()) do
+		if m:IsA("Model") and tonumber(m.Name) and #ids < 6 then
+			ids[#ids + 1] = m.Name
+			idSet[m.Name] = true
+			idSet[tonumber(m.Name)] = m.Name
+		end
+	end
+	add("rigs checked: " .. table.concat(ids, ", "))
+	local streams = ReplicatedStorage:FindFirstChild("actions") and ReplicatedStorage.actions:FindFirstChild("replication_streams")
+	for _, id in ipairs(ids) do
+		local r = streams and streams:FindFirstChild(id)
+		if r then
+			local attrs = {}
+			for k, v in pairs(r:GetAttributes()) do attrs[#attrs + 1] = k .. "=" .. tostring(v) end
+			add(("stream %s (%s) attrs: %s children: %d"):format(id, r.ClassName, table.concat(attrs, ", "), #r:GetChildren()))
+		end
+	end
+	local function show(v)
+		if typeof(v) == "Instance" then
+			if v:IsA("Player") then return "<PLAYER " .. v.Name .. ">" end
+			return "<" .. v:GetFullName() .. ">"
+		end
+		if type(v) == "number" and userIds[v] then return tostring(v) .. " <USERID " .. userIds[v].Name .. ">" end
+		if type(v) == "string" and tonumber(v) and userIds[tonumber(v)] then return v .. " <USERID " .. userIds[tonumber(v)].Name .. ">" end
+		return string.sub(tostring(v), 1, 60)
+	end
+	add("")
+	add("==== memory tables containing a rig id ====")
+	if getgc then
+		local ok, objs = pcall(getgc, true)
+		local found = 0
+		if ok then
+			for i, t in ipairs(objs) do
+				if found >= 120 then break end
+				if type(t) == "table" then
+					local okP, rig = pcall(function()
+						for k, v in next, t do
+							if idSet[k] then return type(idSet[k]) == "string" and idSet[k] or tostring(k) end
+							if (type(v) == "string" or type(v) == "number") and idSet[v] then
+								return type(idSet[v]) == "string" and idSet[v] or tostring(v)
+							end
+						end
+					end)
+					if okP and rig then
+						found += 1
+						local parts, c, hasOwner = {}, 0, false
+						for k, v in next, t do
+							c += 1
+							if c > 16 then break end
+							local sv = show(v)
+							if string.find(sv, "<PLAYER", 1, true) or string.find(sv, "<USERID", 1, true) then hasOwner = true end
+							parts[#parts + 1] = tostring(k) .. "=" .. sv
+						end
+						add(("[rig %s]%s %s"):format(rig, hasOwner and " OWNER-LINK" or "", table.concat(parts, ", ")))
+					end
+				end
+				if i % 5000 == 0 then task.wait() end
+			end
+		end
+		add(("(%d tables)"):format(found))
+	else
+		add("(no getgc in this executor)")
+	end
+	local path = CACHE .. "/eve_rig_dump.txt"
+	local okW = pcall(writefile, path, table.concat(out, "\n"))
+	notify("Rig dumper", okW and ("Saved to " .. path) or "Couldn't write the file.")
+end
 E.rescan = function()
 	refreshFolders()
 	if enabled then scan() end
@@ -2290,6 +2370,7 @@ local function buildMisc(cols)
 	ButtonRow(qa, 2, { { "Inspect nearest player", "scan", false, E.inspect } })
 	ButtonRow(qa, 3, { { "Team probe", "activity", false, E.probe } })
 	ButtonRow(qa, 4, { { "Team dumper", "save", true, E.dump } })
+	ButtonRow(qa, 5, { { "Rig dumper", "save", true, E.dumpRigs } })
 
 	local mm = Card(cols[2], "Custom Misc Modules", 1)
 	for i, mod in ipairs(E.miscModules) do
