@@ -26,6 +26,8 @@ adam/
   assets/             images only Adam uses (the hand)
 eve/
   main.lua            Eve's script (uses only shared assets)
+tools/
+  dumper.lua          full-game dumper (not a project; run it on its own)
 shared/
   assets/
     glow.png          soft radial glow
@@ -33,6 +35,17 @@ shared/
 ```
 
 Assets are downloaded on first run and cached in your executor's workspace under `GardenOfEden/`, mirroring these paths, so a shared icon is downloaded once for every project.
+
+## Tools
+
+**Game dumper** – dumps everything the client can see about the current game into files: the full instance tree (names, classes, attributes, tags, values, properties), every reachable script decompiled, what each loaded module returned, remotes and their client handlers, `_G` / `shared`, nil-parented instances, and script memory (`getgc`).
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/dumper.lua"))()
+-- options: loadstring(...)({ Properties = "all" | "important" | "none", Decompile = false, Memory = false, MaxDepth = 4 })
+```
+
+Output goes to `GardenOfEden/dumps/<PlaceId>_<time>/` in the executor's workspace; `summary.txt` lists what was written.
 
 ## Adding a project
 
