@@ -812,7 +812,10 @@ CFG = {
 	ShowEnemies    = true,
 	ShowTeammates  = true,
 	ShowDead       = true,
-	ShowNameTags   = true,
+	ShowNames      = false,     -- ESP: each part of the overhead tag has its own toggle
+	ShowTeamLabel  = false,
+	ShowDistance   = true,
+	ShowHealth     = true,
 	SkipSelf       = true,
 	ThroughWalls   = true,
 	UseTeamColor   = false,
@@ -1387,7 +1390,12 @@ local function computeFillColor(model, isDead)
 	return isTeammate and CFG.ColorTeammate or CFG.ColorEnemy
 end
 
--- ESP: the tag also has a health bar
+-- ESP: the tag is drawn when any of its parts is on
+local function tagsWanted()
+	return CFG.ShowNames or CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowHealth
+end
+
+-- ESP: the tag also has a health bar; its parts stack, so hidden ones leave no gap
 local function createBillboardTag(model, displayName, teamName, fillColor)
 	local adorneePart = model:FindFirstChild("Head") or getModelRoot(model)
 	if not adorneePart then return nil, nil, nil end
@@ -1397,8 +1405,14 @@ local function createBillboardTag(model, displayName, teamName, fillColor)
 	bb.Size = UDim2.fromOffset(150, 40)
 	bb.StudsOffset = Vector3.new(0, 2.6, 0)
 	bb.AlwaysOnTop = true
-	bb.Enabled = CFG.ShowNameTags
+	bb.Enabled = tagsWanted()
 	bb.Parent = hlContainer
+	local stack = Instance.new("UIListLayout")
+	stack.SortOrder = Enum.SortOrder.LayoutOrder
+	stack.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	stack.VerticalAlignment = Enum.VerticalAlignment.Bottom
+	stack.Padding = UDim.new(0, 1)
+	stack.Parent = bb
 	local nameLbl = Instance.new("TextLabel")
 	nameLbl.Size = UDim2.new(1, 0, 0, 16)
 	nameLbl.BackgroundTransparency = 1
@@ -1407,6 +1421,8 @@ local function createBillboardTag(model, displayName, teamName, fillColor)
 	nameLbl.TextColor3 = fillColor
 	nameLbl.TextStrokeTransparency = 0.35
 	nameLbl.TextSize = 12
+	nameLbl.LayoutOrder = 1
+	nameLbl.Visible = CFG.ShowNames
 	nameLbl.Parent = bb
 	local distLbl = Instance.new("TextLabel")
 	distLbl.Size = UDim2.new(1, 0, 0, 14)
@@ -1417,6 +1433,8 @@ local function createBillboardTag(model, displayName, teamName, fillColor)
 	distLbl.TextColor3 = Color3.fromRGB(230, 235, 245)
 	distLbl.TextStrokeTransparency = 0.4
 	distLbl.TextSize = 10
+	distLbl.LayoutOrder = 2
+	distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance
 	distLbl.Parent = bb
 	local hpBack = Instance.new("Frame")
 	hpBack.AnchorPoint = Vector2.new(0.5, 0)
@@ -1426,6 +1444,7 @@ local function createBillboardTag(model, displayName, teamName, fillColor)
 	hpBack.BackgroundTransparency = 0.2
 	hpBack.BorderSizePixel = 0
 	hpBack.Visible = false
+	hpBack.LayoutOrder = 3
 	hpBack.Parent = bb
 	local hpFill = Instance.new("Frame")
 	hpFill.Size = UDim2.fromScale(1, 1)
@@ -1483,7 +1502,7 @@ local function addOrUpdateESP(model, isDead)
 			and Enum.HighlightDepthMode.AlwaysOnTop
 			or  Enum.HighlightDepthMode.Occluded
 		if existing.tag then
-			existing.tag.Enabled = CFG.ShowNameTags
+			existing.tag.Enabled = tagsWanted()
 			existing.nameLbl.Text = displayName
 			existing.nameLbl.TextColor3 = fillColor
 		end
@@ -1673,14 +1692,21 @@ local function espStep(dt)
 				if entry.lastFill ~= fill then entry.hl.FillTransparency = fill; entry.lastFill = fill end
 				if entry.lastOutline ~= outline then entry.hl.OutlineTransparency = outline; entry.lastOutline = outline end
 				if entry.tag then
-					local on = CFG.ShowNameTags and (visibility > 0.15)
+					local on = tagsWanted() and (visibility > 0.15)
 					if entry.tag.Enabled ~= on then entry.tag.Enabled = on end
 					if on and entry.distLbl and now >= (entry.nextText or 0) then
 						entry.nextText = now + 0.1                       -- ESP: text and health bar at 10 Hz
-						local text = string.format("[%s] • %dm", entry.teamName, math.floor(dist))
-						if entry.distLbl.Text ~= text then entry.distLbl.Text = text end
+						local text
+						if CFG.ShowTeamLabel and CFG.ShowDistance then
+							text = string.format("[%s] • %dm", entry.teamName, math.floor(dist))
+						elseif CFG.ShowTeamLabel then
+							text = "[" .. entry.teamName .. "]"
+						elseif CFG.ShowDistance then
+							text = math.floor(dist) .. "m"
+						end
+						if text and entry.distLbl.Text ~= text then entry.distLbl.Text = text end
 						if entry.hpBack then
-							if hum and not entry.isDead and hum.MaxHealth > 0 then
+							if CFG.ShowHealth and hum and not entry.isDead and hum.MaxHealth > 0 then
 								local f = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
 								if entry.lastHp ~= f then
 									entry.lastHp = f
@@ -1864,11 +1890,15 @@ E.isEnabled = function() return enabled end
 E.count = countActive
 E.setEnabled = setEnabled
 E.pulse = triggerTacticalPulse
-E.setShowNameTags = function(state)
-	CFG.ShowNameTags = state
+E.setTagPart = function(key, state)      -- ShowNames / ShowTeamLabel / ShowDistance / ShowHealth
+	CFG[key] = state
 	for _, entry in pairs(active) do
 		if entry.tag then
-			entry.tag.Enabled = state
+			entry.tag.Enabled = tagsWanted()
+			entry.nameLbl.Visible = CFG.ShowNames
+			entry.distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance
+			entry.nextText, entry.lastHp = 0, nil        -- redraw text and health bar on the next frame
+			if not CFG.ShowHealth and entry.hpBack then entry.hpBack.Visible = false end
 		end
 	end
 end
@@ -2043,14 +2073,19 @@ local function buildVisuals(cols)
 	local vc = Card(cols[1], "Vision Controls", 1)
 	ToggleRow(vc, 1, true, "Enable Vision", "Highlight players (" .. CFG.ToggleKey.Name .. ")", E.isEnabled(), E.setEnabled, "esp")
 	ButtonRow(vc, 2, { { "Tactical Pulse (" .. CFG.PulseDuration .. "s Scan)", "scan", true, E.pulse } })
-	ToggleRow(vc, 3, false, "Overhead Name & Distance", "Name, side, distance and health", CFG.ShowNameTags, E.setShowNameTags)
 
-	local tf = Card(cols[1], "Target Filters", 2)
+	local tg = Card(cols[1], "Overhead Tag", 2)
+	ToggleRow(tg, 1, true, "Names", "The player's name", CFG.ShowNames, function(v) E.setTagPart("ShowNames", v) end)
+	ToggleRow(tg, 2, false, "Team", "Ally / Enemy label", CFG.ShowTeamLabel, function(v) E.setTagPart("ShowTeamLabel", v) end)
+	ToggleRow(tg, 3, false, "Distance", "How far away they are", CFG.ShowDistance, function(v) E.setTagPart("ShowDistance", v) end)
+	ToggleRow(tg, 4, false, "Health bar", "Their remaining health", CFG.ShowHealth, function(v) E.setTagPart("ShowHealth", v) end)
+
+	local tf = Card(cols[1], "Target Filters", 3)
 	CfgToggle(tf, 1, true, "Show Enemies", "Players without a team tag", "ShowEnemies")
 	CfgToggle(tf, 2, false, "Show Teammates", "Players with the game's team tag over them", "ShowTeammates")
 	CfgToggle(tf, 3, false, "Through Walls", "Off: only highlight what you can see", "ThroughWalls")
 
-	local st = Card(cols[1], "Status", 3)
+	local st = Card(cols[1], "Status", 4)
 	local r = Row(st, 40, 1, true)
 	text({ Text = "Highlighted", TextColor3 = C.g3, Size = UDim2.new(1, -120, 1, 0), Parent = r })
 	local count = text({ Text = "", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 120, 1, 0),
