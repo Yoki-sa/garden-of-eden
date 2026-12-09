@@ -1858,83 +1858,86 @@ E.inspect = function()
 	notify("Inspect", ("Listed the %d nearest other players in the console (F9). You: %s"):format(
 		math.min(3, #others), #mine > 0 and "recognised" or "NOT recognised"))
 end
--- Team probe: Deadline's rigs are numbered with nothing inside them, so search the rest of the game
--- for whatever marks teammates (overhead tags, team folders, links to the rigs) and print it.
+-- Team probe: rigs are numbered with nothing inside them, and no world GUI points at them, so the
+-- teammate tags must be drawn from your PlayerGui (GUID-named UIs) or decided by game state.
+-- This dumps both: every PlayerGui UI (billboards with what they're pointed at, screen UIs with
+-- their visible text), and any team-like fields in the game's shared_state module.
 E.probe = function()
 	local chars = Workspace:FindFirstChild("characters")
-	if not chars then notify("Team probe", "workspace.characters not found."); return false end
-	local rigs, rigByName = {}, {}
-	for _, m in ipairs(chars:GetChildren()) do
-		if m:IsA("Model") then
-			rigs[m] = true
-			rigByName[m.Name] = m
-		end
-	end
-	local out = {}
-	local function add(line) out[#out + 1] = line end
-	local function rigOf(inst)                     -- the rig an instance sits in or points at, if any
+	local rigs = {}
+	if chars then for _, m in ipairs(chars:GetChildren()) do rigs[m] = true end end
+	local function rigOf(inst)
 		local cur = inst
 		while cur and cur ~= game do
 			if rigs[cur] then return cur end
 			cur = cur.Parent
 		end
 	end
-	local function texts(gui)
+	local out = {}
+	local function add(line) out[#out + 1] = line end
+	local function sampleTexts(gui, n)
 		local t = {}
 		for _, d in ipairs(gui:GetDescendants()) do
-			if d:IsA("TextLabel") or d:IsA("TextButton") then
-				if d.Text ~= "" then t[#t + 1] = string.format("%q", d.Text) end
-				if #t >= 3 then break end
+			if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" and d.Visible then
+				t[#t + 1] = string.format("%q", string.sub(d.Text, 1, 30))
+				if #t >= n then break end
 			end
 		end
 		return table.concat(t, " ")
 	end
 
-	add(("[Eve] Probe - you: %s, Team=%s, Neutral=%s"):format(LP.Name, tostring(LP.Team), tostring(LP.Neutral)))
-	for k, v in pairs(LP:GetAttributes()) do add(("    you: attribute %s = %s"):format(k, tostring(v))) end
-	local myRig
-	for m in pairs(rigs) do if isMyModel(m) then myRig = m end end
-	if myRig then
-		add("    your rig: " .. myRig:GetFullName())
-		for k, v in pairs(myRig:GetAttributes()) do add(("    your rig: attribute %s = %s"):format(k, tostring(v))) end
-	end
-
-	local places = { Workspace, ReplicatedStorage, Players }
+	add(("[Eve] Probe2 - you: %s, rigs in workspace.characters: %d"):format(LP.Name, chars and #chars:GetChildren() or 0))
 	local pg = LP:FindFirstChildOfClass("PlayerGui")
-	local guiCount, linkCount, nameCount = 0, 0, 0
-	for _, place in ipairs(places) do
-		local ok, all = pcall(function() return place:GetDescendants() end)
-		if ok then
-			for _, d in ipairs(all) do
-				if (d:IsA("BillboardGui") or d:IsA("SurfaceGui")) and guiCount < 40 then
-					guiCount += 1
-					local target = d:IsA("BillboardGui") and d.Adornee or nil
-					local rig = rigOf(d) or (target and rigOf(target))
-					add(("[Eve] GUI %s %s | adornee %s | enabled %s | rig %s | %s"):format(d.ClassName, d:GetFullName(),
-						target and target:GetFullName() or "-", tostring(d.Enabled), rig and rig.Name or "-", texts(d)))
-				elseif d:IsA("ObjectValue") and d.Value and rigOf(d.Value) and not rigOf(d) and linkCount < 40 then
-					linkCount += 1
-					add(("[Eve] LINK %s -> %s"):format(d:GetFullName(), d.Value:GetFullName()))
-				elseif rigByName[d.Name] and not rigOf(d) and nameCount < 40 then
-					nameCount += 1
-					add(("[Eve] SAME NAME %s (%s)"):format(d:GetFullName(), d.ClassName))
-				elseif d:IsA("ValueBase") and not d:IsA("ObjectValue") and rigByName[tostring(d.Value)] and nameCount < 40 then
-					nameCount += 1
-					add(("[Eve] VALUE %s = %s"):format(d:GetFullName(), tostring(d.Value)))
+	if pg then
+		for _, g in ipairs(pg:GetChildren()) do
+			local line = ("[Eve] PG %s (%s)"):format(g.Name, g.ClassName)
+			if g:IsA("LayerCollector") then line ..= " enabled=" .. tostring(g.Enabled) end
+			add(line .. " descendants=" .. #g:GetDescendants() .. " " .. sampleTexts(g, 4))
+			-- billboards anywhere inside it, and what they're pointed at
+			local shown = 0
+			for _, d in ipairs(g:GetDescendants()) do
+				if d:IsA("BillboardGui") and shown < 8 then
+					shown += 1
+					local a = d.Adornee
+					local rig = a and rigOf(a)
+					add(("[Eve]     billboard %s | adornee %s | rig %s | enabled %s | %s"):format(d.Name,
+						a and a:GetFullName() or "-", rig and rig.Name or "-", tostring(d.Enabled), sampleTexts(d, 2)))
 				end
+			end
+			if g:IsA("BillboardGui") then
+				local a = g.Adornee
+				local rig = a and rigOf(a)
+				add(("[Eve]     itself: adornee %s | rig %s"):format(a and a:GetFullName() or "-", rig and rig.Name or "-"))
 			end
 		end
 	end
-	if pg then
-		local names = {}
-		for _, g in ipairs(pg:GetChildren()) do names[#names + 1] = g.Name end
-		add("[Eve] PlayerGui children: " .. table.concat(names, ", "))
+	-- team-like fields in the game's shared state (needs require)
+	local ok, mod = pcall(function() return require(ReplicatedStorage.module.shared_state) end)
+	if ok and type(mod) == "table" then
+		local found = 0
+		local function scanTable(t, path, depth)
+			if depth > 3 or found >= 40 then return end
+			for k, v in pairs(t) do
+				local key = tostring(k)
+				local lk = string.lower(key)
+				if string.find(lk, "team") or string.find(lk, "squad") or string.find(lk, "side") or string.find(lk, "faction")
+					or string.find(lk, "friend") or string.find(lk, "ally") then
+					found += 1
+					local shownV = type(v) == "table" and ("table{" .. (function() local c = 0 for _ in pairs(v) do c += 1 end return c end)() .. "}") or tostring(v)
+					add(("[Eve] STATE %s.%s = %s"):format(path, key, shownV))
+				end
+				if type(v) == "table" then scanTable(v, path .. "." .. key, depth + 1) end
+			end
+		end
+		scanTable(mod, "shared_state", 0)
+		add(("[Eve] STATE scan done: %d team-like fields"):format(found))
+	else
+		add("[Eve] STATE: couldn't require ReplicatedStorage.module.shared_state")
 	end
-	add(("[Eve] Probe done: %d tag GUIs, %d links, %d name matches"):format(guiCount, linkCount, nameCount))
-	for i = 1, #out, 25 do                       -- the console clips very long prints, so print in chunks
-		print(table.concat(out, "\n", i, math.min(i + 24, #out)))
+	for n = 1, #out, 25 do
+		print(table.concat(out, "\n", n, math.min(n + 24, #out)))
 	end
-	notify("Team probe", ("Found %d tag GUIs, %d links, %d name matches. Details in the console (F9)."):format(guiCount, linkCount, nameCount))
+	notify("Team probe", "Done - details in the console (F9).")
 end
 E.rescan = function()
 	refreshFolders()
