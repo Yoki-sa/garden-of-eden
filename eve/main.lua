@@ -1278,6 +1278,56 @@ local function hasTeamTag(model)
 	return #inside > 0 or #adorned > 0
 end
 
+-- ESP: Deadline's own answer. Its client keeps a controller table per rig in script memory with
+-- humanoid_root_part (the rig's root part) and is_player_friendly (true = your team), and a second
+-- table pairing ingame_id (the rig's number) with the Player. A background thread finds them with
+-- getgc every few seconds (sooner when a new rig shows up); is_player_friendly is then read live.
+local rigCtl = setmetatable({}, { __mode = "k" })       -- rig model -> controller table
+local rigOwner = {}                                       -- rig number (string) -> Player
+local gcBusy, gcLast, gcWanted = false, -100, false
+local function scanGameMemory()
+	if gcBusy or not getgc then return end
+	gcBusy = true
+	local chars = Workspace:FindFirstChild("characters")
+	local ok, objs = pcall(getgc, true)
+	if ok and chars then
+		for i, t in ipairs(objs) do
+			if type(t) == "table" then
+				pcall(function()
+					local friendly = rawget(t, "is_player_friendly")
+					if friendly ~= nil then
+						local root = rawget(t, "humanoid_root_part")
+						if typeof(root) == "Instance" and root.Parent and root.Parent.Parent == chars then
+							rigCtl[root.Parent] = t
+						end
+					else
+						local id, plr = rawget(t, "ingame_id"), rawget(t, "player")
+						if id ~= nil and typeof(plr) == "Instance" and plr:IsA("Player") then rigOwner[tostring(id)] = plr end
+					end
+				end)
+			end
+			if i % 20000 == 0 then task.wait() end   -- spread the scan over frames
+		end
+	end
+	gcLast, gcBusy, gcWanted = os.clock(), false, false
+end
+task.spawn(function()
+	while hlContainer.Parent do
+		if enabled and (gcWanted or os.clock() - gcLast > 4) then scanGameMemory() end
+		task.wait(0.5)
+	end
+end)
+-- true / false from the game, or nil while this rig's controller hasn't been found yet
+local function memFriendly(model)
+	local t = rigCtl[model]
+	if t then
+		local f = rawget(t, "is_player_friendly")
+		if f ~= nil then return f == true end
+	end
+	gcWanted = true
+	return nil
+end
+
 local relCache = setmetatable({}, { __mode = "k" })
 local function getTeamRelation(model)
 	local c = relCache[model]
@@ -1285,10 +1335,11 @@ local function getTeamRelation(model)
 	if c and now - c.t < 0.5 then return c.friendly, c.color, c.name, c.team end
 
 	local owner = safeResolveOwner(model)
-	owner = owner or tagMateOf(model)
+	owner = owner or rigOwner[model.Name] or tagMateOf(model)
 	local displayName = (owner and owner.DisplayName) or model.Name
 	local tColor = owner and owner.Team and owner.TeamColor and owner.TeamColor.Color or nil
-	local isFriendly = hasTeamTag(model)
+	local isFriendly = memFriendly(model)
+	if isFriendly == nil then isFriendly = hasTeamTag(model) end      -- fallback until memory is read
 	local teamLabel = isFriendly and "Ally" or "Enemy"
 	relCache[model] = { t = now, friendly = isFriendly, color = tColor, name = displayName, team = teamLabel }
 	return isFriendly, tColor, displayName, teamLabel
