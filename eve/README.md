@@ -19,7 +19,7 @@ A port of the original ESP Suite script onto the Garden of Eden UI. World, Misc 
 Tabs:
 
 - **Visuals** – Player ESP (on/off, teammates, through walls, tactical pulse, highlight count), Overhead Tag (name, team, distance, health), Range & Style, Throwables (grenades, grenade paths, molotov fire).
-- **Combat** – Aim Assist (hold right mouse; aim point, field of view, strength, visible only, FOV circle), Triggerbot, Weapon (recoil and spread sliders, no suppression, bullet path, hitmarker, crosshair), Movement (infinite stamina).
+- **Combat** – Aim Assist (hold right mouse; aim point, field of view, strength, visible only, FOV circle), Triggerbot, Bullet Redirect (every shot is sent at the enemy nearest the screen centre, with drop, wind and lead; needs hookfunction), Weapon (recoil and spread sliders, no suppression, bullet path, hitmarker from the game's own hit reports, crosshair), Movement (infinite stamina).
 - **World** – Lighting (fullbright, no weather, time of day, fog), Battlefield Effects (smoke opacity, no flashbang, every tracer, tracer size, IR lasers & lights without night vision), Sound rings.
 - **Misc** – Keybinds, Session (anti-AFK, ping warning and readout), Server (rejoin, server hop), Settings (save / load; saved settings load on start).
 
