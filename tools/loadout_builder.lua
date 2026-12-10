@@ -283,18 +283,32 @@ local function buy()
 	end
 end
 
-local ok, err = pcall(loadGame)
-if not ok then say("<font color=\"#ff7070\">Couldn't load the game's modules: " .. tostring(err) .. "</font>") end
 -- Clicks on a CoreGui window run as Roblox's own core scripts, which aren't allowed to load the game's
 -- modules (the game loads some of them only when first used). So a click only queues the job, and this
 -- worker, started now with the executor's permissions, runs it.
+-- The executor runs at core-script level, and a core-script thread may never load a game module (the
+-- game loads a part's module the first time it's looked at). So the worker drops to a normal game
+-- script's level (identity 2) while it runs the game's code, and goes back up after. The window is only
+-- touched by the updater above, so it doesn't matter that identity 2 can't reach CoreGui.
+local setId = setthreadidentity or set_thread_identity or setidentity or (syn and syn.set_thread_identity)
+local getId = getthreadidentity or get_thread_identity or getidentity or (syn and syn.get_thread_identity)
+local function asGame(fn)
+	local old = getId and getId() or 8
+	if setId then pcall(setId, 2) end
+	local okRun, errRun = pcall(fn)
+	if setId then pcall(setId, old) end
+	return okRun, errRun
+end
 local job
 task.spawn(function()
+	local okLoad, errLoad = asGame(loadGame)
+	if not okLoad then say("<font color=\"#ff7070\">Couldn't load the game's modules: " .. tostring(errLoad) .. "</font>") end
+	if not setId then say("Note: your executor has no setthreadidentity, so the game may refuse to load parts.") end
 	while gui.Parent do
 		if job then
 			local j = job
 			job = nil
-			local okJob, errJob = pcall(j)
+			local okJob, errJob = asGame(j)
 			if not okJob then busy = false; say("<font color=\"#ff7070\">" .. tostring(errJob) .. "</font>") end
 		end
 		task.wait()
