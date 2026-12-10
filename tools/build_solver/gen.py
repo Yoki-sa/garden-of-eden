@@ -46,7 +46,11 @@ for key, (w, rc, rd, parts) in BUILDS.items():
         ok, why = fits(name, slot[2], w)
         if not ok: problems.append('%s does not mount here: %s' % (name, why))
         if P[name]['gp']: problems.append(name + ' needs a gamepass')
-        if P[name]['unknown']: unverified.append(name)
+        if P[name]['unknown']:
+            unverified.append(name)
+            # rules unknown: only the slot's default, ammo, or the sight you already ran on the AR-15
+            if picked and name != slot[1] and not slot[0].startswith('ammo_') and not name.startswith('holostar_aero'):
+                problems.append(name + ': its rules are not in the dump and it is not the slot default')
         placed.append((name, slot))
         if picked: prices.append((name, int(P[name]['price'])))
         return [node(s) for s in P[name]['slots']]

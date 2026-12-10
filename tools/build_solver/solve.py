@@ -109,7 +109,10 @@ def add(a, b): return tuple(x + y for x, y in zip(a, b))
 @functools.lru_cache(None)
 def best(cls, default, mts, depth=0):
     if cls in SKIP or depth > 14: return ZERO, ()
-    cands = [it for it in items.get(cls, []) if fits(it, mts) and not it["gp"]]
+    # a part whose module the dump couldn't read has unknown rules: only the slot's own default (the game
+    # guarantees it fits) or ammo (any round of the magazine's calibre fits) may be used
+    cands = [it for it in items.get(cls, []) if fits(it, mts) and not it["gp"]
+             and (not it["unknown"] or it["name"] == default or cls.startswith("ammo_"))]
     opts = []
     if default is None: opts.append((ZERO, ()))          # optional slot: may stay empty
     for it in cands:
