@@ -4,6 +4,7 @@ D=json.load(open('parts.json')); P=D['parts']; RAILS=set(D['rails'])
 P['5.56x45_centrefire_mag5100_100r_mag']['slots']=[['ammo_556x45','5.56x45_federal_m193_55gr_fmjbt',None,[]]]
 P['holostar_aero_low_mount']['slots']=[['holostar_aero_series',None,None,[]]]
 exec(open('builds.py').read())
+ROOTMT = {'MK-17': None, 'AR-15': ('regular',)}   # from data.item.<gun>.defaults map
 def lua_str(s): return '"' + s.replace('\\','\\\\').replace('"','\\"') + '"'
 
 def fits(name, mts, weapon):
@@ -71,7 +72,7 @@ for key, (w, rc, rd, parts) in BUILDS.items():
         if not name: return 'false'
         sub = place(name, slot, bool(pick))
         return '{' + (lua_str(pick) if pick else '""') + (', {' + ', '.join(sub) + '}' if sub else '') + '}'
-    tree = node((rc, rd, None, []))
+    tree = node((rc, rd, ROOTMT.get(key), []))
     for i in range(len(parts)):
         if i not in used: problems.append('not placed: ' + parts[i][1])
     # incompatibility patterns, as check_compatibility evaluates them

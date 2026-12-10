@@ -129,7 +129,8 @@ if len(sys.argv) > 6:
     for c, lst in items.items():
         for it in lst: allp[it["name"]] = {"class": c, "slots": it["slots"], "unknown": it["unknown"], "price": stats.get(it["name"], {}).get("price", 0), "mountable": sorted(it["mountable"]) if it["mountable"] is not None else None, "inc": it["inc"], "cat": it["cat"], "gp": it["gp"]}
     json.dump({"parts": allp, "rails": sorted(RAILS)}, open(sys.argv[6], "w"))
-v, picks = best(sys.argv[4], sys.argv[5], None)
+ROOT_MT = tuple(x for x in os.environ.get("ROOT_MT", "").split(",") if x) or None   # the gun's root slot mount_type
+v, picks = best(sys.argv[4], sys.argv[5], ROOT_MT)
 print("TOTAL: damage +%.2f  fire rate +%.3f  velocity +%.0f  mag %d  weight %.2f" % v)
 for c, p in picks: print(f"  {c:38} {p}")
 print("SPEC")
