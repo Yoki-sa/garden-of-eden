@@ -862,80 +862,6 @@ CFG = {
 			end,
 		},
 		{
-			Name    = "No Spread / Deviation",
-			Default = false,
-			OnToggle = function(state)
-				local rs = game:GetService("ReplicatedStorage")
-				local success, module = pcall(function()
-					return require(rs.module.shared_state)
-				end)
-
-				if not success or not module or not module.SHARED_STATE then
-					warn("[Custom Slot 1] Could not load SHARED_STATE")
-					return
-				end
-
-				local stats = module.SHARED_STATE
-
-				if state then
-					if stats.plr_barrel_deviation then
-						if _G.OrigBarrelDev == nil then
-							_G.OrigBarrelDev = stats.plr_barrel_deviation.value
-						end
-						stats.plr_barrel_deviation.value = 0
-					end
-
-					if stats.plr_buck_barrel_deviation then
-						if _G.OrigBuckDev == nil then
-							_G.OrigBuckDev = stats.plr_buck_barrel_deviation.value
-						end
-						stats.plr_buck_barrel_deviation.value = 0
-					end
-				else
-					if stats.plr_barrel_deviation and _G.OrigBarrelDev ~= nil then
-						stats.plr_barrel_deviation.value = _G.OrigBarrelDev
-						_G.OrigBarrelDev = nil
-					end
-
-					if stats.plr_buck_barrel_deviation and _G.OrigBuckDev ~= nil then
-						stats.plr_buck_barrel_deviation.value = _G.OrigBuckDev
-						_G.OrigBuckDev = nil
-					end
-				end
-			end,
-		},
-		{
-			Name    = "No Recoil",
-			Default = false,
-			OnToggle = function(state)
-				local rs = game:GetService("ReplicatedStorage")
-				local success, module = pcall(function()
-					return require(rs.module.shared_state)
-				end)
-
-				if not success or not module or not module.SHARED_STATE then
-					warn("[No Recoil] Could not load SHARED_STATE")
-					return
-				end
-
-				local stats = module.SHARED_STATE
-
-				if state then
-					if typeof(stats.plr_recoil) == "table" and stats.plr_recoil.value ~= nil then
-						if _G.OrigRecoil == nil then
-							_G.OrigRecoil = stats.plr_recoil.value
-						end
-						stats.plr_recoil.value = 0
-					end
-				else
-					if typeof(stats.plr_recoil) == "table" and _G.OrigRecoil ~= nil then
-						stats.plr_recoil.value = _G.OrigRecoil
-						_G.OrigRecoil = nil
-					end
-				end
-			end,
-		},
-		{
 			Name    = "Client Hitmarker",
 			Default = true,
 			OnToggle = function(state)
@@ -1387,7 +1313,8 @@ local function getTeamRelation(model)
 	local tColor = owner and owner.Team and owner.TeamColor and owner.TeamColor.Color or nil
 	local side = (f == nil and "?") or (f and "Ally" or "Enemy")
 	local tn = teamName(rigTeam(model, owner))
-	return f == true, tColor, (owner and owner.DisplayName) or model.Name, tn and (side .. " · " .. tn) or side, f ~= nil
+	local name = (owner and owner.DisplayName) or (rigCtl[model] and rawget(rigCtl[model], "user_id") == nil and "Bot") or model.Name
+	return f == true, tColor, name, tn and (side .. " · " .. tn) or side, f ~= nil
 end
 
 local function countActive()
@@ -2033,6 +1960,18 @@ end
 E.miscModules = CFG.MiscModules
 E.miscState = miscState
 E.setMisc = runModuleCallback
+E.findMisc = function(name)
+	for _, mod in ipairs(CFG.MiscModules) do if mod.Name == name then return mod end end
+	return nil
+end
+-- used by aim assist / triggerbot: same team and life rules as the ESP
+E.relation = getTeamRelation
+E.cfg = function() return CFG end
+E.isMine = isMyModel
+E.alive = function(model)
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	return not (hum and hum.Health <= 0)
+end
 end
 
 ------------------------------------------------------------------------------------------------ game features
@@ -2270,6 +2209,212 @@ GF.ping = function()
 	return ok and p or 0
 end
 
+-- more of the game's own switches ----------------------------------------------------------------------
+GS.allTracers, GS.tracerSize, GS.bulletPath, GS.grenadePath, GS.noWeather = false, 1, false, false, false
+GF.setAllTracers = function(on)                       -- every bullet leaves a tracer, so you see where shots come from
+	GS.allTracers = on
+	setOverride("sv_force_tracers", if on then true else nil)
+end
+GF.setTracerSize = function(v)                        -- share of the game's size (0.5)
+	GS.tracerSize = v
+	local st = shared()
+	local base = originals.sv_tracer_size or (st and st.sv_tracer_size and st.sv_tracer_size.value) or 0.5
+	setOverride("sv_tracer_size", if v ~= 1 then base * v else nil)
+end
+GF.setBulletPath = function(on)                       -- the game's debug lines: barrel direction and the real shot
+	GS.bulletPath = on
+	setOverride("dbg_show_shot_trajectory", if on then true else nil)
+end
+GF.setGrenadePath = function(on)                      -- the game's debug lines for grenade flights, kept 10 s
+	GS.grenadePath = on
+	setOverride("dbg_grenade", if on then true else nil)
+end
+GF.setNoWeather = function(on)
+	GS.noWeather = on
+	setOverride("dbg_disable_weather", if on then true else nil)
+end
+
+-- aim assist / triggerbot / crosshair -------------------------------------------------------------------
+-- Targets are rigs in workspace.characters that the ESP's team check says are enemies (never unknown
+-- ones). Aim assist moves the mouse toward the target while you hold right mouse (aiming down sights).
+GS.aim, GS.aimFov, GS.aimSmooth, GS.aimPart, GS.aimVisible, GS.aimCircle = false, 140, 0.3, "head", true, true
+GS.trigger, GS.triggerDelay, GS.crosshair = false, 0.05, false
+local aimGui = Instance.new("ScreenGui")
+aimGui.Name, aimGui.IgnoreGuiInset, aimGui.ResetOnSpawn, aimGui.DisplayOrder = "Eve.Aim", true, false, 999
+aimGui.Parent = CoreGui
+local circle = Instance.new("Frame")
+circle.AnchorPoint, circle.BackgroundTransparency, circle.Visible = Vector2.new(0.5, 0.5), 1, false
+circle.Parent = aimGui
+local cc = Instance.new("UICorner"); cc.CornerRadius = UDim.new(1, 0); cc.Parent = circle
+local cs = Instance.new("UIStroke"); cs.Color, cs.Thickness, cs.Transparency = Color3.new(1, 1, 1), 1, 0.35; cs.Parent = circle
+local cross = Instance.new("Frame")
+cross.AnchorPoint, cross.Position, cross.Size = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(18, 18)
+cross.BackgroundTransparency, cross.Visible = 1, false
+cross.Parent = aimGui
+for _, sz in ipairs({ UDim2.fromOffset(18, 2), UDim2.fromOffset(2, 18) }) do
+	local line = Instance.new("Frame")
+	line.AnchorPoint, line.Position, line.Size = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), sz
+	line.BackgroundColor3, line.BorderSizePixel = Color3.new(1, 1, 1), 0
+	local st = Instance.new("UIStroke"); st.Color, st.Thickness, st.Transparency = Color3.new(0, 0, 0), 1, 0.4; st.Parent = line
+	line.Parent = cross
+end
+GF.setCrosshair = function(on) GS.crosshair = on; cross.Visible = on end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+local function rayFilter()
+	local list = {}
+	local ign = Workspace:FindFirstChild("ignore")
+	if ign then list[#list + 1] = ign end
+	local chars = Workspace:FindFirstChild("characters")
+	if chars then
+		for _, m in ipairs(chars:GetChildren()) do if E.isMine(m) then list[#list + 1] = m end end
+	end
+	if LocalPlayer.Character then list[#list + 1] = LocalPlayer.Character end
+	rayParams.FilterDescendantsInstances = list
+end
+local function rigOf(part)
+	local chars = Workspace:FindFirstChild("characters")
+	local cur = part
+	while cur and cur.Parent ~= chars do cur = cur.Parent end
+	return cur
+end
+local function isEnemyRig(m)
+	if not (m and m:IsA("Model")) or E.isMine(m) or not E.alive(m) then return false end
+	local isTeammate, _, _, _, known = E.relation(m)
+	return known and not isTeammate
+end
+local function bestTarget(cam, mouse)
+	local chars = Workspace:FindFirstChild("characters")
+	if not chars then return nil end
+	local best, bestD = nil, GS.aimFov
+	for _, m in ipairs(chars:GetChildren()) do
+		if isEnemyRig(m) then
+			local part = m:FindFirstChild(GS.aimPart) or m:FindFirstChild("head")
+			if part and part:IsA("BasePart") then
+				local sp, onScreen = cam:WorldToViewportPoint(part.Position)
+				if onScreen then
+					local d = (Vector2.new(sp.X, sp.Y) - mouse).Magnitude
+					if d < bestD then
+						local ok = true
+						if GS.aimVisible then
+							local origin = cam.CFrame.Position
+							local hit = Workspace:Raycast(origin, part.Position - origin, rayParams)
+							ok = hit ~= nil and hit.Instance:IsDescendantOf(m)
+						end
+						if ok then best, bestD = part, d end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+local filterAt, lastShot = 0, 0
+local aimConn = RunService.RenderStepped:Connect(function()
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	local mouse = UIS:GetMouseLocation()
+	circle.Visible = GS.aim and GS.aimCircle
+	if circle.Visible then
+		circle.Position = UDim2.fromOffset(mouse.X, mouse.Y)
+		circle.Size = UDim2.fromOffset(GS.aimFov * 2, GS.aimFov * 2)
+	end
+	if not (GS.aim or GS.trigger) then return end
+	local now = os.clock()
+	if now - filterAt > 1 then filterAt = now; rayFilter() end
+	if GS.aim and mousemoverel and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+		local part = bestTarget(cam, mouse)
+		if part then
+			local sp = cam:WorldToViewportPoint(part.Position)
+			local dx, dy = (sp.X - mouse.X) * GS.aimSmooth, (sp.Y - mouse.Y) * GS.aimSmooth
+			if math.abs(dx) + math.abs(dy) > 0.5 then mousemoverel(dx, dy) end
+		end
+	end
+	if GS.trigger and mouse1click and now - lastShot > 0.12 then
+		local ray = cam:ViewportPointToRay(mouse.X, mouse.Y)
+		local hit = Workspace:Raycast(ray.Origin, ray.Direction * 1500, rayParams)
+		if hit and isEnemyRig(rigOf(hit.Instance)) then
+			lastShot = now
+			task.delay(GS.triggerDelay, function() pcall(mouse1click) end)
+		end
+	end
+end)
+GF.setAim = function(on)
+	GS.aim = on
+	if on and not mousemoverel then notify("Aim Assist", "Your executor has no mousemoverel, so this can't move the mouse.") end
+end
+GF.setTrigger = function(on)
+	GS.trigger = on
+	if on and not mouse1click then notify("Triggerbot", "Your executor has no mouse1click, so this can't fire.") end
+end
+
+-- server -------------------------------------------------------------------------------------------------
+local TeleportService = ref(game:GetService("TeleportService"))
+GF.rejoin = function()
+	TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer)
+end
+GF.serverHop = function()
+	local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100"):format(game.PlaceId)
+	local data = HttpService:JSONDecode(game:HttpGet(url))
+	local options = {}
+	for _, srv in ipairs(data.data or {}) do
+		if srv.id ~= game.JobId and (srv.playing or 0) < (srv.maxPlayers or 0) then options[#options + 1] = srv.id end
+	end
+	if #options == 0 then error("no other server with a free slot") end
+	TeleportService:TeleportToPlaceInstance(game.PlaceId, options[math.random(#options)], LocalPlayer)
+end
+
+-- config: Eve's settings in the executor workspace, loaded on start --------------------------------------
+local CONFIG_FILE = CACHE .. "/eve/config.json"
+local SETTERS = {
+	recoil = GF.setRecoil, spread = GF.setSpread, noSuppression = GF.setNoSuppression, infStamina = GF.setInfStamina,
+	grenadeEsp = GF.setGrenadeEsp, molotovEsp = GF.setMolotovEsp, smokeOpacity = GF.setSmokeOpacity, noFlash = GF.setNoFlash,
+	antiAfk = GF.setAntiAfk, pingWarn = GF.setPingWarn, allTracers = GF.setAllTracers, tracerSize = GF.setTracerSize,
+	bulletPath = GF.setBulletPath, grenadePath = GF.setGrenadePath, noWeather = GF.setNoWeather,
+	aim = GF.setAim, trigger = GF.setTrigger, crosshair = GF.setCrosshair,
+}
+local ESP_TAG = { "ShowNames", "ShowTeamLabel", "ShowDistance", "ShowHealth" }
+local ESP_FILTER = { "ShowTeammates", "ThroughWalls", "DistanceFilter" }
+local ESP_PLAIN = { "RangeFade", "FillAlpha", "StrokeAlpha", "SoundVizMaxDist" }
+GF.saveConfig = function()
+	local cfg = E.cfg()
+	local out = { game = {}, esp = {}, keys = { toggle = cfg.ToggleKey.Name, menu = cfg.MenuKey.Name } }
+	for k, v in pairs(GS) do out.game[k] = v end
+	for _, list in ipairs({ ESP_TAG, ESP_FILTER, ESP_PLAIN }) do for _, k in ipairs(list) do out.esp[k] = cfg[k] end end
+	out.esp.MaxDistance, out.esp.ActivePreset = cfg.MaxDistance, cfg.ActivePreset
+	if isfolder and makefolder then
+		if not isfolder(CACHE) then makefolder(CACHE) end
+		if not isfolder(CACHE .. "/eve") then makefolder(CACHE .. "/eve") end
+	end
+	writefile(CONFIG_FILE, HttpService:JSONEncode(out))
+end
+GF.loadConfig = function(silent)
+	if not (isfile and readfile and isfile(CONFIG_FILE)) then
+		if silent then return false end
+		error("no saved config yet")
+	end
+	local data = HttpService:JSONDecode(readfile(CONFIG_FILE))
+	for k, v in pairs(data.game or {}) do
+		if SETTERS[k] then pcall(SETTERS[k], v) elseif GS[k] ~= nil then GS[k] = v end
+	end
+	local cfg, esp = E.cfg(), data.esp or {}
+	for _, k in ipairs(ESP_TAG) do if esp[k] ~= nil then E.setTagPart(k, esp[k]) end end
+	for _, k in ipairs(ESP_FILTER) do if esp[k] ~= nil then E.setFilter(k, esp[k]) end end
+	for _, k in ipairs(ESP_PLAIN) do if esp[k] ~= nil then cfg[k] = esp[k] end end
+	if esp.MaxDistance then E.setMaxDistance(esp.MaxDistance) end
+	if esp.ActivePreset then pcall(E.setPreset, esp.ActivePreset) end
+	local keys = data.keys or {}
+	if keys.toggle and Enum.KeyCode[keys.toggle] then E.setToggleKey(Enum.KeyCode[keys.toggle]) end
+	if keys.menu and Enum.KeyCode[keys.menu] then E.setMenuKey(Enum.KeyCode[keys.menu]) end
+	return true
+end
+root:add(function()
+	aimConn:Disconnect()
+	aimGui:Destroy()
+end)
+
+task.defer(function() pcall(GF.loadConfig, true) end)
 -- one slow loop for everything that needs repeating
 local alive = true
 root:add(function()
@@ -2416,117 +2561,140 @@ local function CfgToggle(card, order, first, label, desc, key)
 	return ToggleRow(card, order, first, label, desc, CFG[key], function(v) E.setFilter(key, v) end)
 end
 
-local function buildVisuals(cols)
-	local vc = Card(cols[1], "Vision Controls", 1)
-	ToggleRow(vc, 1, true, "Enable Vision", "Highlight players (" .. CFG.ToggleKey.Name .. ")", E.isEnabled(), E.setEnabled, "esp")
-	ButtonRow(vc, 2, { { "Tactical Pulse (" .. CFG.PulseDuration .. "s Scan)", "scan", true, E.pulse } })
-
-	local tg = Card(cols[1], "Overhead Tag", 2)
-	ToggleRow(tg, 1, true, "Names", "The player's name", CFG.ShowNames, function(v) E.setTagPart("ShowNames", v) end)
-	ToggleRow(tg, 2, false, "Team", "Ally / Enemy label", CFG.ShowTeamLabel, function(v) E.setTagPart("ShowTeamLabel", v) end)
-	ToggleRow(tg, 3, false, "Distance", "How far away they are", CFG.ShowDistance, function(v) E.setTagPart("ShowDistance", v) end)
-	ToggleRow(tg, 4, false, "Health bar", "Their remaining health", CFG.ShowHealth, function(v) E.setTagPart("ShowHealth", v) end)
-
-	local tf = Card(cols[1], "Target Filters", 3)
-	CfgToggle(tf, 1, true, "Show Enemies", "Players without a team tag", "ShowEnemies")
-	CfgToggle(tf, 2, false, "Show Teammates", "Players with the game's team tag over them", "ShowTeammates")
-	CfgToggle(tf, 3, false, "Through Walls", "Off: only highlight what you can see", "ThroughWalls")
-
-	local st = Card(cols[1], "Status", 4)
-	local r = Row(st, 40, 1, true)
-	text({ Text = "Highlighted", TextColor3 = C.g3, Size = UDim2.new(1, -120, 1, 0), Parent = r })
-	local count = text({ Text = "", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 120, 1, 0),
+local function MiscToggle(card, order, first, name, label, desc)
+	local mod = E.findMisc(name)
+	if not mod then return end
+	ToggleRow(card, order, first, label, desc, E.miscState[mod.Name], function(v) E.setMisc(mod, v) end)
+end
+local function StatusRow(card, order, first, label, every, read)
+	local r = Row(card, 40, order, first)
+	text({ Text = label, TextColor3 = C.g3, Size = UDim2.new(1, -140, 1, 0), Parent = r })
+	local value = text({ Text = "", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 140, 1, 0),
 		TextXAlignment = Enum.TextXAlignment.Right, Parent = r })
-	local acc = 1
+	local acc = every
 	panelMaid:add(RunService.Heartbeat:Connect(function(dt)
 		acc += dt
-		if acc < 0.3 then return end
+		if acc < every then return end
 		acc = 0
-		count.Text = E.isEnabled() and (E.count() .. " / " .. CFG.MaxHighlights) or "Vision off"
+		value.Text = read()
 	end))
-
-	local ds = Card(cols[2], "Distance & Style", 1)
-	CfgToggle(ds, 1, true, "Enable Max Distance Filter", "Ignore players further than the distance below", "DistanceFilter")
-	ToggleRow(ds, 2, false, "Smooth Range Fade", "Fade out over the last 30% of the range", CFG.RangeFade, function(v) CFG.RangeFade = v end)
-	SliderRow(ds, 3, false, { "Max Distance (Studs)", 50, 1500, CFG.MaxDistance, "", 0 }, CFG.MaxDistance, E.setMaxDistance)
-	DropRow(ds, 4, false, "Color Preset", CFG.PresetOrder, CFG.ActivePreset, E.setPreset)
-	CfgToggle(ds, 5, false, "Use Roblox TeamColor", "Colour by the player's Roblox team colour", "UseTeamColor")
-	SliderRow(ds, 6, false, { "Fill Transparency", 0, 1, CFG.FillAlpha, "", 2 }, CFG.FillAlpha, function(v) CFG.FillAlpha = v end)
-	SliderRow(ds, 7, false, { "Outline Transparency", 0, 1, CFG.StrokeAlpha, "", 2 }, CFG.StrokeAlpha, function(v) CFG.StrokeAlpha = v end)
 end
 
+-- Visuals: everything drawn on players and throwables
+local function buildVisuals(cols)
+	local GS = GF.state
+	local vc = Card(cols[1], "Player ESP", 1)
+	ToggleRow(vc, 1, true, "Enable ESP", "Highlight enemies (" .. CFG.ToggleKey.Name .. ")", E.isEnabled(), E.setEnabled, "esp")
+	CfgToggle(vc, 2, false, "Show Teammates", "Also highlight your own team, in blue", "ShowTeammates")
+	CfgToggle(vc, 3, false, "Through Walls", "Off: only highlight what you can see", "ThroughWalls")
+	ButtonRow(vc, 4, { { "Tactical Pulse (" .. CFG.PulseDuration .. "s Scan)", "scan", true, E.pulse } })
+	StatusRow(vc, 5, false, "Highlighted", 0.3, function()
+		return E.isEnabled() and (E.count() .. " / " .. CFG.MaxHighlights) or "ESP off"
+	end)
+
+	local tg = Card(cols[1], "Overhead Tag", 2)
+	ToggleRow(tg, 1, true, "Name", "The player's name (bots show as Bot)", CFG.ShowNames, function(v) E.setTagPart("ShowNames", v) end)
+	ToggleRow(tg, 2, false, "Team", "Ally / Enemy and ANTO / SYNO", CFG.ShowTeamLabel, function(v) E.setTagPart("ShowTeamLabel", v) end)
+	ToggleRow(tg, 3, false, "Distance", "How far away they are", CFG.ShowDistance, function(v) E.setTagPart("ShowDistance", v) end)
+	ToggleRow(tg, 4, false, "Health Bar", "Their remaining health", CFG.ShowHealth, function(v) E.setTagPart("ShowHealth", v) end)
+
+	local ds = Card(cols[2], "Range & Style", 1)
+	CfgToggle(ds, 1, true, "Limit Range", "Ignore players further than the distance below", "DistanceFilter")
+	SliderRow(ds, 2, false, { "Max Distance (Studs)", 50, 1500, CFG.MaxDistance, "", 0 }, CFG.MaxDistance, E.setMaxDistance)
+	ToggleRow(ds, 3, false, "Fade Near the Limit", "Fade out over the last 30% of the range", CFG.RangeFade, function(v) CFG.RangeFade = v end)
+	DropRow(ds, 4, false, "Colours", CFG.PresetOrder, CFG.ActivePreset, E.setPreset)
+	SliderRow(ds, 5, false, { "Fill Transparency", 0, 1, CFG.FillAlpha, "", 2 }, CFG.FillAlpha, function(v) CFG.FillAlpha = v end)
+	SliderRow(ds, 6, false, { "Outline Transparency", 0, 1, CFG.StrokeAlpha, "", 2 }, CFG.StrokeAlpha, function(v) CFG.StrokeAlpha = v end)
+
+	local th = Card(cols[2], "Throwables", 2)
+	ToggleRow(th, 1, true, "Grenades", "Live grenades with their distance, through walls", GS.grenadeEsp, GF.setGrenadeEsp)
+	ToggleRow(th, 2, false, "Grenade Paths", "The game's own flight lines for every grenade, kept 10 s", GS.grenadePath, GF.setGrenadePath)
+	ToggleRow(th, 3, false, "Molotov Fire", "Outline the burning area", GS.molotovEsp, GF.setMolotovEsp)
+end
+
+-- Combat: aiming and your weapon
 local function buildCombat(cols)
 	local GS = GF.state
-	local wp = Card(cols[1], "Weapon", 1)
+	local am = Card(cols[1], "Aim Assist", 1)
+	ToggleRow(am, 1, true, "Aim Assist", "Pulls your aim to the nearest enemy while you hold right mouse", GS.aim, GF.setAim)
+	DropRow(am, 2, false, "Aim At", { "Head", "Torso" }, GS.aimPart == "head" and "Head" or "Torso",
+		function(v) GS.aimPart = string.lower(v) end, 140)
+	SliderRow(am, 3, false, { "Field of View (px)", 30, 500, GS.aimFov, "", 0 }, GS.aimFov, function(v) GS.aimFov = v end)
+	SliderRow(am, 4, false, { "Strength (1 = snap)", 0.05, 1, GS.aimSmooth, "", 2 }, GS.aimSmooth, function(v) GS.aimSmooth = v end)
+	ToggleRow(am, 5, false, "Visible Only", "Skip enemies behind walls", GS.aimVisible, function(v) GS.aimVisible = v end)
+	ToggleRow(am, 6, false, "Show Field of View", "Draw the circle around your cursor", GS.aimCircle, function(v) GS.aimCircle = v end)
+
+	local tb = Card(cols[1], "Triggerbot", 2)
+	ToggleRow(tb, 1, true, "Triggerbot", "Fires when your crosshair is on an enemy", GS.trigger, GF.setTrigger)
+	SliderRow(tb, 2, false, { "Delay (s)", 0, 0.3, GS.triggerDelay, "", 2 }, GS.triggerDelay, function(v) GS.triggerDelay = v end)
+
+	local wp = Card(cols[2], "Weapon", 1)
 	SliderRow(wp, 1, true, { "Recoil (1 = normal, 0 = none)", 0, 1, GS.recoil, "", 2 }, GS.recoil, GF.setRecoil)
 	SliderRow(wp, 2, false, { "Bullet Spread (1 = normal, 0 = none)", 0, 1, GS.spread, "", 2 }, GS.spread, GF.setSpread)
 	ToggleRow(wp, 3, false, "No Suppression", "No screen shake when bullets fly past you", GS.noSuppression, GF.setNoSuppression)
+	ToggleRow(wp, 4, false, "Bullet Path", "The game's debug lines: barrel direction and the real shot", GS.bulletPath, GF.setBulletPath)
+	MiscToggle(wp, 5, false, "Client Hitmarker", "Hitmarker", "A marker and sound when your shots hit")
+	ToggleRow(wp, 6, false, "Crosshair", "A small cross in the middle of the screen", GS.crosshair, GF.setCrosshair)
 
-	local mv = Card(cols[2], "Movement", 1)
+	local mv = Card(cols[2], "Movement", 2)
 	ToggleRow(mv, 1, true, "Infinite Stamina", "Running, jumping, leaning, vaulting and holding breath cost nothing", GS.infStamina, GF.setInfStamina)
+	SubLabel(mv, 2, "The server checks movement, so speed, fly and similar aren't offered.")
 	if not GF.available() then
-		SubLabel(wp, 4, "The game's settings module didn't load, so these have no effect here.")
+		SubLabel(wp, 7, "The game's settings module didn't load, so the sliders and switches here have no effect.")
 	end
-	SubLabel(mv, 2, "These change Deadline's own settings on your side; the server's anti-cheat still checks movement, so speed, fly and similar aren't offered.")
 end
 
+-- World: lighting, weather and battlefield effects
 local function buildWorld(cols)
-	local tod = Card(cols[1], "Time of Day Override", 1)
-	ToggleRow(tod, 1, true, "Enable Time Override", "Lock the clock to the time below", CFG.TimeOverrideEnabled, E.setTimeOverride)
-	SliderRow(tod, 2, false, { "Clock Time (0 - 24h)", 0, 24, CFG.ClockTime, "", 1 }, CFG.ClockTime, E.setClockTime)
-
-	local fog = Card(cols[1], "Fog Override", 2)
-	ToggleRow(fog, 1, true, "Enable Fog Override", "Set the fog distance below", CFG.FogOverrideEnabled, E.setFogOverride)
-	SliderRow(fog, 2, false, { "Fog End Distance", 50, 5000, CFG.FogEnd, "", 0 }, CFG.FogEnd, E.setFogEnd)
-
-	local au = Card(cols[2], "Audio Diagnostics", 1)
-	ToggleRow(au, 1, true, "3D Sound & Footstep Rings", "A ring wherever a sound plays", CFG.SoundVizEnabled, E.setSoundViz)
-	SliderRow(au, 2, false, { "Sound Ring Range", 50, 600, CFG.SoundVizMaxDist, "", 0 }, CFG.SoundVizMaxDist, function(v) CFG.SoundVizMaxDist = v end)
-
 	local GS = GF.state
-	local th = Card(cols[2], "Throwables & Effects", 2)
-	ToggleRow(th, 1, true, "Grenade ESP", "Live grenades, with their distance, through walls", GS.grenadeEsp, GF.setGrenadeEsp)
-	ToggleRow(th, 2, false, "Molotov Fire ESP", "Outline the burning area", GS.molotovEsp, GF.setMolotovEsp)
-	SliderRow(th, 3, false, { "Smoke Opacity (1 = normal, 0 = see-through)", 0, 1, GS.smokeOpacity, "", 2 }, GS.smokeOpacity, GF.setSmokeOpacity)
-	ToggleRow(th, 4, false, "No Flashbang", "Hide the flashbang white-out and black-out", GS.noFlash, GF.setNoFlash)
+	local li = Card(cols[1], "Lighting", 1)
+	MiscToggle(li, 1, true, "Fullbright / Ambient Boost", "Fullbright", "Brighten dark areas")
+	ToggleRow(li, 2, false, "No Weather", "Stop rain, snow and fog storms", GS.noWeather, GF.setNoWeather)
+	ToggleRow(li, 3, false, "Lock Time of Day", "Keep the clock at the time below", CFG.TimeOverrideEnabled, E.setTimeOverride)
+	SliderRow(li, 4, false, { "Clock Time (0 - 24h)", 0, 24, CFG.ClockTime, "", 1 }, CFG.ClockTime, E.setClockTime)
+	ToggleRow(li, 5, false, "Set Fog Distance", "Push the fog back to the distance below", CFG.FogOverrideEnabled, E.setFogOverride)
+	SliderRow(li, 6, false, { "Fog End Distance", 50, 5000, CFG.FogEnd, "", 0 }, CFG.FogEnd, E.setFogEnd)
+
+	local fx = Card(cols[2], "Battlefield Effects", 1)
+	SliderRow(fx, 1, true, { "Smoke Opacity (1 = normal, 0 = see-through)", 0, 1, GS.smokeOpacity, "", 2 }, GS.smokeOpacity, GF.setSmokeOpacity)
+	ToggleRow(fx, 2, false, "No Flashbang", "Hide the flashbang white-out and black-out", GS.noFlash, GF.setNoFlash)
+	ToggleRow(fx, 3, false, "Show Every Tracer", "Every bullet leaves a tracer, so you see where shots come from", GS.allTracers, GF.setAllTracers)
+	SliderRow(fx, 4, false, { "Tracer Size (1 = normal)", 0.5, 4, GS.tracerSize, "", 1 }, GS.tracerSize, GF.setTracerSize)
+
+	local au = Card(cols[2], "Sound", 2)
+	ToggleRow(au, 1, true, "Sound Rings", "A ring wherever a sound plays, footsteps included", CFG.SoundVizEnabled, E.setSoundViz)
+	SliderRow(au, 2, false, { "Sound Ring Range", 50, 600, CFG.SoundVizMaxDist, "", 0 }, CFG.SoundVizMaxDist, function(v) CFG.SoundVizMaxDist = v end)
 end
 
+-- Misc: keys, session, server and settings
 local function buildMisc(cols)
-	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 1)
-	KeyRow(kb, 1, true, "Toggle Vision Key", "Turns Vision on and off", function() return CFG.ToggleKey end, E.setToggleKey)
-	KeyRow(kb, 2, false, "Hide / Show Menu Key", "Hides this window", function() return CFG.MenuKey end, E.setMenuKey)
-
-	local qa = Card(cols[1], "Quick Actions", 2)
-	ButtonRow(qa, 1, { { "Force Rescan Folders", "rotate-ccw", false, E.rescan } })
-
 	local GS = GF.state
-	local se = Card(cols[1], "Session", 3)
+	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 1)
+	KeyRow(kb, 1, true, "ESP Key", "Turns the ESP on and off", function() return CFG.ToggleKey end, E.setToggleKey)
+	KeyRow(kb, 2, false, "Menu Key", "Hides and shows this window", function() return CFG.MenuKey end, E.setMenuKey)
+
+	local se = Card(cols[1], "Session", 2)
 	ToggleRow(se, 1, true, "Anti-AFK", "Stops the match's 60 s and Roblox's 20 min idle kicks", GS.antiAfk, GF.setAntiAfk)
 	ToggleRow(se, 2, false, "Ping Warning", "Warns above 450 ms (the match kicks at 600 ms)", GS.pingWarn, GF.setPingWarn)
-	local pr = Row(se, 40, 3, false)
-	text({ Text = "Ping", TextColor3 = C.g3, Size = UDim2.new(1, -120, 1, 0), Parent = pr })
-	local pingText = text({ Text = "", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 120, 1, 0),
-		TextXAlignment = Enum.TextXAlignment.Right, Parent = pr })
-	local acc = 1
-	panelMaid:add(RunService.Heartbeat:Connect(function(dt)
-		acc += dt
-		if acc < 0.5 then return end
-		acc = 0
-		pingText.Text = math.floor(GF.ping() * 1000) .. " ms"
-	end))
+	StatusRow(se, 3, false, "Ping", 0.5, function() return math.floor(GF.ping() * 1000) .. " ms" end)
 
-	local mm = Card(cols[2], "Custom Misc Modules", 1)
-	for i, mod in ipairs(E.miscModules) do
-		ToggleRow(mm, i, i == 1, mod.Name, mod.Desc or "", E.miscState[mod.Name], function(v) E.setMisc(mod, v) end)
-	end
+	local sv = Card(cols[2], "Server", 1)
+	ButtonRow(sv, 1, { { "Rejoin", "rotate-ccw", false, GF.rejoin }, { "Server Hop", "server", true, GF.serverHop } })
+
+	local cf = Card(cols[2], "Settings", 2)
+	ButtonRow(cf, 1, { { "Save", "save", true, GF.saveConfig }, { "Load", "undo-2", false, function() GF.loadConfig(false) end } })
+	SubLabel(cf, 2, "Saved settings load automatically every time Eve starts.")
+
+	local tl = Card(cols[2], "Troubleshooting", 3)
+	ButtonRow(tl, 1, { { "Rescan Players", "scan", false, E.rescan } })
 end
 
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
-	{ id = "visuals", icon = "scan", name = "Visuals", desc = "Vision controls, target filters, distance and style.", build = buildVisuals },
-	{ id = "combat", icon = "gauge", name = "Combat", desc = "Recoil, spread, suppression and stamina.", build = buildCombat },
-	{ id = "world", icon = "monitor", name = "World", desc = "Time of day, fog, sound rings, grenades, smoke and flashbangs.", build = buildWorld },
-	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, quick actions, anti-AFK, ping and misc modules.", build = buildMisc },
+	{ id = "visuals", icon = "scan", name = "Visuals", desc = "Player ESP, overhead tags, range and colours, throwables.", build = buildVisuals },
+	{ id = "combat", icon = "gauge", name = "Combat", desc = "Aim assist, triggerbot, recoil, spread and stamina.", build = buildCombat },
+	{ id = "world", icon = "monitor", name = "World", desc = "Lighting, weather, smoke, flashbangs, tracers and sound.", build = buildWorld },
+	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, anti-AFK, ping, server and saved settings.", build = buildMisc },
 }
 
 local function buildPanel(t)

@@ -16,8 +16,13 @@ A port of the original ESP Suite script onto the Garden of Eden UI. World, Misc 
 - Name tags show a health bar; character parts nested inside the rig are found.
 - An ESP error is shown once in a toast instead of failing silently.
 
-Tabs: **Visuals** (Vision Controls, Overhead Tag, Target Filters, Distance & Style), **Combat** (recoil and spread sliders, no suppression, infinite stamina), **World** (Time of Day, Fog, Audio Diagnostics, Throwables & Effects: grenade ESP, molotov fire ESP, smoke opacity, no flashbang), **Misc** (Keybinds, Quick Actions, Session: anti-AFK, ping warning and readout; Custom Misc Modules).
+Tabs:
 
-Combat and the smoke slider change Deadline's own settings table (`ReplicatedStorage.module.shared_state`) on your side; the client reads those values each time it uses them. The server can push new values, so Eve puts its own back every half second, and restores the game's values when you turn a feature off or close Eve.
+- **Visuals** – Player ESP (on/off, teammates, through walls, tactical pulse, highlight count), Overhead Tag (name, team, distance, health), Range & Style, Throwables (grenades, grenade paths, molotov fire).
+- **Combat** – Aim Assist (hold right mouse; aim point, field of view, strength, visible only, FOV circle), Triggerbot, Weapon (recoil and spread sliders, no suppression, bullet path, hitmarker, crosshair), Movement (infinite stamina).
+- **World** – Lighting (fullbright, no weather, time of day, fog), Battlefield Effects (smoke opacity, no flashbang, every tracer, tracer size), Sound rings.
+- **Misc** – Keybinds, Session (anti-AFK, ping warning and readout), Server (rejoin, server hop), Settings (save / load; saved settings load on start).
+
+The game-setting features (Combat, smoke, tracers, paths, weather) change Deadline's own settings table (`ReplicatedStorage.module.shared_state`) on your side; the client reads those values each time it uses them. The server can push new values, so Eve puts its own back every half second, and restores the game's values when you turn a feature off or close Eve.
 
 Uses `shared/assets/glow.png` and icons from `shared/assets/icons/`.
