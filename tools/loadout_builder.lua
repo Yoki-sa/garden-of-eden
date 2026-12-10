@@ -197,12 +197,22 @@ local bBuy, bClose = button("Buy & Save", 238, 120), button("Close", 364, 80)
 bBuy.Visible = false
 gui.Parent = CoreGui
 
-local function say(text) info.Text = text end
+-- The work below calls the game's code, which can pause to stream parts in and then carries on with
+-- the game's own permissions, which can't touch CoreGui. So the work never touches the window itself:
+-- it leaves what to show here, and this updater (connected now, with the script's permissions) shows it.
+local ui = { text = nil, buy = nil }
+local function say(text) ui.text = text end
+local function showBuy(on) ui.buy = on end
+local pump = game:GetService("RunService").Heartbeat:Connect(function()
+	if ui.text ~= nil then info.Text = ui.text; ui.text = nil end
+	if ui.buy ~= nil then bBuy.Visible = ui.buy; ui.buy = nil end
+end)
 local busy, pending = false, nil
 
 local function preview(build)
 	if busy then return end
-	busy, pending, bBuy.Visible = true, nil, false
+	busy, pending = true, nil
+	showBuy(false)
 	local ok, err = pcall(function()
 		say("Checking " .. build.gun .. "...")
 		local ls, ps = findStores()
@@ -241,7 +251,7 @@ local function preview(build)
 			return
 		end
 		pending = { build = build, ls = ls, index = index, encoded = encoded, changeGun = curCode ~= build.weapon }
-		bBuy.Visible = true
+		showBuy(true)
 		say(text)
 	end)
 	busy = false
@@ -250,7 +260,8 @@ end
 
 local function buy()
 	if busy or not pending then return end
-	busy, bBuy.Visible = true, false
+	busy = true
+	showBuy(false)
 	local p = pending
 	local ok, err = pcall(function()
 		say("Buying and saving...")
@@ -277,4 +288,4 @@ if not ok then say("<font color=\"#ff7070\">Couldn't load the game's modules: " 
 bMk.MouseButton1Click:Connect(function() preview(BUILDS[1]) end)
 bAr.MouseButton1Click:Connect(function() preview(BUILDS[2]) end)
 bBuy.MouseButton1Click:Connect(buy)
-bClose.MouseButton1Click:Connect(function() gui:Destroy() end)
+bClose.MouseButton1Click:Connect(function() pump:Disconnect(); gui:Destroy() end)
