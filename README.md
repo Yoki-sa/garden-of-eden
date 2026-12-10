@@ -28,6 +28,7 @@ eve/
   main.lua            Eve's script (uses only shared assets)
 tools/
   dumper.lua          full-game dumper (not a project; run it on its own)
+  decompiler.lua      Luau decompiler + disassembler (bytecode v3-14), used by the dumper
 shared/
   assets/
     glow.png          soft radial glow
@@ -38,15 +39,16 @@ Assets are downloaded on first run and cached in your executor's workspace under
 
 ## Tools
 
-**Game dumper** – dumps everything the client can see about the current game into files: the full instance tree (names, classes, attributes, tags, values, properties), every reachable script decompiled, what each loaded module returned, remotes and their client handlers, `_G` / `shared`, nil-parented instances, and script memory (`getgc`).
+**Game dumper** – dumps everything the client can see about the current game into files: the full instance tree (names, classes, attributes, tags, values, properties), every game script decompiled (`.lua`) and disassembled (`.asm`: every instruction with its line number, constants and local names), every string the scripts use (`strings.txt`), what each loaded module returned, remotes and their client handlers, `_G` / `shared`, nil-parented instances, and script memory (`getgc`).
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/dumper.lua"))()
--- options: loadstring(...)({ Properties = "all" | "important" | "none", Decompile = false, Memory = false,
---                           FrameMs = 3, MaxPing = 0.2 })
+-- options: loadstring(...)({ Properties = "all" | "important" | "none", Decompile = false,
+--                           Decompiler = "auto" | "executor" | "builtin" | "both", Disassemble = false,
+--                           Memory = "functions" | "full" | "none", IncludeCore = true, FrameMs = 2, MaxPing = 0.2 })
 ```
 
-Output goes to `GardenOfEden/dumps/<PlaceId>_<time>/` in the executor's workspace; `summary.txt` lists what was written. It does at most `FrameMs` of work per frame and pauses whenever your ping goes above `MaxPing`, so it doesn't lag you out of the server.
+Output goes to `GardenOfEden/dumps/<PlaceId>_<time>/` in the executor's workspace; `summary.txt` lists what was written. It does at most `FrameMs` of work per frame and pauses whenever your ping goes above `MaxPing`, so it doesn't lag you out of the server. Identical scripts (one per character, tool...) are decompiled once. `Decompiler = "auto"` uses your executor's `decompile` and falls back to `tools/decompiler.lua` where that's missing or fails.
 
 ## Adding a project
 

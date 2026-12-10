@@ -8,7 +8,10 @@
 -- Writes to  <executor workspace>/GardenOfEden/dumps/<PlaceId>_<time>/
 --   summary.txt    what was dumped, counts, timings, which executor functions were available
 --   tree.txt       every instance in the game: name, class, attributes, tags, values, properties
---   scripts/       every game LocalScript / ModuleScript the client has, decompiled (+ _index.txt)
+--   scripts/       every game LocalScript / ModuleScript the client has: .lua decompiled, .asm exact
+--                  instruction listing (line numbers, constants, local names), _index.txt; identical
+--                  scripts are decompiled once
+--   strings.txt    every string constant in the game's scripts (remote names, keys, UI text) and where
 --   modules.txt    what each loaded game ModuleScript returned (its tables, functions, values)
 --   remotes.txt    every Remote / Bindable, and the functions the client has connected to them
 --   gc.txt         script memory: every function grouped by script (and tables with Memory = "full")
@@ -35,6 +38,11 @@ local CONFIG = {
 	FrameMs      = OPT.FrameMs or 2,           -- milliseconds of dumping per frame (lower = smoother, slower)
 	MaxPing      = OPT.MaxPing or 0.2,         -- seconds; the dump pauses while your ping is above this
 	DecompileGap = OPT.DecompileGap or 0.15,   -- seconds between decompiles
+	-- "auto": the executor's decompile, the built-in one where that's missing or fails
+	-- "executor" / "builtin": only that one   "both": both, the built-in output appended in a comment
+	Decompiler   = OPT.Decompiler or "auto",
+	Disassemble  = OPT.Disassemble ~= false,   -- write a .asm instruction listing next to each script
+	DecompilerUrl = OPT.DecompilerUrl or "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/decompiler.lua",
 }
 
 local ref = cloneref or function(x) return x end
@@ -196,12 +204,13 @@ local caps = {}
 for _, pair in ipairs({ { "getgc", getgc }, { "getnilinstances", getnilinstances }, { "getloadedmodules", getloadedmodules },
 	{ "getrunningscripts", getrunningscripts }, { "getscripts", getscripts }, { "decompile", decompile },
 	{ "getconnections", getconnections }, { "getrenv", getrenv }, { "getrawmetatable", getrawmetatable },
-	{ "appendfile", appendfile }, { "getscripthash", getscripthash } }) do
+	{ "appendfile", appendfile }, { "getscripthash", getscripthash }, { "getscriptbytecode", getscriptbytecode } }) do
 	caps[#caps + 1] = pair[1] .. "=" .. (pair[2] ~= nil and "yes" or "no")
 end
 summary:line("executor: " .. table.concat(caps, ", "))
-summary:line(sfmt("options: properties=%s decompile=%s memory=%s includeCore=%s frameMs=%s maxPing=%s",
-	CONFIG.Properties, tostring_(CONFIG.Decompile), CONFIG.Memory, tostring_(CONFIG.IncludeCore), CONFIG.FrameMs, CONFIG.MaxPing))
+summary:line(sfmt("options: properties=%s decompile=%s decompiler=%s disassemble=%s memory=%s includeCore=%s frameMs=%s maxPing=%s",
+	CONFIG.Properties, tostring_(CONFIG.Decompile), CONFIG.Decompiler, tostring_(CONFIG.Disassemble), CONFIG.Memory,
+	tostring_(CONFIG.IncludeCore), CONFIG.FrameMs, CONFIG.MaxPing))
 summary:line("")
 
 ------------------------------------------------------------------------------------------------ property lists
@@ -421,6 +430,35 @@ local function isGameClientScript(s)
 	end
 	return true
 end
+-- the built-in decompiler (tools/decompiler.lua): a fallback when the executor's decompile is missing or
+-- fails, and the disassembler behind the .asm listings. Loaded once, only if needed.
+local Builtin, builtinTried = nil, false
+local function getBuiltin()
+	if builtinTried then return Builtin end
+	builtinTried = true
+	status("Loading the built-in decompiler…")
+	breathe()
+	local ok, mod = pcall(function() return loadstring(game:HttpGet(CONFIG.DecompilerUrl))("module") end)
+	breathe()
+	if ok and type(mod) == "table" and mod.decompile then
+		Builtin = mod
+		Builtin.setYield(function() tick() end)    -- it gives frames back to the game like the rest of the dump
+	else
+		summary:line("built-in decompiler didn't load: " .. tostring(mod))
+	end
+	return Builtin
+end
+local function bytecodeOf(s)
+	if not getscriptbytecode then return nil end
+	local ok, bc = pcall(getscriptbytecode, s)
+	if ok and type(bc) == "string" and #bc > 0 then return bc end
+	return nil
+end
+local function usable(out)
+	return type(out) == "string" and #out > 0 and not string.find(out, "^%-%- Decompiler crashed")
+		and not string.find(out, "^%-%- Failed to")
+end
+
 section("scripts", function()
 	local index_ = Writer("scripts/_index.txt")
 	local list = {}
@@ -428,29 +466,99 @@ section("scripts", function()
 		if isGameClientScript(s) then list[#list + 1] = s end
 		tick()
 	end
-	local decompiled = 0
+	local mode = CONFIG.Decompiler
+	local nExec, nBuiltin, nAsm, nDupes = 0, 0, 0, 0
+	local fileOf = {}                               -- bytecode/hash -> first file with that code
+	local stringsFrom = {}                          -- every string constant -> first file it appears in
 	for i, s in ipairs(list) do
 		status(sfmt("Scripts %d/%d: %s", i, #list, s.Name))
 		local path = fullName(s)
-		local file = sfmt("%04d_%s.lua", i, (string.gsub(s.Name, "[^%w_%-]", "_")))
+		local stem = sfmt("%04d_%s", i, (string.gsub(s.Name, "[^%w_%-]", "_")))
 		local hash = "?"
 		if getscripthash then
 			local okH, h = pcall(getscripthash, s)
-			if okH then hash = tostring_(h) end
+			if okH and h then hash = tostring_(h) end
 		end
-		index_:line(sfmt("%s  %s  [%s]  hash %s", file, path, s.ClassName, hash))
-		local src = "-- not decompiled (Decompile = false)"
-		if CONFIG.Decompile and decompile then
-			breathe()                              -- start each decompile on a fresh frame
-			local ok, out = pcall(decompile, s)
-			if ok and type(out) == "string" then src = out; decompiled += 1 else src = "-- decompile failed: " .. tostring_(out) end
+		local bc = bytecodeOf(s)
+		local key = bc or (hash ~= "?" and hash) or nil
+		if key and fileOf[key] then
+			-- the same code again (cloned per character / per tool): one decompile is enough
+			nDupes += 1
+			index_:line(sfmt("%s.lua  %s  [%s]  hash %s  = same code as %s", stem, path, s.ClassName, hash, fileOf[key]))
+			pcall(writefile, ROOT .. "/scripts/" .. stem .. ".lua", "-- " .. path .. "\n-- same code as " .. fileOf[key] .. "\n")
+			tick(8)
+			continue
 		end
-		pcall(writefile, ROOT .. "/scripts/" .. file, "-- " .. path .. "\n-- " .. s.ClassName .. "\n\n" .. src)
-		if CONFIG.Decompile and decompile then task.wait(CONFIG.DecompileGap) end
+		if key then fileOf[key] = stem .. ".lua" end
+
+		local src, how = nil, "none"
+		if CONFIG.Decompile then
+			if mode ~= "builtin" and decompile then
+				breathe()                          -- start each decompile on a fresh frame
+				local ok, out = pcall(decompile, s)
+				if ok and usable(out) then src, how = out, "executor"; nExec += 1 end
+			end
+			if bc and (mode == "builtin" or mode == "both" or (not src and mode == "auto")) then
+				local B = getBuiltin()
+				if B then
+					breathe()
+					local out = B.decompile(bc)
+					if mode == "both" and src then
+						src = src .. "\n\n--[==[ built-in decompiler:\n" .. string.gsub(out, "%]==%]", "] ==]") .. "\n]==]"
+					else
+						src, how = out, "built-in"
+					end
+					nBuiltin += 1
+				end
+			end
+		end
+		if not src then
+			src = CONFIG.Decompile and "-- couldn't decompile (no decompile function and no bytecode access)" or "-- not decompiled (Decompile = false)"
+		end
+		pcall(writefile, ROOT .. "/scripts/" .. stem .. ".lua", "-- " .. path .. "\n-- " .. s.ClassName .. "  (decompiled by: " .. how .. ")\n\n" .. src)
+
+		-- .asm: exact instruction listing with line numbers, constants, upvalue and local names
+		local asm = ""
+		if CONFIG.Disassemble and bc then
+			local B = getBuiltin()
+			if B then
+				breathe()
+				local okD, decoded, err = pcall(B.disassemble, bc)
+				if okD and decoded then
+					local okL, text = pcall(B.listing, decoded)
+					if okL and type(text) == "string" then
+						pcall(writefile, ROOT .. "/scripts/" .. stem .. ".asm", "-- " .. path .. "\n" .. text)
+						asm, nAsm = " +asm", nAsm + 1
+					end
+					for _, str in ipairs(decoded.strings or {}) do
+						if not stringsFrom[str] and #str <= 200 then stringsFrom[str] = stem end
+					end
+				else
+					pcall(writefile, ROOT .. "/scripts/" .. stem .. ".asm", "-- couldn't disassemble: " .. tostring(okD and err or decoded))
+				end
+			end
+		end
+		index_:line(sfmt("%s.lua%s  %s  [%s]  hash %s  (%s)", stem, asm, path, s.ClassName, hash, how))
+		if CONFIG.Decompile and how ~= "none" then task.wait(CONFIG.DecompileGap) end
 		breathe()
 	end
 	index_:close()
-	summary:line(sfmt("scripts/: %d game client scripts (of %d found), %d decompiled", #list, #scripts, decompiled))
+
+	-- every string any game script uses (remote names, attribute keys, UI text...) and where it first appears
+	if next(stringsFrom) then
+		local w = Writer("strings.txt")
+		local all = {}
+		for str in pairs(stringsFrom) do all[#all + 1] = str end
+		table.sort(all)
+		for n, str in ipairs(all) do
+			w:line(sfmt("%-60s %s", sfmt("%q", str), stringsFrom[str]))
+			if n % 200 == 0 then tick(32) end
+		end
+		w:close()
+		summary:line(sfmt("strings.txt: %d unique strings from game scripts", #all))
+	end
+	summary:line(sfmt("scripts/: %d game client scripts (of %d found): %d decompiled by the executor, %d by the built-in decompiler, %d disassembled, %d duplicates skipped",
+		#list, #scripts, nExec, nBuiltin, nAsm, nDupes))
 end)
 
 ------------------------------------------------------------------------------------------------ 3. loaded modules
