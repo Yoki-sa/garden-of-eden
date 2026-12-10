@@ -1292,8 +1292,64 @@ task.spawn(function()
 	end
 end)
 
--- true / false from the game, or nil while this rig's controller hasn't been found yet
-local function memFriendly(model)
+-- ESP: which team every player is on, from the game's team chat: TextChatService.TextChannels has one
+-- channel per team, named by the team's id ("360420.81025792006" = ANTO, "566519.5557870505" = SYNO),
+-- with a TextSource for each member. Read from instances, so it needs no memory access and follows
+-- team changes within a second.
+local TextChatService = ref(game:GetService("TextChatService"))
+local teamOfUser, myTeamId = {}, nil
+local function refreshTeams()
+	local folder = TextChatService:FindFirstChild("TextChannels")
+	table.clear(teamOfUser)
+	if folder then
+		for _, ch in ipairs(folder:GetChildren()) do
+			if ch:IsA("TextChannel") and tonumber(ch.Name) then
+				for _, src in ipairs(ch:GetChildren()) do
+					if src:IsA("TextSource") then teamOfUser[src.UserId] = ch.Name end
+				end
+			end
+		end
+	end
+	myTeamId = teamOfUser[LP.UserId]
+end
+pcall(refreshTeams)
+task.spawn(function()
+	while hlContainer.Parent do
+		task.wait(1)
+		pcall(refreshTeams)
+	end
+end)
+-- team names from the game's own module (ANTO / SYNO), cached per id
+local teamsModule, teamNameCache = nil, {}
+local function teamName(id)
+	if id == nil then return nil end
+	local n = teamNameCache[id]
+	if n then return n end
+	if teamsModule == nil then
+		local ok, m = pcall(function() return require(ReplicatedStorage.module.teams) end)
+		teamsModule = ok and m or false
+	end
+	local ok, name = pcall(function() return teamsModule and teamsModule.team_name(id) end)
+	n = (ok and type(name) == "string") and name or "Team"
+	teamNameCache[id] = n
+	return n
+end
+-- a rig's team id: the game's controller says which team the rig is on (replicated_team); otherwise the
+-- owner's team chat channel
+local function rigTeam(model, owner)
+	local t = rigCtl[model]
+	local team = t and rawget(t, "replicated_team")
+	if team == nil then
+		local uid = (t and rawget(t, "user_id")) or (owner and owner.UserId)
+		if uid then team = teamOfUser[uid] end
+	end
+	return team ~= nil and tostring(team) or nil
+end
+
+-- true / false, or nil while this rig's side isn't known yet
+-- (the game creates every controller with is_player_friendly = true and only sets the real value later,
+-- so that flag is only trusted when there are no teams at all, e.g. free-for-all modes)
+local function memFriendly(model, owner)
 	local t = rigCtl[model]
 	if not t then
 		t = fastLookup(model)
@@ -1302,11 +1358,13 @@ local function memFriendly(model)
 			if fastWorks == nil then fastWorks = true; print("[Eve] team lookup: fast path (network handler)") end
 		end
 	end
-	if t then
+	local team = rigTeam(model, owner)
+	if team and myTeamId then return team == myTeamId end
+	if t and myTeamId == nil and next(teamOfUser) == nil then
 		local f = rawget(t, "is_player_friendly")
 		if f ~= nil then return f == true end
 	end
-	gcWanted = true
+	if not t then gcWanted = true end
 	return nil
 end
 
@@ -1317,13 +1375,19 @@ local function getTeamRelation(model)
 	if not c then
 		c = { owner = rigOwner[model.Name] or safeResolveOwner(model) }
 		relCache[model] = c
-	elseif not c.owner then
+	end
+	if not c.owner then
 		c.owner = rigOwner[model.Name]
+		local t = rigCtl[model]
+		local uid = t and rawget(t, "user_id")
+		if not c.owner and uid then c.owner = Players:GetPlayerByUserId(uid) end
 	end
 	local owner = c.owner
-	local f = memFriendly(model)
+	local f = memFriendly(model, owner)
 	local tColor = owner and owner.Team and owner.TeamColor and owner.TeamColor.Color or nil
-	return f == true, tColor, (owner and owner.DisplayName) or model.Name, (f == nil and "?") or (f and "Ally" or "Enemy"), f ~= nil
+	local side = (f == nil and "?") or (f and "Ally" or "Enemy")
+	local tn = teamName(rigTeam(model, owner))
+	return f == true, tColor, (owner and owner.DisplayName) or model.Name, tn and (side .. " · " .. tn) or side, f ~= nil
 end
 
 local function countActive()
@@ -1971,6 +2035,289 @@ E.miscState = miscState
 E.setMisc = runModuleCallback
 end
 
+------------------------------------------------------------------------------------------------ game features
+-- Built from a dump of the live match server (tools/dumper.lua). Most of these change Deadline's own
+-- settings table, ReplicatedStorage.module.shared_state (SHARED_STATE): the client reads those values
+-- every time it uses them (recoil per shot, spread per bullet, stamina per frame, smoke opacity per
+-- puff), so changing them on this side changes how the game behaves for you. The server can push new
+-- values at any time, so overridden values are put back every half second.
+local GF = { state = {} }
+do
+local Workspace = workspace
+local GS = GF.state
+GS.recoil, GS.spread, GS.noSuppression, GS.infStamina = 1, 1, false, false
+GS.grenadeEsp, GS.molotovEsp, GS.smokeOpacity, GS.noFlash = false, false, 1, false
+GS.antiAfk, GS.pingWarn = false, true
+
+local SHARED
+local function shared()
+	if SHARED == nil then
+		local ok, m = pcall(function() return require(ReplicatedStorage.module.shared_state) end)
+		SHARED = (ok and type(m) == "table" and m.SHARED_STATE) or false
+		if not SHARED then warn("[Eve] couldn't load the game's settings (module.shared_state)") end
+	end
+	return SHARED or nil
+end
+GF.available = function() return shared() ~= nil end
+
+-- overrides: setting name -> value we want; originals: the game's value before we touched it
+local overrides, originals = {}, {}
+local function setOverride(key, value)
+	local st = shared()
+	local sv = st and st[key]
+	if type(sv) ~= "table" then return end
+	if originals[key] == nil then originals[key] = sv.value end
+	if value == nil then
+		overrides[key] = nil
+		sv.value = originals[key]
+		originals[key] = nil
+	else
+		overrides[key] = value
+		sv.value = value
+	end
+end
+local function reapply()
+	local st = shared()
+	if not st then return end
+	for key, value in pairs(overrides) do
+		local sv = st[key]
+		if type(sv) == "table" and sv.value ~= value then
+			originals[key] = sv.value                  -- the server sent a new value: remember it for later
+			sv.value = value
+		end
+	end
+end
+
+local STAMINA_KEYS = { "plr_stamina_run_drain", "plr_stamina_jump_drain", "plr_stamina_lean_drain", "plr_vault_stamina_drain",
+	"plr_arm_stamina_drain", "plr_arm_stamina_drain_hold_breath" }
+GF.setRecoil = function(v)
+	GS.recoil = v
+	setOverride("plr_recoil", v < 1 and v or nil)
+end
+GF.setSpread = function(v)
+	GS.spread = v
+	setOverride("plr_barrel_deviation", v < 1 and v or nil)
+	setOverride("plr_buck_barrel_deviation", v < 1 and v or nil)
+end
+GF.setNoSuppression = function(on)
+	GS.noSuppression = on
+	setOverride("plr_suppression", if on then false else nil)
+end
+GF.setInfStamina = function(on)
+	GS.infStamina = on
+	for _, k in ipairs(STAMINA_KEYS) do setOverride(k, on and 0 or nil) end
+end
+GF.setSmokeOpacity = function(v)
+	GS.smokeOpacity = v
+	-- the game's default is 0.55; the slider is a share of that (1 = normal smoke, 0 = none)
+	local st = shared()
+	local base = originals.cfg_smoke_max_opacity or (st and st.cfg_smoke_max_opacity and st.cfg_smoke_max_opacity.value) or 0.55
+	setOverride("cfg_smoke_max_opacity", v < 1 and base * v or nil)
+end
+
+-- grenade / molotov ESP -------------------------------------------------------------------------------
+-- A thrown grenade is an anchored copy of the weapon's "receiver" part (or a model from
+-- ReplicatedStorage.data.fx.thrown) in workspace.ignore.effects; molotov fire is a copy of
+-- data.fx.effect.instances.molotov_fire there too.
+local markFolder = Instance.new("Folder")
+markFolder.Name = "Eve.Throwables"
+markFolder.Parent = CoreGui
+local marks = {}                                      -- part -> { gui, label, box, kind }
+local thrownNames
+local function isThrowable(inst)
+	if not inst:IsA("BasePart") then return nil end
+	if inst.Name == "molotov_fire" then return "fire" end
+	if not thrownNames then
+		thrownNames = {}
+		local ok, folder = pcall(function() return ReplicatedStorage.data.fx.thrown end)
+		if ok and folder then for _, c in ipairs(folder:GetChildren()) do thrownNames[c.Name] = true end end
+	end
+	if inst.Name == "receiver" or thrownNames[inst.Name] then return "grenade" end
+	return nil
+end
+local function unmark(part)
+	local m = marks[part]
+	if m then
+		marks[part] = nil
+		m.gui:Destroy(); m.box:Destroy()
+	end
+end
+local function mark(part, kind)
+	if marks[part] then return end
+	if kind == "grenade" and not GS.grenadeEsp then return end
+	if kind == "fire" and not GS.molotovEsp then return end
+	local color = kind == "fire" and Color3.fromRGB(255, 140, 30) or Color3.fromRGB(255, 60, 60)
+	local gui = Instance.new("BillboardGui")
+	gui.AlwaysOnTop, gui.Size, gui.StudsOffsetWorldSpace, gui.Adornee = true, UDim2.fromOffset(120, 34), Vector3.new(0, 1.5, 0), part
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency, label.Size, label.Font, label.TextSize = 1, UDim2.fromScale(1, 1), Enum.Font.GothamBold, 13
+	label.TextColor3, label.TextStrokeTransparency = color, 0.3
+	label.Text = kind == "fire" and "FIRE" or "GRENADE"
+	label.Parent = gui
+	gui.Parent = markFolder
+	local box = Instance.new("BoxHandleAdornment")
+	box.Adornee, box.AlwaysOnTop, box.ZIndex, box.Color3 = part, true, 5, color
+	box.Size = kind == "fire" and part.Size or part.Size + Vector3.new(0.4, 0.4, 0.4)
+	box.Transparency = kind == "fire" and 0.65 or 0.35
+	box.Parent = markFolder
+	marks[part] = { gui = gui, label = label, box = box, kind = kind }
+end
+local effectsConn, effectsRemoving
+local function effectsFolder()
+	local ign = Workspace:FindFirstChild("ignore")
+	return ign and ign:FindFirstChild("effects")
+end
+local function hookEffects()
+	if effectsConn then effectsConn:Disconnect(); effectsConn = nil end
+	if effectsRemoving then effectsRemoving:Disconnect(); effectsRemoving = nil end
+	if not (GS.grenadeEsp or GS.molotovEsp) then
+		for part in pairs(marks) do unmark(part) end
+		return
+	end
+	local fx = effectsFolder()
+	if not fx then return end
+	for _, c in ipairs(fx:GetChildren()) do
+		local k = isThrowable(c)
+		if k then mark(c, k) end
+	end
+	effectsConn = fx.ChildAdded:Connect(function(c)
+		task.defer(function()                         -- name and size are set right after it's parented
+			local k = c.Parent and isThrowable(c)
+			if k then mark(c, k) end
+		end)
+	end)
+	effectsRemoving = fx.ChildRemoved:Connect(unmark)
+end
+GF.setGrenadeEsp = function(on)
+	GS.grenadeEsp = on
+	for part, m in pairs(marks) do if m.kind == "grenade" and not on then unmark(part) end end
+	hookEffects()
+end
+GF.setMolotovEsp = function(on)
+	GS.molotovEsp = on
+	for part, m in pairs(marks) do if m.kind == "fire" and not on then unmark(part) end end
+	hookEffects()
+end
+
+-- no flashbang: the flash is drawn by the game's UI in one frame named "FlashEffectContainer"
+-- (black-out, white flare, afterimage). The game never sets that frame's Visible, so hiding it sticks.
+local function flashContainers()
+	local out = {}
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if pg then
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d.Name == "FlashEffectContainer" and d:IsA("GuiObject") then out[#out + 1] = d end
+		end
+	end
+	return out
+end
+local flashConn
+GF.setNoFlash = function(on)
+	GS.noFlash = on
+	if flashConn then flashConn:Disconnect(); flashConn = nil end
+	for _, f in ipairs(flashContainers()) do f.Visible = not on end
+	if on then
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if pg then
+			flashConn = pg.DescendantAdded:Connect(function(d)
+				if d.Name == "FlashEffectContainer" and d:IsA("GuiObject") then d.Visible = false end
+			end)
+		end
+	end
+end
+
+-- anti-AFK: Deadline's afk_reporter tells the server you're active (at most every 5 s) after any key or
+-- mouse input; its on_input function is found in memory and called every few seconds, so the game
+-- itself sends its normal message. Roblox's own 20-minute idle kick is covered with VirtualUser.
+local afkPoke
+local function findAfkPoke()
+	if afkPoke ~= nil then return afkPoke end
+	afkPoke = false
+	if not (getgc and debug and debug.info) then return false end
+	local ok, objs = pcall(getgc)
+	if not ok then return false end
+	for _, f in ipairs(objs) do
+		if type(f) == "function" then
+			local okI, src, name = pcall(debug.info, f, "sn")
+			if okI and name == "on_input" and type(src) == "string" and string.find(src, "afk_reporter", 1, true) then
+				afkPoke = f
+				break
+			end
+		end
+	end
+	return afkPoke
+end
+local idledConn
+GF.setAntiAfk = function(on)
+	GS.antiAfk = on
+	if idledConn then idledConn:Disconnect(); idledConn = nil end
+	if on then
+		if not findAfkPoke() then warn("[Eve] anti-AFK: the game's AFK reporter wasn't found; only Roblox's idle kick is covered") end
+		local okV, VirtualUser = pcall(function() return game:GetService("VirtualUser") end)
+		if okV and VirtualUser then
+			idledConn = LocalPlayer.Idled:Connect(function()
+				pcall(function()
+					VirtualUser:CaptureController()
+					VirtualUser:ClickButton2(Vector2.new())
+				end)
+			end)
+		end
+	end
+end
+GF.setPingWarn = function(on) GS.pingWarn = on end
+GF.ping = function()
+	local ok, p = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
+	return ok and p or 0
+end
+
+-- one slow loop for everything that needs repeating
+local alive = true
+root:add(function()
+	alive = false
+	for key in pairs(overrides) do setOverride(key, nil) end
+	if flashConn then flashConn:Disconnect() end
+	for _, f in ipairs(flashContainers()) do f.Visible = true end
+	if idledConn then idledConn:Disconnect() end
+	if effectsConn then effectsConn:Disconnect() end
+	if effectsRemoving then effectsRemoving:Disconnect() end
+	markFolder:Destroy()
+end)
+task.spawn(function()
+	local lastPoke, lastWarn, lastFx = 0, -100, nil
+	while alive do
+		task.wait(0.5)
+		pcall(reapply)
+		local now = os.clock()
+		if GS.antiAfk and afkPoke and now - lastPoke > 4 then
+			lastPoke = now
+			pcall(afkPoke)
+		end
+		-- the match kicks you above 0.6 s of ping (plr_ping_limit_sec)
+		if GS.pingWarn then
+			local p = GF.ping()
+			if p > 0.45 and now - lastWarn > 20 then
+				lastWarn = now
+				notify("High ping", ("%d ms - the match kicks you at %d ms"):format(math.floor(p * 1000),
+					math.floor(((shared() and shared().plr_ping_limit_sec and shared().plr_ping_limit_sec.value) or 0.6) * 1000)))
+			end
+		end
+		-- workspace.ignore.effects is created with the map; re-hook when it changes
+		if GS.grenadeEsp or GS.molotovEsp then
+			local fx = effectsFolder()
+			if fx ~= lastFx then lastFx = fx; hookEffects() end
+			for part, m in pairs(marks) do
+				if not part.Parent then unmark(part)
+				elseif m.kind == "grenade" then
+					local cam = Workspace.CurrentCamera
+					local d = cam and (cam.CFrame.Position - part.Position).Magnitude or 0
+					m.label.Text = ("GRENADE  %dm"):format(math.floor(d / 3.57 + 0.5))
+				end
+			end
+		end
+	end
+end)
+end
+
 ------------------------------------------------------------------------------------------------ panel
 local panel = new("Frame", { Position = UDim2.fromOffset(SET_TABS_W, 0), Size = UDim2.new(1, -SET_TABS_W, 1, 0),
 	BackgroundTransparency = 1, Visible = false, Parent = body })
@@ -2108,6 +2455,21 @@ local function buildVisuals(cols)
 	SliderRow(ds, 7, false, { "Outline Transparency", 0, 1, CFG.StrokeAlpha, "", 2 }, CFG.StrokeAlpha, function(v) CFG.StrokeAlpha = v end)
 end
 
+local function buildCombat(cols)
+	local GS = GF.state
+	local wp = Card(cols[1], "Weapon", 1)
+	SliderRow(wp, 1, true, { "Recoil (1 = normal, 0 = none)", 0, 1, GS.recoil, "", 2 }, GS.recoil, GF.setRecoil)
+	SliderRow(wp, 2, false, { "Bullet Spread (1 = normal, 0 = none)", 0, 1, GS.spread, "", 2 }, GS.spread, GF.setSpread)
+	ToggleRow(wp, 3, false, "No Suppression", "No screen shake when bullets fly past you", GS.noSuppression, GF.setNoSuppression)
+
+	local mv = Card(cols[2], "Movement", 1)
+	ToggleRow(mv, 1, true, "Infinite Stamina", "Running, jumping, leaning, vaulting and holding breath cost nothing", GS.infStamina, GF.setInfStamina)
+	if not GF.available() then
+		SubLabel(wp, 4, "The game's settings module didn't load, so these have no effect here.")
+	end
+	SubLabel(mv, 2, "These change Deadline's own settings on your side; the server's anti-cheat still checks movement, so speed, fly and similar aren't offered.")
+end
+
 local function buildWorld(cols)
 	local tod = Card(cols[1], "Time of Day Override", 1)
 	ToggleRow(tod, 1, true, "Enable Time Override", "Lock the clock to the time below", CFG.TimeOverrideEnabled, E.setTimeOverride)
@@ -2120,6 +2482,13 @@ local function buildWorld(cols)
 	local au = Card(cols[2], "Audio Diagnostics", 1)
 	ToggleRow(au, 1, true, "3D Sound & Footstep Rings", "A ring wherever a sound plays", CFG.SoundVizEnabled, E.setSoundViz)
 	SliderRow(au, 2, false, { "Sound Ring Range", 50, 600, CFG.SoundVizMaxDist, "", 0 }, CFG.SoundVizMaxDist, function(v) CFG.SoundVizMaxDist = v end)
+
+	local GS = GF.state
+	local th = Card(cols[2], "Throwables & Effects", 2)
+	ToggleRow(th, 1, true, "Grenade ESP", "Live grenades, with their distance, through walls", GS.grenadeEsp, GF.setGrenadeEsp)
+	ToggleRow(th, 2, false, "Molotov Fire ESP", "Outline the burning area", GS.molotovEsp, GF.setMolotovEsp)
+	SliderRow(th, 3, false, { "Smoke Opacity (1 = normal, 0 = see-through)", 0, 1, GS.smokeOpacity, "", 2 }, GS.smokeOpacity, GF.setSmokeOpacity)
+	ToggleRow(th, 4, false, "No Flashbang", "Hide the flashbang white-out and black-out", GS.noFlash, GF.setNoFlash)
 end
 
 local function buildMisc(cols)
@@ -2130,6 +2499,22 @@ local function buildMisc(cols)
 	local qa = Card(cols[1], "Quick Actions", 2)
 	ButtonRow(qa, 1, { { "Force Rescan Folders", "rotate-ccw", false, E.rescan } })
 
+	local GS = GF.state
+	local se = Card(cols[1], "Session", 3)
+	ToggleRow(se, 1, true, "Anti-AFK", "Stops the match's 60 s and Roblox's 20 min idle kicks", GS.antiAfk, GF.setAntiAfk)
+	ToggleRow(se, 2, false, "Ping Warning", "Warns above 450 ms (the match kicks at 600 ms)", GS.pingWarn, GF.setPingWarn)
+	local pr = Row(se, 40, 3, false)
+	text({ Text = "Ping", TextColor3 = C.g3, Size = UDim2.new(1, -120, 1, 0), Parent = pr })
+	local pingText = text({ Text = "", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 120, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Right, Parent = pr })
+	local acc = 1
+	panelMaid:add(RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		if acc < 0.5 then return end
+		acc = 0
+		pingText.Text = math.floor(GF.ping() * 1000) .. " ms"
+	end))
+
 	local mm = Card(cols[2], "Custom Misc Modules", 1)
 	for i, mod in ipairs(E.miscModules) do
 		ToggleRow(mm, i, i == 1, mod.Name, mod.Desc or "", E.miscState[mod.Name], function(v) E.setMisc(mod, v) end)
@@ -2139,8 +2524,9 @@ end
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
 	{ id = "visuals", icon = "scan", name = "Visuals", desc = "Vision controls, target filters, distance and style.", build = buildVisuals },
-	{ id = "world", icon = "monitor", name = "World", desc = "Time of day, fog and sound rings.", build = buildWorld },
-	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, quick actions and misc modules.", build = buildMisc },
+	{ id = "combat", icon = "gauge", name = "Combat", desc = "Recoil, spread, suppression and stamina.", build = buildCombat },
+	{ id = "world", icon = "monitor", name = "World", desc = "Time of day, fog, sound rings, grenades, smoke and flashbangs.", build = buildWorld },
+	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, quick actions, anti-AFK, ping and misc modules.", build = buildMisc },
 }
 
 local function buildPanel(t)
