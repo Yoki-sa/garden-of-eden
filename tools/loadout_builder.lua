@@ -4,17 +4,14 @@
 -- Puts one of the two solved builds on a weapon slot of one of your loadouts, buying the parts you don't
 -- own with in-game credits. Run it in the lobby (main menu), with the loadout you want selected.
 --
--- Nothing here talks to the server directly; it uses the game's own functions, the ones the weapon editor's
--- "purchase & save" button and the weapon switcher use:
---   * the save trees below were worked out from a dump of the game: every part's slots in the part's own
---     order, exactly what the editor saves. Building them here means no part module has to be loaded, so
---     the script never needs to change its thread identity (which Potassium treats as tampering).
---   * the tree is encoded with the game's SetupSerialization (already loaded by the menu)
---   * if the editor's modules are loaded (open the weapon editor once first), the editor's own build check
---     and price list run too; otherwise the price comes from the game's stat sheet and the parts you own
---   * "Buy & Save" then does exactly what the game does: SET_WEAPON_NAME (only if the gun changes),
---     call_checkout_setups (the server buys what's missing, checks the whole build and saves), SET_SETUP
--- The window shows the price and your credits first; nothing is bought until you press Buy & Save.
+-- It talks to the game's own remotes directly (the ones the weapon editor uses):
+--   * save + buy:  _NetManaged["215255.966175367/889895.83930333"]:InvokeServer({ setups = {...}, weapons = {} })
+--                  (the server buys the parts you don't own, checks the whole build and saves it; 0 = done)
+--   * gun in slot: _NetManaged["279479.839825137/492746.0521132484"]:FireServer({ type = "SET_WEAPON_NAME", ... })
+-- The save trees below were worked out from a dump of the game (every part's slots in the part's own order,
+-- what the editor saves) and are encoded with the game's SetupSerialization, already loaded by the menu,
+-- since the remote wants the game's save string. The window shows the price (from the game's stat sheet,
+-- minus the parts that gun already owns) and your credits; nothing is sent until you press Buy & Save.
 
 local SLOT = "primary"        -- primary / secondary
 
@@ -88,7 +85,7 @@ local function label(text, y, h, size, color)
 	return l
 end
 label("Loadout Builder", 12, 22, 17)
-local info = label("Pick a build. (Open the weapon editor once first for the game's own build check.)", 44, 320, 13, Color3.fromRGB(170, 170, 180))
+local info = label("Pick a build.", 44, 320, 13, Color3.fromRGB(170, 170, 180))
 local function button(text, x, w)
 	local b = Instance.new("TextButton")
 	b.Position, b.Size = UDim2.new(0, x, 1, -50), UDim2.fromOffset(w, 34)
@@ -133,25 +130,9 @@ local function preview(build)
 	local root = {}
 	for i, t in ipairs(TREES[build.key]) do root[i] = toSave(t) end
 	local encoded = SS.encode(SS.from_map(root))
-	local payload = { setups = { { loadout_index = index, setup = encoded, weapon = build.weapon, weapon_index = SLOT } }, weapons = {} }
 
-	-- the editor's own checks, when the editor's modules are already loaded
-	local checked, lines, total = false, {}, 0
-	local Receipt = gameModule(function() return RS.module.namespace.ReceiptProcessing end, "ReceiptProcessing")
-	if Receipt then
-		local okR, r = pcall(Receipt.build_receipt, profile, ls, payload)
-		if okR and type(r) == "table" then
-			if not r.ok then error("the game's build/price check says: " .. tostring(r.reason)) end
-			checked, total = true, r.receipt.total_cost or 0
-			for _, c in ipairs(r.receipt.attachment_costs) do
-				if c.price > 0 then
-					local nm = c.properties and c.properties.display and c.properties.display.name or c.attachment
-					lines[#lines + 1] = ("  %s  —  %d$"):format(nm, c.price)
-				end
-			end
-		end
-	end
-	if not checked then
+	local lines, total = {}, 0
+	do
 		-- the game's stat sheet prices for the parts this gun doesn't own yet
 		local stats = profile.statistics and profile.statistics.weapon and profile.statistics.weapon[build.weapon]
 		local owned = {}
@@ -169,17 +150,26 @@ local function preview(build)
 		build.gun, SLOT, tostring(lo.name or index + 1),
 		(curCode ~= build.weapon) and ("  (replaces " .. tostring(curCode) .. ")") or "",
 		build.note, #lines, #lines > 0 and table.concat(lines, "\n") or "  nothing, you own every part", total, credits,
-		checked and "Checked by the game's editor." or "Price from the game's stat sheet; the server checks the build when it saves.")
+		"The server checks the build and charges the real price when it saves.")
 	if credits < total then
 		say(text .. "\n\n" .. RED .. "Not enough credits.</font>")
 		busy = false
 		return
 	end
-	pending = { build = build, ls = ls, index = index, encoded = encoded, changeGun = curCode ~= build.weapon }
+	pending = { build = build, ls = ls, index = index, encoded = encoded, changeGun = curCode ~= build.weapon, lo = lo }
 	showBuy(true)
 	say(text)
 	busy = false
 end
+
+local function netRemote(name)
+	local net = RS:FindFirstChild("include") and RS.include:FindFirstChild("node_modules")
+	net = net and net:FindFirstChild("@rbxts") and net["@rbxts"]:FindFirstChild("net")
+	net = net and net:FindFirstChild("out") and net.out:FindFirstChild("_NetManaged")
+	return net and net:FindFirstChild(name)
+end
+local CHECKOUT = "215255.966175367/889895.83930333"     -- RemoteFunction: buy + save setups
+local LOADOUT = "279479.839825137/492746.0521132484"    -- RemoteEvent: loadout changes (Rodux actions)
 
 local function buy()
 	if not pending then return end
@@ -188,18 +178,26 @@ local function buy()
 	local p = pending
 	pending = nil
 	say("Buying and saving...")
-	local checkout = gameModule(function() return RS.client.gui.main.component.editor.panel.StatsPanel.util.prompt_purchase end, "call_checkout_setups")
-	if not checkout then error("the game's save function isn't loaded; open the weapon editor once, close it, and try again") end
+	local checkout, loadoutEvent = netRemote(CHECKOUT), netRemote(LOADOUT)
+	if not (checkout and checkout:IsA("RemoteFunction")) then error("checkout remote not found (" .. CHECKOUT .. ")") end
 	if p.changeGun then
-		p.ls:dispatch({ type = "SET_WEAPON_NAME", index = p.index, weapon = p.build.weapon, weapon_index = SLOT })
+		if not (loadoutEvent and loadoutEvent:IsA("RemoteEvent")) then error("loadout remote not found (" .. LOADOUT .. ")") end
+		loadoutEvent:FireServer({ type = "SET_WEAPON_NAME", index = p.index, weapon = p.build.weapon, weapon_index = SLOT })
 	end
-	local code = checkout({
+	local code = checkout:InvokeServer({
 		setups = { { loadout_index = p.index, setup = p.encoded, weapon = p.build.weapon, weapon_index = SLOT } },
 		weapons = {},
 	})
 	if code ~= 0 and code ~= 2 then error("the server refused the save (code " .. tostring(code) .. "); nothing was changed") end
-	p.ls:dispatch({ type = "SET_SETUP", index = p.index, setup = p.encoded, weapon_index = SLOT })
-	say(GREEN .. "Saved.</font> Open the loadout to check it, then close this window.")
+	-- the menu's own copy: the gun name is set in place, and SET_SETUP (local only, never sent) redraws it
+	pcall(function()
+		if p.changeGun then
+			local e = p.lo[SLOT]
+			if type(e) == "table" then e.code = p.build.weapon else p.lo[SLOT] = p.build.weapon end
+		end
+		p.ls:dispatch({ type = "SET_SETUP", index = p.index, setup = p.encoded, weapon_index = SLOT })
+	end)
+	say(GREEN .. "Saved (server answered " .. tostring(code) .. ").</font> Open the loadout to check it, then close this window.")
 	busy = false
 end
 
