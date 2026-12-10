@@ -285,7 +285,22 @@ end
 
 local ok, err = pcall(loadGame)
 if not ok then say("<font color=\"#ff7070\">Couldn't load the game's modules: " .. tostring(err) .. "</font>") end
-bMk.MouseButton1Click:Connect(function() preview(BUILDS[1]) end)
-bAr.MouseButton1Click:Connect(function() preview(BUILDS[2]) end)
-bBuy.MouseButton1Click:Connect(buy)
+-- Clicks on a CoreGui window run as Roblox's own core scripts, which aren't allowed to load the game's
+-- modules (the game loads some of them only when first used). So a click only queues the job, and this
+-- worker, started now with the executor's permissions, runs it.
+local job
+task.spawn(function()
+	while gui.Parent do
+		if job then
+			local j = job
+			job = nil
+			local okJob, errJob = pcall(j)
+			if not okJob then busy = false; say("<font color=\"#ff7070\">" .. tostring(errJob) .. "</font>") end
+		end
+		task.wait()
+	end
+end)
+bMk.MouseButton1Click:Connect(function() job = function() preview(BUILDS[1]) end end)
+bAr.MouseButton1Click:Connect(function() job = function() preview(BUILDS[2]) end end)
+bBuy.MouseButton1Click:Connect(function() job = buy end)
 bClose.MouseButton1Click:Connect(function() pump:Disconnect(); gui:Destroy() end)
