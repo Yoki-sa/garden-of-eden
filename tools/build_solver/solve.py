@@ -108,13 +108,13 @@ ZERO = (0.0, 0.0, 0.0, 0.0, 0.0)
 def add(a, b): return tuple(x + y for x, y in zip(a, b))
 @functools.lru_cache(None)
 def best(cls, default, mts, depth=0):
-    if cls in SKIP or depth > 14: return ZERO, ()
+    if cls in SKIP or cls.startswith("ammo_") or depth > 14: return ZERO, ()
     # a part whose module the dump couldn't read has unknown rules: only the slot's own default (the game
     # guarantees it fits) or ammo (any round of the magazine's calibre fits) may be used
     cands = [it for it in items.get(cls, []) if fits(it, mts) and not it["gp"]
              and (not it["unknown"] or it["name"] == default or cls.startswith("ammo_"))]
     opts = []
-    if default is None: opts.append((ZERO, ()))          # optional slot: may stay empty
+    if default is None and not cls.startswith("magazine_"): opts.append((ZERO, ()))   # optional slot: may stay empty (a gun always keeps a magazine)
     for it in cands:
         st = stats.get(it["name"], dict(dmg=0, rate=0, vel=0, cap=0, w=0))
         tot = (st["dmg"], st["rate"], st["vel"], st["cap"], st["w"]); picks = [(cls, it["pretty"])]
@@ -130,7 +130,14 @@ if len(sys.argv) > 6:
         for it in lst: allp[it["name"]] = {"class": c, "slots": it["slots"], "unknown": it["unknown"], "price": stats.get(it["name"], {}).get("price", 0), "mountable": sorted(it["mountable"]) if it["mountable"] is not None else None, "inc": it["inc"], "cat": it["cat"], "gp": it["gp"]}
     json.dump({"parts": allp, "rails": sorted(RAILS)}, open(sys.argv[6], "w"))
 ROOT_MT = tuple(x for x in os.environ.get("ROOT_MT", "").split(",") if x) or None   # the gun's root slot mount_type
-v, picks = best(sys.argv[4], sys.argv[5], ROOT_MT)
+# ROOTS="class:default;class:default" for guns with several root slots (data.item.<gun>.defaults map)
+if os.environ.get("ROOTS"):
+    v, picks = ZERO, ()
+    for r in os.environ["ROOTS"].split(";"):
+        c, d = (r.split(":") + [""])[:2]
+        rv, rp = best(c, d or None, None); v = add(v, rv); picks = picks + rp
+else:
+    v, picks = best(sys.argv[4], sys.argv[5], ROOT_MT)
 print("TOTAL: damage +%.2f  fire rate +%.3f  velocity +%.0f  mag %d  weight %.2f" % v)
 for c, p in picks: print(f"  {c:38} {p}")
 print("SPEC")

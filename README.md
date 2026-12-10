@@ -50,7 +50,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-ede
 --                           DecompileFrameMs = 12, DecompileGap = 0 })
 ```
 
-**Loadout builder (Deadline)** – puts one of two solved builds (AFT MK-17 or AR-15) on the primary slot of your selected loadout by calling the game's remotes directly: the checkout RemoteFunction (`215255.966175367/889895.83930333`, buys missing parts and saves; the server checks the build) and the loadout RemoteEvent (`279479.839825137/492746.0521132484`, puts the gun in the slot). The save trees are precomputed from a dump and encoded with the game's SetupSerialization. It shows the price and your credits first and only sends when you press Buy & Save. Run it in the main menu.
+**Loadout builder (Deadline)** – puts one of the solved builds (AFT MK-17 or AR-15 on primary, TT-33 on secondary) on your selected loadout by calling the game's remotes directly: the checkout RemoteFunction (`215255.966175367/889895.83930333`, buys missing parts and saves; the server checks the build) and the loadout RemoteEvent (`279479.839825137/492746.0521132484`, puts the gun in the slot). The save trees are precomputed from a dump and encoded with the game's SetupSerialization. It shows the price and your credits first and only sends when you press Buy & Save. Run it in the main menu.
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/loadout_builder.lua"))()

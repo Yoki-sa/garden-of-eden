@@ -3,6 +3,7 @@ D=json.load(open('parts.json')); P=D['parts']; RAILS=set(D['rails'])
 # slot lists the dump couldn't read (module not streamed in yet), from parts of the same kind
 P['5.56x45_centrefire_mag5100_100r_mag']['slots']=[['ammo_556x45','5.56x45_federal_m193_55gr_fmjbt',None,[]]]
 P['holostar_aero_low_mount']['slots']=[['holostar_aero_series',None,None,[]]]
+P['tt33_std_8rnd']['slots']=[['ammo_762x25',None,None,[]]]
 exec(open('builds.py').read())
 ROOTMT = {'MK-17': None, 'AR-15': ('regular',)}   # from data.item.<gun>.defaults map
 def lua_str(s): return '"' + s.replace('\\','\\\\').replace('"','\\"') + '"'
@@ -37,7 +38,7 @@ def parse(expr):
     return n
 
 out = []; report = []
-for key, (w, rc, rd, parts) in BUILDS.items():
+for key, (w, roots, parts) in BUILDS.items():
     q = {}
     for i, pt in enumerate(parts): q.setdefault(pt[0], []).append(i)
     used = set(); prices = []; placed = []; problems = []; unverified = []
@@ -72,7 +73,7 @@ for key, (w, rc, rd, parts) in BUILDS.items():
         if not name: return 'false'
         sub = place(name, slot, bool(pick))
         return '{' + (lua_str(pick) if pick else '""') + (', {' + ', '.join(sub) + '}' if sub else '') + '}'
-    tree = node((rc, rd, ROOTMT.get(key), []))
+    tree = ', '.join(node((rc, rd, rm, [])) for rc, rd, rm in roots)
     for i in range(len(parts)):
         if i not in used: problems.append('not placed: ' + parts[i][1])
     # incompatibility patterns, as check_compatibility evaluates them

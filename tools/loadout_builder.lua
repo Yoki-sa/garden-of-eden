@@ -1,7 +1,7 @@
 -- Garden of Eden / Deadline loadout builder
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/loadout_builder.lua"))()
 --
--- Puts one of the two solved builds on a weapon slot of one of your loadouts, buying the parts you don't
+-- Puts one of the solved builds (MK-17 / AR-15 on primary, TT-33 on secondary) on a weapon slot of one of your loadouts, buying the parts you don't
 -- own with in-game credits. Run it in the lobby (main menu), with the loadout you want selected.
 --
 -- It talks to the game's own remotes directly (the ones the weapon editor uses):
@@ -13,11 +13,11 @@
 -- since the remote wants the game's save string. The window shows the price (from the game's stat sheet,
 -- minus the parts that gun already owns) and your credits; nothing is sent until you press Buy & Save.
 
-local SLOT = "primary"        -- primary / secondary
 
 local BUILDS = {
-	{ key = "MK-17", weapon = "SCARH", gun = "AFT MK-17", note = "x1.15 damage, 600 RPM, 50 rounds, M993 AP" },
-	{ key = "AR-15", weapon = "M4A1", gun = "AR-15 (M4A1)", note = "x1.30 damage, 750 RPM, 60 rounds, M855A1 (STRIKON SCR lower)" },
+	{ key = "MK-17", weapon = "SCARH", slot = "primary", gun = "AFT MK-17", note = "x1.15 damage, 600 RPM, 50 rounds, M993 AP" },
+	{ key = "AR-15", weapon = "M4A1", slot = "primary", gun = "AR-15 (M4A1)", note = "x1.30 damage, 750 RPM, 60 rounds, M855A1 (STRIKON SCR lower)" },
+	{ key = "TT33", weapon = "TT33", slot = "secondary", gun = "Tokarev TT-33", note = "x1.06 damage, 1000 RPM, 8 rounds, 7.62x25 PGA JHP: 2 body shots to ~15 m" },
 }
 
 -- save trees: { part, { child slots in the part's slot order }, rail position }; "" = the slot's default part
@@ -32,6 +32,8 @@ TREES["MK-17"] = { {"cartesia_productions_scar_h_x17_trigger_module_lower_receiv
 PRICES["MK-17"] = { ["cartesia_productions_scar_h_x17_trigger_module_lower_receiver"] = 2000, ["magtap_pmag_d50_lr_sr_gen_m3_7.62x51_50r"] = 4500, ["7.62x51_emmeo_m993_129gr_ap"] = 4000, ["aft_trigger"] = 0, ["hart_a1_chopped_pistol_grip"] = 550, ["aft_mag_release"] = 0, ["aft_mk_17_upper_receiver"] = 0, ["holostar_aero_low_mount"] = 100, ["holostar_aero_reflex"] = 800, ["aft_mk_17_bolt_carrier"] = 0, ["aft_mk20_508mm_barrel"] = 1500, ["aft_mk20_gas_block"] = 1000, ["aft_oem_gas_selector"] = 0, ["ips_7.62x51_2inch_barrel_extension"] = 750, ["spiderweb_bpr_suppressor_system_bpr_1425"] = 2500, ["spiderweb_bpr_suppressor_system_srm_6"] = 1000, ["dynamic_development_group_sas_acr_stock_scar_adapter"] = 300, ["dynamic_development_group_sas_acr_stock_retractor"] = 0, ["haga_defense_scar_acr_tailhook_adapter"] = 600, ["dynamic_development_group_sas_acr_stock_cheek_pad"] = 0, ["aft_bolt_release"] = 0, ["dynamic_development_group_talon_ambi_scar_45_90_safety_selector"] = 300 }
 TREES["AR-15"] = { {"strikon_scr_rifle_lower_receiver", {{"axtell_defense_mk12_upper_receiver", {{"hart_m4a1_charging_handle"}, false, {"whtnls_a1_m4a1_5.56x45_508mm_govt_r_barrel", {{"hart_m4fs_gasblock"}, {"ips_5.56x45_4inch_barrel_extension", {{"ips_1_2x28_to_5_8x24_knurled_thread_adapter", {{"spiderweb_bpr_suppressor_system_bpr_1425", {{"spiderweb_bpr_suppressor_system_srm_6"}}}}}}}}}, {"strikon_scr_rifle_bcg"}, false, {"5.56x45_centrefire_mag560_60r_mag", {{"5.56x45_appalachian_m855a1_62gr_epr"}}}, {"", {{"holostar_aero_low_mount", {{"holostar_aero_reflex"}}, "0.500"}}}}}, {"m4a1_std_bolt_catch"}, {"strikon_scr_ar15_trigger"}, {"strikon_scr_ar15_safety"}, {"m4a1_std_mag_release"}, {"r870_earthquake_raptor_pistol_grip"}}} }
 PRICES["AR-15"] = { ["strikon_scr_rifle_lower_receiver"] = 3000, ["axtell_defense_mk12_upper_receiver"] = 2000, ["hart_m4a1_charging_handle"] = 0, ["whtnls_a1_m4a1_5.56x45_508mm_govt_r_barrel"] = 1600, ["hart_m4fs_gasblock"] = 0, ["ips_5.56x45_4inch_barrel_extension"] = 600, ["ips_1_2x28_to_5_8x24_knurled_thread_adapter"] = 1000, ["spiderweb_bpr_suppressor_system_bpr_1425"] = 2500, ["spiderweb_bpr_suppressor_system_srm_6"] = 1000, ["strikon_scr_rifle_bcg"] = 750, ["5.56x45_centrefire_mag560_60r_mag"] = 4000, ["5.56x45_appalachian_m855a1_62gr_epr"] = 4000, ["holostar_aero_low_mount"] = 100, ["holostar_aero_reflex"] = 800, ["m4a1_std_bolt_catch"] = 0, ["strikon_scr_ar15_trigger"] = 250, ["strikon_scr_ar15_safety"] = 0, ["m4a1_std_mag_release"] = 0, ["r870_earthquake_raptor_pistol_grip"] = 1000 }
+TREES["TT33"] = { {"tt33_std_frame_with_lanyard_loop", {{"tt33_124mm_threaded_barrel", {{"9x19_naughty_9"}}}, {"tt33_trigger"}, false, false}}, {"tt33_postwar_slide"}, {"tt33_hammer_group"}, {"tt33_hammer"}, {"tt33_mag_release"}, {"tt33_slide_catch"}, {"tt33_std_8rnd", {{"7.62x25_pga_defense_line_85gr_jhp"}}} }
+PRICES["TT33"] = { ["tt33_std_frame_with_lanyard_loop"] = 500, ["tt33_124mm_threaded_barrel"] = 2000, ["9x19_naughty_9"] = 900, ["tt33_trigger"] = 0, ["tt33_postwar_slide"] = 0, ["tt33_hammer_group"] = 0, ["tt33_hammer"] = 0, ["tt33_mag_release"] = 0, ["tt33_slide_catch"] = 0, ["tt33_std_8rnd"] = 0, ["7.62x25_pga_defense_line_85gr_jhp"] = 1500 }
 
 local RS = game:GetService("ReplicatedStorage")
 local CoreGui = (cloneref or function(x) return x end)(game:GetService("CoreGui"))
@@ -102,8 +104,8 @@ local function button(text, x, w)
 	b.Parent = win
 	return b
 end
-local bMk, bAr = button("MK-17", 16, 90), button("AR-15", 112, 90)
-local bBuy, bClose = button("Buy & Save", 248, 120), button("Close", 374, 80)
+local bMk, bAr, bTt = button("MK-17", 16, 78), button("AR-15", 100, 78), button("TT-33", 184, 70)
+local bBuy, bClose = button("Buy & Save", 264, 110), button("Close", 380, 74)
 bBuy.Visible = false
 gui.Parent = CoreGui
 
@@ -131,7 +133,7 @@ local function preview(build)
 	local index = data.selected_loadout or 0
 	local lo = data.loadouts[index + 1]
 	if not lo then error("no loadout selected") end
-	local cur = lo[SLOT]
+	local cur = lo[build.slot]
 	local curCode = type(cur) == "table" and cur.code or cur
 	local profile = ps:getState().profile
 	local root = {}
@@ -154,7 +156,7 @@ local function preview(build)
 	end
 	local credits = profile.currency and profile.currency.credits or 0
 	local text = ("<b>%s</b> → %s slot of loadout \"%s\"%s\n%s\n\nTo buy (%d):\n%s\n\n<b>Total: %d$</b>   (you have %d$)\n%s"):format(
-		build.gun, SLOT, tostring(lo.name or index + 1),
+		build.gun, build.slot, tostring(lo.name or index + 1),
 		(curCode ~= build.weapon) and ("  (replaces " .. tostring(curCode) .. ")") or "",
 		build.note, #lines, #lines > 0 and table.concat(lines, "\n") or "  nothing, you own every part", total, credits,
 		"The server checks the build and charges the real price when it saves.")
@@ -189,20 +191,20 @@ local function buy()
 	if not (checkout and checkout:IsA("RemoteFunction")) then error("checkout remote not found (" .. CHECKOUT .. ")") end
 	if p.changeGun then
 		if not (loadoutEvent and loadoutEvent:IsA("RemoteEvent")) then error("loadout remote not found (" .. LOADOUT .. ")") end
-		loadoutEvent:FireServer({ type = "SET_WEAPON_NAME", index = p.index, weapon = p.build.weapon, weapon_index = SLOT })
+		loadoutEvent:FireServer({ type = "SET_WEAPON_NAME", index = p.index, weapon = p.build.weapon, weapon_index = p.build.slot })
 	end
 	local code = checkout:InvokeServer({
-		setups = { { loadout_index = p.index, setup = p.encoded, weapon = p.build.weapon, weapon_index = SLOT } },
+		setups = { { loadout_index = p.index, setup = p.encoded, weapon = p.build.weapon, weapon_index = p.build.slot } },
 		weapons = {},
 	})
 	if code ~= 0 and code ~= 2 then error("the server refused the save (code " .. tostring(code) .. "); nothing was changed") end
 	-- the menu's own copy: the gun name is set in place, and SET_SETUP (local only, never sent) redraws it
 	pcall(function()
 		if p.changeGun then
-			local e = p.lo[SLOT]
-			if type(e) == "table" then e.code = p.build.weapon else p.lo[SLOT] = p.build.weapon end
+			local e = p.lo[p.build.slot]
+			if type(e) == "table" then e.code = p.build.weapon else p.lo[p.build.slot] = p.build.weapon end
 		end
-		p.ls:dispatch({ type = "SET_SETUP", index = p.index, setup = p.encoded, weapon_index = SLOT })
+		p.ls:dispatch({ type = "SET_SETUP", index = p.index, setup = p.encoded, weapon_index = p.build.slot })
 	end)
 	say(GREEN .. "Saved (server answered " .. tostring(code) .. ").</font> Open the loadout to check it, then close this window.")
 	busy = false
@@ -223,5 +225,6 @@ task.spawn(function()
 end)
 bMk.MouseButton1Click:Connect(function() job = function() preview(BUILDS[1]) end end)
 bAr.MouseButton1Click:Connect(function() job = function() preview(BUILDS[2]) end end)
+bTt.MouseButton1Click:Connect(function() job = function() preview(BUILDS[3]) end end)
 bBuy.MouseButton1Click:Connect(function() job = buy end)
 bClose.MouseButton1Click:Connect(function() pump:Disconnect(); gui:Destroy() end)
