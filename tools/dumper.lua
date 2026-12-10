@@ -35,6 +35,7 @@ local CONFIG = {
 	MaxDepth     = OPT.MaxDepth or 3,          -- nested table depth in modules.txt / env.txt
 	MaxKeys      = OPT.MaxKeys or 200,         -- keys listed per table
 	MaxModuleLines = OPT.MaxModuleLines or 4000, -- lines per module in modules.txt
+	ModuleTimeout = OPT.ModuleTimeout or 3,    -- seconds to wait for a module's require before skipping it
 	FrameMs      = OPT.FrameMs or 2,           -- milliseconds of dumping per frame (lower = smoother, slower)
 	MaxPing      = OPT.MaxPing or 0.2,         -- seconds; the dump pauses while your ping is above this
 	DecompileGap = OPT.DecompileGap or 0,      -- seconds to wait between decompiles (0 = none)
@@ -195,12 +196,19 @@ setStatus = status
 
 local t0 = clock()
 local timings = {}
+local summary
+-- one step of the dump: an error in it is written to summary.txt and the dump goes on with the next step,
+-- and summary.txt is saved after every step so a run that stops early still says how far it got
 local function section(name, fn)
 	local s = clock()
-	fn()
+	local ok, err = pcall(fn)
+	frameBudget = CONFIG.FrameMs / 1000            -- back to the normal budget even if the step failed
+	if not ok then summary:line(sfmt("%s: STOPPED WITH AN ERROR: %s", name, tostring_(err))) end
 	timings[#timings + 1] = sfmt("%s %.1fs", name, clock() - s)
+	summary:line(sfmt("  (%s done after %.0f s)", name, clock() - t0))
+	summary:flush()
 end
-local summary = Writer("summary.txt")
+summary = Writer("summary.txt")
 summary:line(sfmt("Game %d (PlaceId %d)  JobId %s  dumped %s", game.GameId, game.PlaceId, game.JobId, os.date("%Y-%m-%d %H:%M:%S")))
 local caps = {}
 for _, pair in ipairs({ { "getgc", getgc }, { "getnilinstances", getnilinstances }, { "getloadedmodules", getloadedmodules },
@@ -214,6 +222,7 @@ summary:line(sfmt("options: properties=%s decompile=%s decompiler=%s disassemble
 	CONFIG.Properties, tostring_(CONFIG.Decompile), CONFIG.Decompiler, tostring_(CONFIG.Disassemble), CONFIG.Memory,
 	tostring_(CONFIG.IncludeCore), CONFIG.FrameMs, CONFIG.MaxPing))
 summary:line("")
+summary:flush()
 
 ------------------------------------------------------------------------------------------------ property lists
 -- From Roblox's API dump. Downloaded once, then cached as a small class -> properties file.
@@ -567,15 +576,37 @@ end)
 section("modules", function()
 	status("What each loaded module returned…")
 	local w = Writer("modules.txt")
-	local mods = 0
+	local mods, timedOut = 0, 0
+	-- require on a module that's still loading (or waiting on something that never comes) never returns,
+	-- which used to stop the whole dump here: each require gets ModuleTimeout seconds
+	local function requireWithTimeout(m)
+		local done, ok, ret = false, nil, nil
+		task.spawn(function()
+			ok, ret = pcall(require, m)
+			done = true
+		end)
+		if done then return ok, ret end
+		local started = clock()
+		while not done do
+			if clock() - started > CONFIG.ModuleTimeout then
+				return nil, sfmt("require didn't finish within %s s", CONFIG.ModuleTimeout)
+			end
+			task.wait()
+		end
+		frameStart = clock()
+		return ok, ret
+	end
 	if getloadedmodules then
 		local ok, list = pcall(getloadedmodules)
 		if ok then
 			for _, m in ipairs(list) do
 				if isGameClientScript(m) then
 					w:line("==== " .. fullName(m))
-					local okR, ret = pcall(require, m)
-					if okR then
+					local okR, ret = requireWithTimeout(m)
+					if okR == nil then
+						timedOut += 1
+						w:line("  skipped: " .. ret)
+					elseif okR then
 						if type(ret) == "table" then
 							dumpTable(w, ret, 2, 1, {}, { left = CONFIG.MaxModuleLines })
 						else
@@ -592,7 +623,7 @@ section("modules", function()
 		end
 	end
 	w:close()
-	summary:line(sfmt("modules.txt: %d game modules", mods))
+	summary:line(sfmt("modules.txt: %d game modules (%d skipped: require didn't finish)", mods, timedOut))
 end)
 
 ------------------------------------------------------------------------------------------------ 4. remotes

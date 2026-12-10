@@ -20,7 +20,7 @@ local PROJECTS = {
 		path = "eve/main.lua",
 		game = "Deadline",
 		gameIds = { 4283416256 },
-		placeIds = { 12144402492 },
+		placeIds = { 12144402492, 80025211518856, 119426593006199, 109603888803276 },   -- lobby, match, half-capacity match, mobile
 	},
 }
 
