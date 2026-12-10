@@ -8,7 +8,7 @@ local function pace() if yieldHook then yieldHook() end end
 local formatValue                    -- forward declaration (used before its definition)
 
 local Config = {
-    maxBlocks = 600,                 -- functions with more basic blocks than this are listed, not decompiled
+    maxBlocks = 5000,                -- functions with more basic blocks than this are listed, not decompiled
     supportedVersions = {min = 3, max = 14},
     builtins = {},
     opcodeMeta = nil,
@@ -1225,7 +1225,7 @@ local function computeDominators(blocks)
 	while changed do
 		changed = false
 		for i, block in ipairs(blocks) do
-			pace()
+			if i % 64 == 0 then pace() end
 			if i == 1 then
 				local newDom = {}
 				newDom[block] = true
@@ -1271,7 +1271,7 @@ local function computeImmediateDominators(blocks, dominators)
 		domCount[block] = c
 	end
 	for i, block in ipairs(blocks) do
-		pace()
+		if i % 64 == 0 then pace() end
 		if i ~= 1 then
 			local best, bestCount = nil, -1
 			for candidate, isDom in pairs(dominators[block]) do
@@ -1361,7 +1361,6 @@ local function structureBlock(block, blocks, idom, frontier, backEdges, visited,
 		if not block then
 			return "-- structureBlock: block is nil"
 		end
-		pace()
 		pendingSelfCalls = pendingSelfCalls or {}
 		local regValues = {}
 		local regContents = {}
@@ -2597,7 +2596,6 @@ local function buildSSA(blocks, proto)
         end
     end
     for _, block in ipairs(blocks) do
-        pace()
         for _, insnData in ipairs(block.instructions) do
             local insn = insnData.insn
             local n = insn.name
@@ -3588,8 +3586,8 @@ decompileProtoBody = function(proto, decoded, indent, upvalueMapping)
     if #blocks == 0 then
         return "-- buildCFGFromProto returned 0 blocks"
     end
-    pace()
-    if #blocks > (Config.maxBlocks or 600) then
+    if #blocks > 64 then pace() end
+    if #blocks > (Config.maxBlocks or 5000) then
         return string_rep("  ", indent) .. "-- function too large to decompile here (" .. #blocks .. " blocks); see the .asm listing"
     end
     blocks = filterTrivialInstructions(blocks)
@@ -3804,7 +3802,7 @@ local function generateDisassemblyText(decoded)
         
         if proto.instructions then
             for insnIdx, insnData in ipairs(proto.instructions) do
-                if insnIdx % 64 == 0 then pace() end
+                if insnIdx % 1024 == 0 then pace() end
                 local insn = insnData.insn
                 local aux = insnData.aux
                 local pc = insnIdx - 1
@@ -5345,7 +5343,7 @@ local function parseProto(bytecode, pos, strings, protoIndex, typesVersion, vers
 	local wordsConsumed = 0
 	local logicalIndex = 0
 	while wordsConsumed < proto.instructionCount do
-		if wordsConsumed % 64 == 0 then pace() end
+		if wordsConsumed % 1024 == 0 then pace() end
 		local word = readU32(bytecode, pos)
 		if not word then print("Failed to read instruction word at", pos); return nil, pos end
 		local insn, meta, words = decodeInstruction(word, encodingKey)

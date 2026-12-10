@@ -37,7 +37,9 @@ local CONFIG = {
 	MaxModuleLines = OPT.MaxModuleLines or 4000, -- lines per module in modules.txt
 	FrameMs      = OPT.FrameMs or 2,           -- milliseconds of dumping per frame (lower = smoother, slower)
 	MaxPing      = OPT.MaxPing or 0.2,         -- seconds; the dump pauses while your ping is above this
-	DecompileGap = OPT.DecompileGap or 0.15,   -- seconds between decompiles
+	DecompileGap = OPT.DecompileGap or 0,      -- seconds to wait between decompiles (0 = none)
+	-- frame budget while decompiling/disassembling: bigger = faster dump, bigger frame hitches
+	DecompileFrameMs = OPT.DecompileFrameMs or 12,
 	-- "auto": the executor's decompile, the built-in one where that's missing or fails
 	-- "executor" / "builtin": only that one   "both": both, the built-in output appended in a comment
 	Decompiler   = OPT.Decompiler or "auto",
@@ -467,6 +469,8 @@ section("scripts", function()
 		tick()
 	end
 	local mode = CONFIG.Decompiler
+	local scriptBudget = CONFIG.DecompileFrameMs / 1000
+	frameBudget = scriptBudget                      -- the built-in decompiler's own pauses use this budget too
 	local nExec, nBuiltin, nAsm, nDupes = 0, 0, 0, 0
 	local fileOf = {}                               -- bytecode/hash -> first file with that code
 	local stringsFrom = {}                          -- every string constant -> first file it appears in
@@ -494,14 +498,12 @@ section("scripts", function()
 		local src, how = nil, "none"
 		if CONFIG.Decompile then
 			if mode ~= "builtin" and decompile then
-				breathe()                          -- start each decompile on a fresh frame
 				local ok, out = pcall(decompile, s)
 				if ok and usable(out) then src, how = out, "executor"; nExec += 1 end
 			end
 			if bc and (mode == "builtin" or mode == "both" or (not src and mode == "auto")) then
 				local B = getBuiltin()
 				if B then
-					breathe()
 					local out = B.decompile(bc)
 					if mode == "both" and src then
 						src = src .. "\n\n--[==[ built-in decompiler:\n" .. string.gsub(out, "%]==%]", "] ==]") .. "\n]==]"
@@ -522,7 +524,6 @@ section("scripts", function()
 		if CONFIG.Disassemble and bc then
 			local B = getBuiltin()
 			if B then
-				breathe()
 				local okD, decoded, err = pcall(B.disassemble, bc)
 				if okD and decoded then
 					local okL, text = pcall(B.listing, decoded)
@@ -539,9 +540,10 @@ section("scripts", function()
 			end
 		end
 		index_:line(sfmt("%s.lua%s  %s  [%s]  hash %s  (%s)", stem, asm, path, s.ClassName, hash, how))
-		if CONFIG.Decompile and how ~= "none" then task.wait(CONFIG.DecompileGap) end
-		breathe()
+		if CONFIG.DecompileGap > 0 and how ~= "none" then task.wait(CONFIG.DecompileGap) end
+		if clock() - frameStart >= scriptBudget then breathe() end
 	end
+	frameBudget = CONFIG.FrameMs / 1000
 	index_:close()
 
 	-- every string any game script uses (remote names, attribute keys, UI text...) and where it first appears
