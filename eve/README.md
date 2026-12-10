@@ -13,14 +13,14 @@ A port of the original ESP Suite script onto the Garden of Eden UI. World, Misc 
 - Teams come from the game itself: each rig's controller says which team it's on (`replicated_team`), and the team chat channels (`TextChatService.TextChannels`, one per team, named by the team id) list every player's team. Tags show the player's name and team (ANTO / SYNO). Ragdolls and dead players are never shown.
 - Team lookups are cached for 0.5 s instead of re-run (with a full descendant walk) several times per player every 0.4 s.
 - When all 30 highlights are taken, a nearer living player takes the farthest one's highlight.
-- Name tags show a health bar; character parts nested inside the rig are found.
+- Name tags show a health bar and the weapon each player is holding; character parts nested inside the rig are found.
 - An ESP error is shown once in a toast instead of failing silently.
 
 Tabs:
 
 - **Visuals** – Player ESP (on/off, teammates, through walls, tactical pulse, highlight count), Overhead Tag (name, team, distance, health), Range & Style, Throwables (grenades, grenade paths, molotov fire).
 - **Combat** – Aim Assist (hold right mouse; aim point, field of view, strength, visible only, FOV circle), Triggerbot, Weapon (recoil and spread sliders, no suppression, bullet path, hitmarker, crosshair), Movement (infinite stamina).
-- **World** – Lighting (fullbright, no weather, time of day, fog), Battlefield Effects (smoke opacity, no flashbang, every tracer, tracer size), Sound rings.
+- **World** – Lighting (fullbright, no weather, time of day, fog), Battlefield Effects (smoke opacity, no flashbang, every tracer, tracer size, IR lasers & lights without night vision), Sound rings.
 - **Misc** – Keybinds, Session (anti-AFK, ping warning and readout), Server (rejoin, server hop), Settings (save / load; saved settings load on start).
 
 The game-setting features (Combat, smoke, tracers, paths, weather) change Deadline's own settings table (`ReplicatedStorage.module.shared_state`) on your side; the client reads those values each time it uses them. The server can push new values, so Eve puts its own back every half second, and restores the game's values when you turn a feature off or close Eve.

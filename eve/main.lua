@@ -816,6 +816,7 @@ CFG = {
 	ShowTeamLabel  = false,
 	ShowDistance   = true,
 	ShowHealth     = true,
+	ShowWeapon     = true,
 	SkipSelf       = true,
 	ThroughWalls   = true,
 	UseTeamColor   = false,
@@ -1272,6 +1273,32 @@ local function rigTeam(model, owner)
 	return team ~= nil and tostring(team) or nil
 end
 
+-- the weapon a rig is holding: the controller keeps each player's loadout in worker_thread_weapons
+-- (data[id].name) and the equipped id beside it; the game's own display-name rules give the shown name
+local weaponNameFn, weaponNameCache = nil, {}
+local function prettyWeapon(raw)
+	local n = weaponNameCache[raw]
+	if n then return n end
+	if weaponNameFn == nil then
+		local ok, m = pcall(function() return require(ReplicatedStorage.class.ItemBuild.util.get_weapon_display_name) end)
+		weaponNameFn = ok and type(m) == "table" and m.get_weapon_display_name or false
+	end
+	local ok, name = false, nil
+	if weaponNameFn then ok, name = pcall(weaponNameFn, raw, nil, raw) end
+	n = (ok and type(name) == "string" and name ~= "") and name or (raw:gsub("_", " "))
+	weaponNameCache[raw] = n
+	return n
+end
+local function rigWeapon(model)
+	local t = rigCtl[model]
+	local w = t and rawget(t, "worker_thread_weapons")
+	if type(w) ~= "table" then return nil end
+	local id, data = rawget(w, "equipped"), rawget(w, "data")
+	local e = id ~= nil and type(data) == "table" and data[id]
+	local raw = type(e) == "table" and rawget(e, "name")
+	return type(raw) == "string" and prettyWeapon(raw) or nil
+end
+
 -- true / false, or nil while this rig's side isn't known yet
 -- (the game creates every controller with is_player_friendly = true and only sets the real value later,
 -- so that flag is only trusted when there are no teams at all, e.g. free-for-all modes)
@@ -1383,7 +1410,7 @@ end
 
 -- ESP: the tag is drawn when any of its parts is on
 local function tagsWanted()
-	return CFG.ShowNames or CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowHealth
+	return CFG.ShowNames or CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowHealth or CFG.ShowWeapon
 end
 
 -- ESP: the tag also has a health bar; its parts stack, so hidden ones leave no gap
@@ -1425,7 +1452,7 @@ local function createBillboardTag(model, displayName, teamName, fillColor)
 	distLbl.TextStrokeTransparency = 0.4
 	distLbl.TextSize = 10
 	distLbl.LayoutOrder = 2
-	distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance
+	distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowWeapon
 	distLbl.Parent = bb
 	local hpBack = Instance.new("Frame")
 	hpBack.AnchorPoint = Vector2.new(0.5, 0)
@@ -1695,6 +1722,10 @@ local function espStep(dt)
 						elseif CFG.ShowDistance then
 							text = math.floor(dist) .. "m"
 						end
+						if CFG.ShowWeapon then
+							local wpn = rigWeapon(model)
+							if wpn then text = text and (text .. " • " .. wpn) or wpn end
+						end
 						if text and entry.distLbl.Text ~= text then entry.distLbl.Text = text end
 						if entry.hpBack then
 							if CFG.ShowHealth and hum and not entry.isDead and hum.MaxHealth > 0 then
@@ -1881,13 +1912,13 @@ E.isEnabled = function() return enabled end
 E.count = countActive
 E.setEnabled = setEnabled
 E.pulse = triggerTacticalPulse
-E.setTagPart = function(key, state)      -- ShowNames / ShowTeamLabel / ShowDistance / ShowHealth
+E.setTagPart = function(key, state)      -- ShowNames / ShowTeamLabel / ShowDistance / ShowHealth / ShowWeapon
 	CFG[key] = state
 	for _, entry in pairs(active) do
 		if entry.tag then
 			entry.tag.Enabled = tagsWanted()
 			entry.nameLbl.Visible = CFG.ShowNames
-			entry.distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance
+			entry.distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowWeapon
 			entry.nextText, entry.lastHp = 0, nil        -- redraw text and health bar on the next frame
 			if not CFG.ShowHealth and entry.hpBack then entry.hpBack.Visible = false end
 		end
@@ -1986,6 +2017,7 @@ local Workspace = workspace
 local GS = GF.state
 GS.recoil, GS.spread, GS.noSuppression, GS.infStamina = 1, 1, false, false
 GS.grenadeEsp, GS.molotovEsp, GS.smokeOpacity, GS.noFlash = false, false, 1, false
+GS.seeIR = false
 GS.antiAfk, GS.pingWarn = false, true
 
 local SHARED
@@ -2163,6 +2195,23 @@ GF.setNoFlash = function(on)
 			end)
 		end
 	end
+end
+
+-- IR vision: IR lasers and IR flashlights are only drawn for a viewer wearing night vision. The game
+-- decides that in attachment_update.compute_ir_state(enabled, vi, ir, user_in_nv, viewer_in_nv); the
+-- hook says the viewer is always in night vision, so every IR beam and light shows, enemies' included.
+local irOrig
+GF.setSeeIR = function(on)
+	GS.seeIR = on
+	if not on or irOrig then return end
+	if not hookfunction then error("your executor has no hookfunction") end
+	local m = require(ReplicatedStorage.client.module.attachment_update)
+	local fn = type(m) == "table" and m.compute_ir_state
+	if type(fn) ~= "function" then error("compute_ir_state not found") end
+	irOrig = hookfunction(fn, function(a, b, c, d, e, ...)
+		if GS.seeIR then e = true end
+		return irOrig(a, b, c, d, e, ...)
+	end)
 end
 
 -- anti-AFK: Deadline's afk_reporter tells the server you're active (at most every 5 s) after any key or
@@ -2369,12 +2418,12 @@ end
 local CONFIG_FILE = CACHE .. "/eve/config.json"
 local SETTERS = {
 	recoil = GF.setRecoil, spread = GF.setSpread, noSuppression = GF.setNoSuppression, infStamina = GF.setInfStamina,
-	grenadeEsp = GF.setGrenadeEsp, molotovEsp = GF.setMolotovEsp, smokeOpacity = GF.setSmokeOpacity, noFlash = GF.setNoFlash,
+	grenadeEsp = GF.setGrenadeEsp, molotovEsp = GF.setMolotovEsp, smokeOpacity = GF.setSmokeOpacity, noFlash = GF.setNoFlash, seeIR = GF.setSeeIR,
 	antiAfk = GF.setAntiAfk, pingWarn = GF.setPingWarn, allTracers = GF.setAllTracers, tracerSize = GF.setTracerSize,
 	bulletPath = GF.setBulletPath, grenadePath = GF.setGrenadePath, noWeather = GF.setNoWeather,
 	aim = GF.setAim, trigger = GF.setTrigger, crosshair = GF.setCrosshair,
 }
-local ESP_TAG = { "ShowNames", "ShowTeamLabel", "ShowDistance", "ShowHealth" }
+local ESP_TAG = { "ShowNames", "ShowTeamLabel", "ShowDistance", "ShowHealth", "ShowWeapon" }
 local ESP_FILTER = { "ShowTeammates", "ThroughWalls", "DistanceFilter" }
 local ESP_PLAIN = { "RangeFade", "FillAlpha", "StrokeAlpha", "SoundVizMaxDist" }
 GF.saveConfig = function()
@@ -2419,6 +2468,7 @@ task.defer(function() pcall(GF.loadConfig, true) end)
 local alive = true
 root:add(function()
 	alive = false
+	GS.seeIR = false                          -- the hook stays installed but passes everything through
 	for key in pairs(overrides) do setOverride(key, nil) end
 	if flashConn then flashConn:Disconnect() end
 	for _, f in ipairs(flashContainers()) do f.Visible = true end
@@ -2597,6 +2647,7 @@ local function buildVisuals(cols)
 	ToggleRow(tg, 2, false, "Team", "Ally / Enemy and ANTO / SYNO", CFG.ShowTeamLabel, function(v) E.setTagPart("ShowTeamLabel", v) end)
 	ToggleRow(tg, 3, false, "Distance", "How far away they are", CFG.ShowDistance, function(v) E.setTagPart("ShowDistance", v) end)
 	ToggleRow(tg, 4, false, "Health Bar", "Their remaining health", CFG.ShowHealth, function(v) E.setTagPart("ShowHealth", v) end)
+	ToggleRow(tg, 5, false, "Weapon", "The gun they're holding", CFG.ShowWeapon, function(v) E.setTagPart("ShowWeapon", v) end)
 
 	local ds = Card(cols[2], "Range & Style", 1)
 	CfgToggle(ds, 1, true, "Limit Range", "Ignore players further than the distance below", "DistanceFilter")
@@ -2660,6 +2711,10 @@ local function buildWorld(cols)
 	ToggleRow(fx, 2, false, "No Flashbang", "Hide the flashbang white-out and black-out", GS.noFlash, GF.setNoFlash)
 	ToggleRow(fx, 3, false, "Show Every Tracer", "Every bullet leaves a tracer, so you see where shots come from", GS.allTracers, GF.setAllTracers)
 	SliderRow(fx, 4, false, { "Tracer Size (1 = normal)", 0.5, 4, GS.tracerSize, "", 1 }, GS.tracerSize, GF.setTracerSize)
+	ToggleRow(fx, 5, false, "See IR Lasers & Lights", "Show infrared lasers and flashlights without night vision", GS.seeIR, function(v)
+		local ok, err = pcall(GF.setSeeIR, v)
+		if not ok then GS.seeIR = false; notify("IR vision", tostring(err)) end
+	end)
 
 	local au = Card(cols[2], "Sound", 2)
 	ToggleRow(au, 1, true, "Sound Rings", "A ring wherever a sound plays, footsteps included", CFG.SoundVizEnabled, E.setSoundViz)
