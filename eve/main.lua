@@ -2297,141 +2297,6 @@ GF.setTrigger = function(on)
 	if on and not mouse1click then notify("Triggerbot", "Your executor has no mouse1click, so this can't fire.") end
 end
 
--- bullet redirect ("silent aim") ---------------------------------------------------------------------------
--- How a shot is made (framework rifle_methods.fire_fp_weapon): for every bullet the game takes the barrel
--- attachment's WorldCFrame, asks get_barrel_deviation for a random spread angle, turns the barrel by it,
--- and sends that direction to the server, which flies its own copy of the bullet (caster.fire_server).
--- The hook replaces the spread angle with the one that turns the barrel onto the target, so the direction
--- the server receives points at the enemy nearest the middle of the screen. Bullet drop, slowdown and
--- wind follow the game's own path formula (caster.path_position_at_lifetime), and moving targets are led.
-GS.silent, GS.silentFov, GS.silentPart, GS.silentVisible, GS.silentLead, GS.silentCircle = false, 220, "head", true, true, true
-local silentCircle = Instance.new("Frame")
-silentCircle.AnchorPoint, silentCircle.BackgroundTransparency, silentCircle.Visible = Vector2.new(0.5, 0.5), 1, false
-silentCircle.Position = UDim2.fromScale(0.5, 0.5)
-silentCircle.Parent = aimGui
-do
-	local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(1, 0); c.Parent = silentCircle
-	local st = Instance.new("UIStroke"); st.Color, st.Thickness, st.Transparency = Color3.fromRGB(255, 120, 120), 1, 0.4; st.Parent = silentCircle
-end
--- your gun's viewmodel sits in workspace.ignore.effects (ItemManager); its receiver holds the "barrel"
--- attachment the game shoots from
-local barrelCache
-local function myBarrel()
-	if barrelCache and barrelCache.Parent and barrelCache.Parent.Parent and barrelCache:IsDescendantOf(Workspace) then return barrelCache end
-	barrelCache = nil
-	local ign = Workspace:FindFirstChild("ignore")
-	local fx = ign and ign:FindFirstChild("effects")
-	local cam = Workspace.CurrentCamera
-	if not (fx and cam) then return nil end
-	local best, bestD = nil, 25
-	for _, m in ipairs(fx:GetChildren()) do
-		if m:IsA("Model") then
-			local r = m:FindFirstChild("receiver")
-			local b = r and r:FindFirstChild("barrel")
-			if b and b:IsA("Attachment") then
-				local d = (b.WorldPosition - cam.CFrame.Position).Magnitude
-				if d < bestD then best, bestD = b, d end
-			end
-		end
-	end
-	barrelCache = best
-	return best
-end
--- target movement, sampled every frame while the redirect is on
-local rigVel, rigLast = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
-local velConn = RunService.Heartbeat:Connect(function()
-	if not (GS.silent and GS.silentLead) then return end
-	local chars = Workspace:FindFirstChild("characters")
-	if not chars then return end
-	local now = os.clock()
-	for _, m in ipairs(chars:GetChildren()) do
-		local root = m:FindFirstChild("humanoid_root_part")
-		if root then
-			local last = rigLast[m]
-			if last and now > last[2] then
-				local v = (root.Position - last[1]) / (now - last[2])
-				rigVel[m] = v.Magnitude < 120 and v or Vector3.zero     -- a teleport/respawn isn't movement
-			end
-			rigLast[m] = { root.Position, now }
-		end
-	end
-end)
-local silentFilterAt = 0
-local function silentTarget(cam, origin)
-	local chars = Workspace:FindFirstChild("characters")
-	if not chars then return nil end
-	local centre = cam.ViewportSize / 2
-	local best, bestRig, bestD = nil, nil, GS.silentFov
-	for _, m in ipairs(chars:GetChildren()) do
-		if isEnemyRig(m) then
-			local part = m:FindFirstChild(GS.silentPart) or m:FindFirstChild("head")
-			if part and part:IsA("BasePart") then
-				local sp, onScreen = cam:WorldToViewportPoint(part.Position)
-				if onScreen then
-					local d = (Vector2.new(sp.X, sp.Y) - centre).Magnitude
-					if d < bestD then
-						local ok = true
-						if GS.silentVisible then
-							local hit = Workspace:Raycast(origin, part.Position - origin, rayParams)
-							ok = hit ~= nil and hit.Instance:IsDescendantOf(m)
-						end
-						if ok then best, bestRig, bestD = part, m, d end
-					end
-				end
-			end
-		end
-	end
-	return best, bestRig
-end
--- the spread angle (x, y) that makes (barrel * CFrame.Angles(x, y, 0)).LookVector point at the target
-local function silentAngles(ammo)
-	local cam = Workspace.CurrentCamera
-	local barrel = myBarrel()
-	if not (cam and barrel) then return nil end
-	local now = os.clock()
-	if now - silentFilterAt > 1 then silentFilterAt = now; rayFilter() end
-	local B = barrel.WorldCFrame
-	local o = B.Position
-	local part, rig = silentTarget(cam, o)
-	if not part then return nil end
-	local tgt = part.Position
-	local v = type(ammo) == "table" and tonumber(ammo.velocity) or 0
-	local drop = type(ammo) == "table" and tonumber(ammo.velocity_drop) or 0
-	local pull = Vector3.new(0, -Workspace.Gravity, 0) + Workspace.GlobalWind * 4
-	local vel = GS.silentLead and rigVel[rig] or Vector3.zero
-	local aim = tgt
-	for _ = 1, 4 do
-		local D = (aim - o).Magnitude
-		local t = 0
-		if v and v > 0 and v - D * (drop or 0) > 1 then t = D / (v - D * (drop or 0)) end
-		aim = tgt + vel * t - pull * (t * t)
-	end
-	local l = B:VectorToObjectSpace((aim - o).Unit)
-	return Vector2.new(math.atan2(l.Y, -l.Z), math.asin(math.clamp(-l.X, -1, 1)))
-end
-local devOrig
-GF.setSilent = function(on)
-	GS.silent = on
-	if not on or devOrig then return end
-	if not hookfunction then error("your executor has no hookfunction") end
-	local m = require(ReplicatedStorage.framework.shared.util.get_barrel_deviation)
-	local fn = type(m) == "table" and m.get_barrel_deviation
-	if type(fn) ~= "function" then error("get_barrel_deviation not found") end
-	devOrig = hookfunction(fn, function(props, ammo, ...)
-		local r = devOrig(props, ammo, ...)
-		if GS.silent and type(r) == "table" then
-			local ok, ang = pcall(silentAngles, ammo)
-			if ok and ang then r.vec_deviation = ang end
-		end
-		return r
-	end)
-end
-local silentCircleConn = RunService.RenderStepped:Connect(function()
-	local show = GS.silent and GS.silentCircle
-	if silentCircle.Visible ~= show then silentCircle.Visible = show end
-	if show then silentCircle.Size = UDim2.fromOffset(GS.silentFov * 2, GS.silentFov * 2) end
-end)
-
 -- hitmarker ------------------------------------------------------------------------------------------------
 -- Deadline's rigs have no Humanoid, so there's no health to watch. What the client does have is the hit
 -- report: when one of your bullets passes through a rig, caster.network_hit(shot id, rig number, {part =
@@ -2524,8 +2389,7 @@ task.spawn(function()                           -- the replicator sets network_h
 	end
 end)
 root:add(function()
-	velConn:Disconnect(); silentCircleConn:Disconnect(); hmConn:Disconnect()
-	GS.silent = false                            -- the deviation hook stays installed but passes through
+	hmConn:Disconnect()
 	if casterMod and hitOrig and rawget(casterMod, "network_hit") == hitWrap then casterMod.network_hit = hitOrig end
 	hmGui:Destroy()
 end)
@@ -2553,7 +2417,7 @@ local SETTERS = {
 	grenadeEsp = GF.setGrenadeEsp, molotovEsp = GF.setMolotovEsp, smokeOpacity = GF.setSmokeOpacity, noFlash = GF.setNoFlash, seeIR = GF.setSeeIR,
 	antiAfk = GF.setAntiAfk, pingWarn = GF.setPingWarn, allTracers = GF.setAllTracers, tracerSize = GF.setTracerSize,
 	bulletPath = GF.setBulletPath, grenadePath = GF.setGrenadePath, noWeather = GF.setNoWeather,
-	aim = GF.setAim, trigger = GF.setTrigger, crosshair = GF.setCrosshair, silent = GF.setSilent, hitmarker = GF.setHitmarker,
+	aim = GF.setAim, trigger = GF.setTrigger, crosshair = GF.setCrosshair, hitmarker = GF.setHitmarker,
 }
 local ESP_TAG = { "ShowNames", "ShowTeamLabel", "ShowDistance", "ShowHealth", "ShowWeapon" }
 local ESP_FILTER = { "ShowTeammates", "ThroughWalls", "DistanceFilter" }
@@ -2811,17 +2675,6 @@ local function buildCombat(cols)
 	ToggleRow(tb, 1, true, "Triggerbot", "Fires when your crosshair is on an enemy", GS.trigger, GF.setTrigger)
 	SliderRow(tb, 2, false, { "Delay (s)", 0, 0.3, GS.triggerDelay, "", 2 }, GS.triggerDelay, function(v) GS.triggerDelay = v end)
 
-	local sa = Card(cols[1], "Bullet Redirect", 3)
-	ToggleRow(sa, 1, true, "Bullet Redirect", "Every shot flies at the enemy nearest the middle of your screen", GS.silent, function(v)
-		local ok, err = pcall(GF.setSilent, v)
-		if not ok then GS.silent = false; notify("Bullet Redirect", tostring(err)) end
-	end)
-	DropRow(sa, 2, false, "Hit", { "Head", "Torso" }, GS.silentPart == "head" and "Head" or "Torso",
-		function(v) GS.silentPart = string.lower(v) end, 140)
-	SliderRow(sa, 3, false, { "Field of View (px from centre)", 30, 800, GS.silentFov, "", 0 }, GS.silentFov, function(v) GS.silentFov = v end)
-	ToggleRow(sa, 4, false, "Visible Only", "Only targets your barrel can see; off shoots into walls they hide behind", GS.silentVisible, function(v) GS.silentVisible = v end)
-	ToggleRow(sa, 5, false, "Lead Moving Targets", "Aim where a running enemy will be when the bullet arrives", GS.silentLead, function(v) GS.silentLead = v end)
-	ToggleRow(sa, 6, false, "Show Field of View", "Draw the redirect circle in the middle of the screen", GS.silentCircle, function(v) GS.silentCircle = v end)
 
 	local wp = Card(cols[2], "Weapon", 1)
 	SliderRow(wp, 1, true, { "Recoil (1 = normal, 0 = none)", 0, 1, GS.recoil, "", 2 }, GS.recoil, GF.setRecoil)
