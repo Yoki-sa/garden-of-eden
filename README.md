@@ -42,10 +42,11 @@ Assets are downloaded on first run and cached in your executor's workspace under
 
 ```lua
 loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/dumper.lua"))()
--- options: loadstring(...)({ Properties = "all" | "important" | "none", Decompile = false, Memory = false, MaxDepth = 4 })
+-- options: loadstring(...)({ Properties = "all" | "important" | "none", Decompile = false, Memory = false,
+--                           FrameMs = 3, MaxPing = 0.2 })
 ```
 
-Output goes to `GardenOfEden/dumps/<PlaceId>_<time>/` in the executor's workspace; `summary.txt` lists what was written.
+Output goes to `GardenOfEden/dumps/<PlaceId>_<time>/` in the executor's workspace; `summary.txt` lists what was written. It does at most `FrameMs` of work per frame and pauses whenever your ping goes above `MaxPing`, so it doesn't lag you out of the server.
 
 ## Adding a project
 

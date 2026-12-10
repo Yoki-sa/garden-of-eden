@@ -26,10 +26,14 @@ local CONFIG = {
 	Memory     = OPT.Memory ~= false,      -- getgc dump
 	MaxDepth   = OPT.MaxDepth or 4,        -- how deep to follow nested tables in modules.txt / env.txt
 	MaxKeys    = OPT.MaxKeys or 300,       -- keys listed per table before "... more"
-	Budget     = OPT.Budget or 2500,       -- work units per frame before yielding (lower = smoother, slower)
+	FrameMs    = OPT.FrameMs or 3,         -- milliseconds of dumping per frame (lower = smoother, slower)
+	MaxPing    = OPT.MaxPing or 0.2,       -- seconds; the dump pauses while your ping is above this
+	DecompileGap = OPT.DecompileGap or 0.1, -- seconds between decompiles
 }
 
 local ref = cloneref or function(x) return x end
+local Players           = ref(game:GetService("Players"))
+local LocalPlayer       = Players.LocalPlayer
 local HttpService       = ref(game:GetService("HttpService"))
 local CollectionService = ref(game:GetService("CollectionService"))
 local CoreGui           = ref(game:GetService("CoreGui"))
@@ -47,11 +51,35 @@ local ROOT = ("GardenOfEden/dumps/%d_%d"):format(game.PlaceId, os.time())
 ensureDir(ROOT .. "/scripts")
 
 ------------------------------------------------------------------------------------------------ helpers
--- yield regularly so the game keeps running while we dump
-local ops = 0
+-- Pacing. The game's network traffic runs on the same thread as this dump, so a long frame here is
+-- a ping spike (and enough of them gets you kicked). So: at most CONFIG.FrameMs of work per frame,
+-- measured by the clock, and a full pause whenever ping climbs above CONFIG.MaxPing.
+local ops, frameStart = 0, os.clock()
+local statusText = ""
+local setStatus                                     -- set once the progress bar exists
+local function pingNow()
+	local ok, p = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
+	return ok and p or 0
+end
+local function breathe()
+	task.wait()
+	local ping = pingNow()
+	if ping > CONFIG.MaxPing then
+		local shown = false
+		repeat
+			if setStatus and not shown then setStatus("(paused - ping " .. math.floor(ping * 1000) .. " ms) " .. statusText, true); shown = true end
+			task.wait(0.5)
+			ping = pingNow()
+		until ping <= CONFIG.MaxPing * 0.8
+		if setStatus then setStatus(statusText, true) end
+	end
+	frameStart = os.clock()
+end
 local function tick(n)
 	ops += (n or 1)
-	if ops >= CONFIG.Budget then ops = 0; task.wait() end
+	if ops < 25 then return end                 -- check the clock every 25 units of work
+	ops = 0
+	if os.clock() - frameStart >= CONFIG.FrameMs / 1000 then breathe() end
 end
 
 -- buffered file writer (appendfile when the executor has it, otherwise one write at the end)
@@ -62,7 +90,7 @@ local function Writer(name)
 		self.n += 1; self.lines += 1
 		self.buf[self.n] = s
 		self.size += #s + 1
-		if self.size > 262144 then self:flush() end
+		if self.size > 65536 then self:flush() end      -- small writes: no long disk stalls
 	end
 	function w:flush()
 		if self.n == 0 then return end
@@ -131,10 +159,11 @@ bar.TextColor3 = Color3.new(1, 1, 1); bar.Font = Enum.Font.GothamMedium; bar.Tex
 Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 8)
 bar.Parent = gui
 gui.Parent = CoreGui
-local function status(text)
+local function status(text, quiet)
+	if not quiet then statusText = text; print("[Dumper] " .. text) end
 	bar.Text = text
-	print("[Dumper] " .. text)
 end
+setStatus = status
 
 local t0 = os.clock()
 local summary = Writer("summary.txt")
@@ -153,12 +182,32 @@ summary:line("")
 ------------------------------------------------------------------------------------------------ properties (from Roblox's API dump)
 local propsOf = {}               -- ClassName -> { property names }
 if CONFIG.Properties ~= "none" then
-	status("Downloading the Roblox API dump for property lists…")
-	local ok, api = pcall(function()
-		return HttpService:JSONDecode(game:HttpGet(
-			"https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json"))
-	end)
-	if ok and type(api) == "table" and api.Classes then
+	-- The full API dump is ~3 MB and decoding it freezes the game for a moment, so it's only downloaded
+	-- the first time; the property lists are cached in GardenOfEden/dumps/_property_cache.json after that.
+	local CACHE_FILE = "GardenOfEden/dumps/_property_cache.json"
+	local cached
+	if isfile and readfile and isfile(CACHE_FILE) then
+		local okC, data = pcall(function() return HttpService:JSONDecode(readfile(CACHE_FILE)) end)
+		if okC and type(data) == "table" then cached = data end
+	end
+	if cached then
+		status("Using cached property lists…")
+		for cls, list in pairs(cached) do propsOf[cls] = list end
+		propsOf.__collect = function(className) return propsOf[className] or {} end
+	end
+	local ok, api = false, nil
+	if not cached then
+		status("Downloading the Roblox API dump for property lists (first run only)…")
+		breathe()
+		ok, api = pcall(function()
+			return HttpService:JSONDecode(game:HttpGet(
+				"https://raw.githubusercontent.com/MaximumADHD/Roblox-Client-Tracker/roblox/API-Dump.json"))
+		end)
+		breathe()
+	end
+	if cached then
+		-- already loaded above
+	elseif ok and type(api) == "table" and api.Classes then
 		local byName = {}
 		for _, c in ipairs(api.Classes) do byName[c.Name] = c end
 		local function collect(className)
@@ -188,6 +237,13 @@ if CONFIG.Properties ~= "none" then
 			return list
 		end
 		propsOf.__collect = collect
+		-- build and cache every class's list now (paced), so later runs skip the big download
+		local all = {}
+		for i, c in ipairs(api.Classes) do
+			all[c.Name] = collect(c.Name)
+			if i % 40 == 0 then breathe() end
+		end
+		pcall(writefile, CACHE_FILE, HttpService:JSONEncode(all))
 	else
 		summary:line("couldn't download the API dump: properties skipped")
 		CONFIG.Properties = "none"
@@ -304,7 +360,8 @@ do
 			if ok and type(out) == "string" then src = out; decompiled += 1 else src = "-- decompile failed: " .. tostring(out) end
 		end
 		pcall(writefile, ROOT .. "/scripts/" .. file, ("-- %s\n-- %s\n\n%s"):format(path, s.ClassName, src))
-		task.wait()
+		breathe()
+		task.wait(CONFIG.DecompileGap)
 	end
 	index:close()
 	summary:line(("scripts/: %d scripts, %d decompiled"):format(#scripts, decompiled))
@@ -379,8 +436,10 @@ end
 ------------------------------------------------------------------------------------------------ 6. script memory
 if CONFIG.Memory and getgc then
 	status("Script memory (getgc)…")
+	breathe()
 	local w = Writer("gc.txt")
 	local ok, objs = pcall(getgc, true)
+	breathe()
 	if ok then
 		local bySource, nTables, nFns = {}, 0, 0
 		w:line("==== TABLES (address, number of keys, first keys)")
@@ -407,10 +466,8 @@ if CONFIG.Memory and getgc then
 				local mt = getrawmetatable and getrawmetatable(o)
 				w:line(("%s  n=%s%s  %s"):format(tostring(o), c >= 1000 and "1000+" or tostring(c), mt and "  mt" or "", table.concat(keys, ", ")))
 			end
-			if i % 2000 == 0 then
-				status(("Script memory %d/%d…"):format(i, #objs))
-				task.wait()
-			end
+			if i % 5000 == 0 then status(("Script memory %d/%d…"):format(i, #objs)) end
+			tick(3)
 		end
 		w:line("")
 		w:line("==== FUNCTIONS by script")
