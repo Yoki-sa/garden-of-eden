@@ -29,6 +29,7 @@ eve/
 tools/
   dumper.lua          full-game dumper (not a project; run it on its own)
   decompiler.lua      Luau decompiler + disassembler (bytecode v3-14), used by the dumper
+  loadout_builder.lua Deadline: puts a solved weapon build on a loadout slot (buys missing parts with credits)
 shared/
   assets/
     glow.png          soft radial glow
@@ -47,6 +48,12 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-ede
 --                           Decompiler = "auto" | "executor" | "builtin" | "both", Disassemble = false,
 --                           Memory = "functions" | "full" | "none", IncludeCore = true, FrameMs = 2, MaxPing = 0.2,
 --                           DecompileFrameMs = 12, DecompileGap = 0 })
+```
+
+**Loadout builder (Deadline)** – puts one of two solved builds (AFT MK-17 or AR-15) on the primary slot of your selected loadout. It builds the setup with the game's own functions, runs the editor's build check and price list, shows the cost and your credits, and only buys and saves when you press Buy & Save (the same calls as the editor's "purchase & save"). Run it in the main menu.
+
+```lua
+loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/loadout_builder.lua"))()
 ```
 
 Output goes to `GardenOfEden/dumps/<PlaceId>_<time>/` in the executor's workspace; `summary.txt` lists what was written. It does at most `FrameMs` of work per frame and pauses whenever your ping goes above `MaxPing`, so it doesn't lag you out of the server. Identical scripts (one per character, tool...) are decompiled once. `Decompiler = "auto"` uses your executor's `decompile` and falls back to `tools/decompiler.lua` where that's missing or fails.
