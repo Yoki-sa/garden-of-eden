@@ -225,13 +225,40 @@ local W, H, BAR = 1280, 720, 45
 local HOME_TABS_W, SET_TABS_W = 238, 217
 local root = Maid()
 
-local guiParent = CoreGui            -- every GUI this script makes lives in CoreGui
-do
-	local old = guiParent:FindFirstChild("Eve.")
-	if old then old:Destroy() end
+-- low footprint: nothing Eve makes is placed where Deadline's own scripts can look.
+--  * every GUI, highlight, tag, ring and marker goes in CoreGui, which game scripts aren't allowed to read.
+--  * containers get random names, so there's no fixed name to search for.
+--  * a re-run finds the previous copy through the executor's own globals (getgenv), never game globals,
+--    and shuts it down completely (connections, hooks, overrides) instead of only removing its window.
+local HUI = CoreGui
+local function randomName()
+	local t = {}
+	for i = 1, 14 do t[i] = string.char(math.random(97, 122)) end
+	return table.concat(t)
 end
-local gui = new("ScreenGui", { Name = "Eve.", ResetOnSpawn = false, IgnoreGuiInset = true,
+local function hidden(class, props)
+	local o = Instance.new(class)
+	for k, v in pairs(props or {}) do o[k] = v end
+	o.Name = randomName()
+	if syn and syn.protect_gui and o:IsA("ScreenGui") then pcall(syn.protect_gui, o) end
+	o.Parent = HUI
+	return o
+end
+local GENV = (getgenv and getgenv()) or {}
+if type(GENV.__eve_unload) == "function" then pcall(GENV.__eve_unload) end
+for _, n in ipairs({ "Eve.", "ESP_Highlights", "Eve.Aim", "Eve.Hitmarker", "Eve.Throwables", "Hitmarker" }) do
+	pcall(function() local o = CoreGui:FindFirstChild(n); if o then o:Destroy() end end)   -- left by older versions
+end
+pcall(function() local o = workspace:FindFirstChild("ESP_SoundViz"); if o then o:Destroy() end end)
+do
+	local function unload() root:clean() end
+	GENV.__eve_unload = unload
+	root:add(function() if GENV.__eve_unload == unload then GENV.__eve_unload = nil end end)
+end
+local guiParent = HUI
+local gui = new("ScreenGui", { ResetOnSpawn = false, IgnoreGuiInset = true,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999 })
+gui.Name = randomName()
 if syn and syn.protect_gui then pcall(syn.protect_gui, gui) end
 gui.Parent = guiParent
 root:add(gui)
@@ -802,6 +829,7 @@ local PRESETS = {
 }
 local PRESET_ORDER = { "Default", "Neon Cyber", "High Contrast", "Stealth" }
 
+local FULLBRIGHT_ORIG                        -- Lighting.Ambient before fullbright (kept here, not on Lighting)
 CFG = {
 	ToggleKey     = Enum.KeyCode.X,
 	MenuKey       = Enum.KeyCode.RightShift,
@@ -850,34 +878,23 @@ CFG = {
 		{
 			Name    = "Fullbright / Ambient Boost",
 			Default = false,
-			OnToggle = function(state)
+			OnToggle = function(state)                 -- the original ambient is kept here, not on Lighting
 				if state then
-					Lighting:SetAttribute("OrigAmbient", Lighting.Ambient)
+					if FULLBRIGHT_ORIG == nil then FULLBRIGHT_ORIG = Lighting.Ambient end
 					Lighting.Ambient = Color3.fromRGB(185, 185, 185)
-				else
-					local orig = Lighting:GetAttribute("OrigAmbient")
-					if typeof(orig) == "Color3" then
-						Lighting.Ambient = orig
-					end
+				elseif FULLBRIGHT_ORIG ~= nil then
+					Lighting.Ambient = FULLBRIGHT_ORIG
+					FULLBRIGHT_ORIG = nil
 				end
 			end,
 		},
 	},
 }
 
-local hlContainer = CoreGui:FindFirstChild("ESP_Highlights")    -- CoreGui (the original used PlayerGui)
-if not hlContainer then
-	hlContainer = Instance.new("Folder")
-	hlContainer.Name = "ESP_Highlights"
-	hlContainer.Parent = CoreGui
-end
-
-local vizFolder = Workspace:FindFirstChild("ESP_SoundViz")
-if not vizFolder then
-	vizFolder = Instance.new("Folder")
-	vizFolder.Name = "ESP_SoundViz"
-	vizFolder.Parent = Workspace
-end
+local hlContainer = hidden("Folder")       -- highlights and tags (hidden container, random name)
+root:add(hlContainer)
+local vizFolder = hidden("Folder")         -- sound rings: adornments drawn in the world from the hidden container
+root:add(vizFolder)
 
 local enabled       = false
 local pulseToken    = 0
@@ -1680,22 +1697,20 @@ end))
 local function spawnSoundRing(worldPos)
 	if not CFG.SoundVizEnabled then return end
 	if (worldPos - getCameraOrigin()).Magnitude > CFG.SoundVizMaxDist then return end
-	local ring = Instance.new("Part")
-	ring.Name = "SoundPing"
-	ring.Anchored = true
-	ring.CanCollide = false
-	ring.CanQuery = false
-	ring.CanTouch = false
-	ring.CastShadow = false
-	ring.Shape = Enum.PartType.Cylinder
-	ring.Material = Enum.Material.Neon
-	ring.Color = Color3.fromRGB(90, 220, 255)
+	-- a flat ring drawn by an adornment, not a Part in Workspace, so nothing appears in the game's world
+	local ring = Instance.new("CylinderHandleAdornment")
+	ring.Adornee = Workspace.Terrain
+	ring.CFrame = CFrame.new(worldPos) * CFrame.Angles(math.rad(90), 0, 0)
+	ring.Color3 = Color3.fromRGB(90, 220, 255)
 	ring.Transparency = 0.25
-	ring.Size = Vector3.new(0.15, 1.5, 1.5)
-	ring.CFrame = CFrame.new(worldPos) * CFrame.Angles(0, 0, math.rad(90))
+	ring.Height = 0.1
+	ring.Radius = 0.75
+	ring.InnerRadius = 0.6
+	ring.ZIndex = 1
 	ring.Parent = vizFolder
 	local expandTween = TweenService:Create(ring, TweenInfo.new(0.65, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-		Size = Vector3.new(0.05, 14, 14),
+		Radius = 7,
+		InnerRadius = 6.6,
 		Transparency = 1,
 	})
 	expandTween.Completed:Connect(function()
@@ -1990,8 +2005,8 @@ end
 -- ReplicatedStorage.data.fx.thrown) in workspace.ignore.effects; molotov fire is a copy of
 -- data.fx.effect.instances.molotov_fire there too.
 local markFolder = Instance.new("Folder")
-markFolder.Name = "Eve.Throwables"
-markFolder.Parent = CoreGui
+markFolder.Name = randomName()
+markFolder.Parent = HUI
 local marks = {}                                      -- part -> { gui, label, box, kind }
 local thrownNames
 local function isThrowable(inst)
@@ -2188,8 +2203,8 @@ end
 GS.aim, GS.aimFov, GS.aimSmooth, GS.aimPart, GS.aimVisible, GS.aimCircle = false, 140, 0.3, "head", true, true
 GS.trigger, GS.triggerDelay, GS.crosshair = false, 0.05, false
 local aimGui = Instance.new("ScreenGui")
-aimGui.Name, aimGui.IgnoreGuiInset, aimGui.ResetOnSpawn, aimGui.DisplayOrder = "Eve.Aim", true, false, 999
-aimGui.Parent = CoreGui
+aimGui.Name, aimGui.IgnoreGuiInset, aimGui.ResetOnSpawn, aimGui.DisplayOrder = randomName(), true, false, 999
+aimGui.Parent = HUI
 local circle = Instance.new("Frame")
 circle.AnchorPoint, circle.BackgroundTransparency, circle.Visible = Vector2.new(0.5, 0.5), 1, false
 circle.Parent = aimGui
@@ -2304,8 +2319,8 @@ end
 -- marker if the rig then dies or is removed within a second and a half.
 GS.hitmarker = true
 local hmGui = Instance.new("ScreenGui")
-hmGui.Name, hmGui.IgnoreGuiInset, hmGui.ResetOnSpawn, hmGui.DisplayOrder = "Eve.Hitmarker", true, false, 998
-hmGui.Parent = CoreGui
+hmGui.Name, hmGui.IgnoreGuiInset, hmGui.ResetOnSpawn, hmGui.DisplayOrder = randomName(), true, false, 998
+hmGui.Parent = HUI
 local hmBox = Instance.new("Frame")
 hmBox.AnchorPoint, hmBox.Position, hmBox.Size, hmBox.BackgroundTransparency = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(32, 32), 1
 hmBox.Parent = hmGui
@@ -2351,7 +2366,7 @@ local function onNetworkHit(rigNumber, parts)
 	showMarker(type(parts) == "table" and parts.head ~= nil and "head" or "body")
 	if rig then hmPending[rig] = now + 1.5 end
 end
-local casterMod, hitOrig, hitWrap
+local casterMod, hitOrig, hitWrap, hitHooked
 local function wrapNetworkHit()
 	if casterMod == nil then
 		local ok, m = pcall(function() return require(ReplicatedStorage.module.caster.caster) end)
@@ -2359,8 +2374,19 @@ local function wrapNetworkHit()
 	end
 	if not casterMod then return end
 	local cur = rawget(casterMod, "network_hit")
-	if cur == hitWrap or type(cur) ~= "function" then return end
-	hitOrig = cur
+	if type(cur) ~= "function" or cur == hitWrap or cur == hitHooked then return end
+	if hookfunction then
+		-- hooked in place: caster.network_hit is still the game's own function, so nothing that compares
+		-- it sees a change. The hook only reads the arguments and passes everything through untouched.
+		hitHooked = cur
+		local orig
+		orig = hookfunction(cur, function(id, rigNumber, parts, ...)
+			if GS.hitmarker then pcall(onNetworkHit, rigNumber, parts) end
+			return orig(id, rigNumber, parts, ...)
+		end)
+		return
+	end
+	hitOrig = cur                               -- no hookfunction: wrap the module field instead
 	hitWrap = function(id, rigNumber, parts, ...)
 		pcall(onNetworkHit, rigNumber, parts)
 		return hitOrig(id, rigNumber, parts, ...)

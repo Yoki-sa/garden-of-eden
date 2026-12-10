@@ -15,6 +15,7 @@ A port of the original ESP Suite script onto the Garden of Eden UI. World, Misc 
 - When all 30 highlights are taken, a nearer living player takes the farthest one's highlight.
 - Name tags show a health bar and the weapon each player is holding; character parts nested inside the rig are found.
 - An ESP error is shown once in a toast instead of failing silently.
+- Low footprint: everything Eve draws (window, highlights, tags, sound rings, markers) lives in CoreGui under random names, so Deadline's scripts can't find or read it. Sound rings are adornments, not Parts in Workspace; fullbright keeps the original lighting in Eve, not as an attribute on Lighting; the hitmarker hooks the game's hit report in place, so the caster module is never changed. Running Eve again shuts the previous copy down completely.
 
 Tabs:
 
