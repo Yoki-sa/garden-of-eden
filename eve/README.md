@@ -15,12 +15,12 @@ A port of the original ESP Suite script onto the Garden of Eden UI. World, Misc 
 - When all 30 highlights are taken, a nearer living player takes the farthest one's highlight.
 - Name tags show a health bar and the weapon each player is holding; character parts nested inside the rig are found.
 - An ESP error is shown once in a toast instead of failing silently.
-- Low footprint: everything Eve draws (window, highlights, tags, sound rings, markers) lives in CoreGui under random names, so Deadline's scripts can't find or read it. Sound rings are adornments, not Parts in Workspace; fullbright keeps the original lighting in Eve, not as an attribute on Lighting; the hitmarker hooks the game's hit report in place, so the caster module is never changed. Running Eve again shuts the previous copy down completely.
+- Low footprint: everything Eve draws (window, highlights, tags, sound rings, markers) lives in CoreGui under random names, so Deadline's scripts can't find or read it. Sound rings are adornments, not Parts in Workspace; fullbright keeps the original lighting in Eve, not as an attribute on Lighting; the hitmarker listens for the game's own hit sound instead of hooking anything (IR vision is the only feature that hooks a game function). Nothing is printed to the console, which game scripts can read: Eve writes to `GardenOfEden/eve/session.log` in the executor workspace instead, including every toggle and what was on when Roblox showed a kick or disconnect. Running Eve again shuts the previous copy down completely.
 
 Tabs:
 
 - **Visuals** – Player ESP (on/off, teammates, through walls, tactical pulse, highlight count), Overhead Tag (name, team, distance, health), Range & Style, Throwables (grenades, grenade paths, molotov fire).
-- **Combat** – Aim Assist (hold right mouse; aim point, field of view, strength, visible only, FOV circle), Triggerbot, Weapon (recoil and spread sliders, no suppression, bullet path, hitmarker from the game's own hit reports, crosshair), Movement (infinite stamina).
+- **Combat** – Aim Assist (hold right mouse; aim point, field of view, strength, visible only, FOV circle), Triggerbot, Weapon (recoil and spread sliders, no suppression, bullet path, hitmarker from the game's own hit sound, no hooks, crosshair), Movement (infinite stamina).
 - **World** – Lighting (fullbright, no weather, time of day, fog), Battlefield Effects (smoke opacity, no flashbang, every tracer, tracer size, IR lasers & lights without night vision), Sound rings.
 - **Misc** – Keybinds, Session (anti-AFK, ping warning and readout), Server (rejoin, server hop), Settings (save / load; saved settings load on start).
 

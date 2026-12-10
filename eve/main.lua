@@ -4,6 +4,24 @@
 local REPO  = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/"
 local CACHE = "GardenOfEden"      -- executor workspace folder; mirrors the repo's paths
 
+-- Eve's own log. Nothing goes to the console: game scripts can read console output (LogService), so every
+-- message goes to GardenOfEden/eve/session.log in the executor workspace instead, with UTC times that line
+-- up with Roblox's own log files (%LOCALAPPDATA%/Roblox/logs) when tracking down a kick.
+local LOG_FILE = CACHE .. "/eve/session.log"
+local function elog(...)
+	local parts = table.pack(...)
+	for i = 1, parts.n do parts[i] = tostring(parts[i]) end
+	local line = os.date("!%Y-%m-%dT%H:%M:%SZ") .. " " .. table.concat(parts, " ") .. "\n"
+	pcall(function()
+		if isfolder and makefolder then
+			if not isfolder(CACHE) then makefolder(CACHE) end
+			if not isfolder(CACHE .. "/eve") then makefolder(CACHE .. "/eve") end
+		end
+		if appendfile and isfile and isfile(LOG_FILE) then appendfile(LOG_FILE, line) else writefile(LOG_FILE, line) end
+	end)
+end
+elog("---- Eve started, place " .. tostring(game.PlaceId) .. ", server " .. tostring(game.JobId))
+
 -- every image this project uses: IMG key -> path in the repo
 local ASSETS = {
 	glow = "shared/assets/glow.png",
@@ -108,7 +126,7 @@ do
 				ensureDir((string.match(CACHE .. "/" .. path, "^(.*)/[^/]+$")))
 				writefile(CACHE .. "/" .. path, body)
 			else
-				warn("[Eve] couldn't download " .. path)
+				elog("couldn't download " .. path)
 			end
 			left -= 1
 		end)
@@ -378,7 +396,7 @@ local function toast(title, msg)
 	end)
 end
 local function notify(title, msg)
-	if toastHolder.Parent then toast(title, msg) else warn(("[Eve] %s: %s"):format(tostring(title), tostring(msg))) end
+	if toastHolder.Parent then toast(title, msg) else elog(("%s: %s"):format(tostring(title), tostring(msg))) end
 end
 
 ------------------------------------------------------------------------------------------------ hero (home)
@@ -1224,7 +1242,7 @@ local function memFriendly(model, owner)
 		t = fastLookup(model)
 		if t then
 			rigCtl[model] = t
-			if fastWorks == nil then fastWorks = true; print("[Eve] team lookup: fast path (network handler)") end
+			if fastWorks == nil then fastWorks = true; elog("team lookup: fast path (network handler)") end
 		end
 	end
 	local team = rigTeam(model, owner)
@@ -1666,7 +1684,7 @@ table.insert(conns, RunService.RenderStepped:Connect(function(dt)
 	local ok, err = pcall(espStep, dt)
 	if not ok and not reported then        -- ESP: say what broke once instead of failing silently every frame
 		reported = true
-		warn("[Eve] ESP error: " .. tostring(err))
+		elog("ESP error: " .. tostring(err))
 		notify("ESP error", tostring(err))
 	end
 end))
@@ -1783,7 +1801,7 @@ local function runModuleCallback(mod, state)
 	task.spawn(function()
 		local ok, err = pcall(mod.OnToggle, state)
 		if not ok then
-			warn("[ESP] Error in '" .. mod.Name .. "': " .. tostring(err))
+			elog("error in '" .. mod.Name .. "': " .. tostring(err))
 		end
 	end)
 end
@@ -1939,7 +1957,7 @@ local function shared()
 	if SHARED == nil then
 		local ok, m = pcall(function() return require(ReplicatedStorage.module.shared_state) end)
 		SHARED = (ok and type(m) == "table" and m.SHARED_STATE) or false
-		if not SHARED then warn("[Eve] couldn't load the game's settings (module.shared_state)") end
+		if not SHARED then elog("couldn't load the game's settings (module.shared_state)") end
 	end
 	return SHARED or nil
 end
@@ -2154,7 +2172,7 @@ GF.setAntiAfk = function(on)
 	GS.antiAfk = on
 	if idledConn then idledConn:Disconnect(); idledConn = nil end
 	if on then
-		if not findAfkPoke() then warn("[Eve] anti-AFK: the game's AFK reporter wasn't found; only Roblox's idle kick is covered") end
+		if not findAfkPoke() then elog("anti-AFK: the game's AFK reporter wasn't found; only Roblox's idle kick is covered") end
 		local okV, VirtualUser = pcall(function() return game:GetService("VirtualUser") end)
 		if okV and VirtualUser then
 			idledConn = LocalPlayer.Idled:Connect(function()
@@ -2313,10 +2331,11 @@ GF.setTrigger = function(on)
 end
 
 -- hitmarker ------------------------------------------------------------------------------------------------
--- Deadline's rigs have no Humanoid, so there's no health to watch. What the client does have is the hit
--- report: when one of your bullets passes through a rig, caster.network_hit(shot id, rig number, {part =
--- distance}) tells the server. The wrapper shows a marker on that call (yellow for the head) and a kill
--- marker if the rig then dies or is removed within a second and a half.
+-- Passive: no hooks, nothing in the game is changed. When one of YOUR bullets hits a player, the game's
+-- caster plays its own hit sound (particle_effect_emitter.emit_player): an Attachment in Workspace.Terrain
+-- holding a "hitSound" whose SoundId is one of game_sounds.body_hits / head_hits. Other players' bullets
+-- never make that sound on your side. Eve just notices that sound: the marker is yellow when the hit is at
+-- the nearest rig's head, and red if that rig dies or is removed within a second and a half.
 GS.hitmarker = true
 local hmGui = Instance.new("ScreenGui")
 hmGui.Name, hmGui.IgnoreGuiInset, hmGui.ResetOnSpawn, hmGui.DisplayOrder = randomName(), true, false, 998
@@ -2335,16 +2354,11 @@ for _, deg in ipairs({ 45, 135, 225, 315 }) do
 	line.Parent = hmBox
 	hmLines[#hmLines + 1] = line
 end
-local hmSound = Instance.new("Sound")
-hmSound.SoundId, hmSound.Volume = "rbxassetid://72389531719096", 0.6
-hmSound.Parent = hmGui
 local hmTweens = {}
 local function showMarker(kind)                 -- "body" / "head" / "kill"
 	local color = kind == "kill" and Color3.fromRGB(255, 65, 65) or kind == "head" and Color3.fromRGB(255, 215, 80) or Color3.new(1, 1, 1)
 	hmScale.Scale = kind == "kill" and 1.4 or 1.15
 	TweenService:Create(hmScale, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
-	hmSound.PlaybackSpeed = kind == "kill" and 0.85 or kind == "head" and 1.2 or 1.05
-	hmSound:Play()
 	for i, line in ipairs(hmLines) do
 		if hmTweens[i] then hmTweens[i]:Cancel() end
 		line.BackgroundColor3, line.BackgroundTransparency = color, 0
@@ -2353,46 +2367,60 @@ local function showMarker(kind)                 -- "body" / "head" / "kill"
 	end
 end
 local hmPending = setmetatable({}, { __mode = "k" })   -- rig -> time its kill window ends
-local hmLastAt, hmLastRig = 0, nil
-local function onNetworkHit(rigNumber, parts)
-	if not GS.hitmarker then return end
-	local chars = Workspace:FindFirstChild("characters")
-	local rig = chars and chars:FindFirstChild(tostring(rigNumber))
-	if rig and E.isMine(rig) then return end
+-- the game's player-hit sounds (fallback: the ids from the dump)
+local HIT_IDS = {}
+do
+	local ok, gs = pcall(function() return require(ReplicatedStorage.module.data.sound.game_sounds) end)
+	local g = ok and type(gs) == "table" and gs.general_game_sounds
+	for _, list in ipairs({ g and g.body_hits or {}, g and g.head_hits or {} }) do
+		for _, e in ipairs(list) do if type(e) == "table" and e.id then HIT_IDS[e.id] = true end end
+	end
+	if next(HIT_IDS) == nil then
+		for _, n in ipairs({ 3689669503, 3689669828, 3689670131, 3689682801, 3689683132 }) do HIT_IDS["rbxassetid://" .. n] = true end
+	end
+end
+local hmLastAt = 0
+local function onHitSound(snd)
+	if not GS.hitmarker or not HIT_IDS[snd.SoundId] then return end
+	local att = snd.Parent
+	if not (att and att:IsA("Attachment")) then return end
 	local now = os.clock()
-	-- a shotgun reports every pellet; one marker per rig per 50 ms
-	if rig == hmLastRig and now - hmLastAt < 0.05 then return end
-	hmLastAt, hmLastRig = now, rig
-	showMarker(type(parts) == "table" and parts.head ~= nil and "head" or "body")
+	if now - hmLastAt < 0.05 then return end          -- a shotgun blast is one marker
+	hmLastAt = now
+	-- which rig was hit: the one whose body is nearest the hit point
+	local pos = att.WorldPosition
+	local chars = Workspace:FindFirstChild("characters")
+	local rig, bestD, nearHead = nil, 6, false
+	if chars then
+		for _, m in ipairs(chars:GetChildren()) do
+			if not E.isMine(m) then
+				local root = m:FindFirstChild("humanoid_root_part")
+				local d = root and (root.Position - pos).Magnitude
+				if d and d < bestD then
+					rig, bestD = m, d
+					local head = m:FindFirstChild("head")
+					nearHead = head ~= nil and (head.Position - pos).Magnitude < 1.1
+				end
+			end
+		end
+	end
+	showMarker(nearHead and "head" or "body")
 	if rig then hmPending[rig] = now + 1.5 end
 end
-local casterMod, hitOrig, hitWrap, hitHooked
-local function wrapNetworkHit()
-	if casterMod == nil then
-		local ok, m = pcall(function() return require(ReplicatedStorage.module.caster.caster) end)
-		casterMod = ok and type(m) == "table" and m or false
-	end
-	if not casterMod then return end
-	local cur = rawget(casterMod, "network_hit")
-	if type(cur) ~= "function" or cur == hitWrap or cur == hitHooked then return end
-	if hookfunction then
-		-- hooked in place: caster.network_hit is still the game's own function, so nothing that compares
-		-- it sees a change. The hook only reads the arguments and passes everything through untouched.
-		hitHooked = cur
-		local orig
-		orig = hookfunction(cur, function(id, rigNumber, parts, ...)
-			if GS.hitmarker then pcall(onNetworkHit, rigNumber, parts) end
-			return orig(id, rigNumber, parts, ...)
+local hitSoundConn
+GF.setHitmarker = function(on)
+	GS.hitmarker = on
+	if hitSoundConn then hitSoundConn:Disconnect(); hitSoundConn = nil end
+	if on then
+		hitSoundConn = Workspace.Terrain.DescendantAdded:Connect(function(d)
+			if d:IsA("Sound") then
+				-- the SoundId is set before the sound is parented, but check again next frame just in case
+				if HIT_IDS[d.SoundId] then onHitSound(d) else task.defer(function() pcall(onHitSound, d) end) end
+			end
 		end)
-		return
 	end
-	hitOrig = cur                               -- no hookfunction: wrap the module field instead
-	hitWrap = function(id, rigNumber, parts, ...)
-		pcall(onNetworkHit, rigNumber, parts)
-		return hitOrig(id, rigNumber, parts, ...)
-	end
-	casterMod.network_hit = hitWrap
 end
+GF.setHitmarker(true)
 local hmConn = RunService.Heartbeat:Connect(function()
 	if not next(hmPending) then return end
 	local chars = Workspace:FindFirstChild("characters")
@@ -2406,17 +2434,20 @@ local hmConn = RunService.Heartbeat:Connect(function()
 		end
 	end
 end)
-GF.setHitmarker = function(on) GS.hitmarker = on; if on then wrapNetworkHit() end end
-pcall(wrapNetworkHit)
-task.spawn(function()                           -- the replicator sets network_hit when it loads; keep it wrapped
-	while hmGui.Parent do
-		task.wait(1)
-		if GS.hitmarker then pcall(wrapNetworkHit) end
-	end
-end)
+-- when Roblox shows a disconnect/kick, write what Eve had on at that moment to the session log
+do
+	local GuiService = ref(game:GetService("GuiService"))
+	local c = GuiService.ErrorMessageChanged:Connect(function(msg)
+		local on = {}
+		for k, v in pairs(GS) do if v == true then on[#on + 1] = k end end
+		table.sort(on)
+		elog("ROBLOX ERROR:", msg, "| Eve features on:", table.concat(on, ", "), "| ping", GF.ping and math.floor(GF.ping() * 1000) .. "ms" or "?")
+	end)
+	root:add(c)
+end
 root:add(function()
 	hmConn:Disconnect()
-	if casterMod and hitOrig and rawget(casterMod, "network_hit") == hitWrap then casterMod.network_hit = hitOrig end
+	if hitSoundConn then hitSoundConn:Disconnect() end
 	hmGui:Destroy()
 end)
 
@@ -2564,7 +2595,10 @@ local function ToggleRow(card, order, first, label, desc, value, onChange, key)
 	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 9), Size = UDim2.new(1, -60, 0, 18), Parent = r })
 	text({ Text = desc, TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(0, 27), Size = UDim2.new(1, -60, 0, 15),
 		TextTruncate = Enum.TextTruncate.AtEnd, Parent = r })
-	local tg = Toggle(r, value, onChange)
+	local tg = Toggle(r, value, function(v, ...)
+		elog("toggle", label, v and "ON" or "off")
+		return onChange(v, ...)
+	end)
 	if key then TOGGLES[key] = tg end
 	return tg
 end
@@ -2579,7 +2613,15 @@ local function DropRow(card, order, first, label, options, current, onPick, widt
 end
 local function SliderRow(card, order, first, def, value, onChange)
 	local r = Row(card, 64, order, first)
-	return Slider(new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = r }), def, value, onChange, panelMaid)
+	local pending                                  -- log where a drag ends, not every step of it
+	return Slider(new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = r }), def, value, function(v, ...)
+		if not pending then
+			pending = true
+			task.delay(1, function() pending = nil; elog("slider", def[1], "=", def.__last) end)
+		end
+		def.__last = v
+		return onChange(v, ...)
+	end, panelMaid)
 end
 local function ButtonRow(card, order, defs)
 	local r = new("Frame", { Size = UDim2.new(1, 0, 0, 55), BackgroundTransparency = 1, LayoutOrder = order, Parent = card })
@@ -2734,7 +2776,7 @@ local function buildWorld(cols)
 	ToggleRow(fx, 2, false, "No Flashbang", "Hide the flashbang white-out and black-out", GS.noFlash, GF.setNoFlash)
 	ToggleRow(fx, 3, false, "Show Every Tracer", "Every bullet leaves a tracer, so you see where shots come from", GS.allTracers, GF.setAllTracers)
 	SliderRow(fx, 4, false, { "Tracer Size (1 = normal)", 0.5, 4, GS.tracerSize, "", 1 }, GS.tracerSize, GF.setTracerSize)
-	ToggleRow(fx, 5, false, "See IR Lasers & Lights", "Show infrared lasers and flashlights without night vision", GS.seeIR, function(v)
+	ToggleRow(fx, 5, false, "See IR Lasers & Lights", "Riskiest toggle: hooks a game function to show IR without night vision", GS.seeIR, function(v)
 		local ok, err = pcall(GF.setSeeIR, v)
 		if not ok then GS.seeIR = false; notify("IR vision", tostring(err)) end
 	end)
