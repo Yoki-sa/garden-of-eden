@@ -870,6 +870,12 @@ do
 	local Car = { ctx = nil, engine = nil, tune = nil, searchAt = -10 }
 	GF.car = Car
 	GS.powerOn, GS.power, GS.gripOn, GS.grip, GS.brakesOn, GS.brakes, GS.nitro = false, 1.5, false, 1.3, false, 1.5, false
+	GS.drift, GS.noOffroad, GS.dragOn, GS.drag, GS.downforceOn, GS.downforce = false, false, false, 0.6, false, 1.5
+	GS.handbrakeOn, GS.handbrake, GS.nosPowerOn, GS.nosPower, GS.nosRefill, GS.noDamage = false, 1.5, false, 1.5, false, false
+	local function anyCarFeature()
+		return GS.powerOn or GS.gripOn or GS.brakesOn or GS.nitro or GS.drift or GS.noOffroad or GS.dragOn or GS.downforceOn
+			or GS.handbrakeOn or GS.nosPowerOn or GS.nosRefill
+	end
 	local origLut = setmetatable({}, { __mode = "k" })     -- engine -> { values, the table they came from, scale applied }
 	local origTyre = setmetatable({}, { __mode = "k" })    -- tune -> { original tyre, ours, scale }
 	local origBrake = setmetatable({}, { __mode = "k" })   -- tune -> { original brakeTorque, ours, scale }
@@ -957,11 +963,53 @@ do
 		for i, v in ipairs(base) do m[i] = v * k end
 		return m
 	end
+	-- More live tune values. Each override gets the stock value and returns what to use, or nil for stock,
+	-- plus a signature so an unchanged setting isn't rewritten. The chassis reads all of these every step:
+	--   driftMode (with the car's own drift settings), offTrackDrag / surfaceDrag (grass, gravel, off the
+	--   road), aero.cdA (air drag: the main limit on top speed), aero.downforceAt200 (grip at speed),
+	--   handbrakeTorque; the engine reads nitrousShotPS / nitrousMaxTorque / nitrousRefillTime.
+	local function num(o, k) return type(o) == "number" and o * k or nil end
+	local OVERRIDES = {
+		{ "driftMode", function(o, t) if GS.drift and type(rawget(t, "drift")) == "table" then return true, "on" end end },
+		{ "offTrackDrag", function(o) if GS.noOffroad and type(o) == "number" then return 0, "0" end end },
+		{ "surfaceDrag", function(o) if GS.noOffroad and type(o) == "table" then return {}, "none" end end },
+		{ "handbrakeTorque", function(o) if GS.handbrakeOn then return num(o, GS.handbrake), GS.handbrake end end },
+		{ "nitrousShotPS", function(o) if GS.nosPowerOn then return num(o, GS.nosPower), GS.nosPower end end },
+		{ "nitrousMaxTorque", function(o) if GS.nosPowerOn then return num(o, GS.nosPower), GS.nosPower end end },
+		{ "nitrousRefillTime", function(o) if GS.nosRefill and type(o) == "number" then return math.min(o, 1.5), "fast" end end },
+		{ "aero", function(o)
+			if type(o) ~= "table" or not (GS.dragOn or GS.downforceOn) then return nil end
+			local m = table.clone(o)
+			if GS.dragOn and type(o.cdA) == "number" then m.cdA = o.cdA * GS.drag end
+			if GS.downforceOn and type(o.downforceAt200) == "number" then m.downforceAt200 = o.downforceAt200 * GS.downforce end
+			return m, (GS.dragOn and GS.drag or 1) .. "/" .. (GS.downforceOn and GS.downforce or 1)
+		end },
+	}
+	local origOv = setmetatable({}, { __mode = "k" })    -- tune -> { key -> { orig, mine, sig } }
+	local function applyOverrides(t)
+		local store = origOv[t]
+		for _, ov in ipairs(OVERRIDES) do
+			local key = ov[1]
+			local cur = rawget(t, key)
+			local rec = store and store[key]
+			if rec and cur ~= rec.mine then rec = nil; store[key] = nil end     -- the game set it again (a refit)
+			local base = rec and rec.orig or cur
+			local want, sig = ov[2](base, t)
+			if want == nil then
+				if rec then t[key] = rec.orig; store[key] = nil end
+			elseif not rec or rec.sig ~= sig then
+				if not store then store = {}; origOv[t] = store end
+				t[key] = want
+				store[key] = { orig = base, mine = want, sig = sig }
+			end
+		end
+	end
 	local function applyAll()
 		if Car.engine then applyPower(Car.engine) end
 		if Car.tune then
 			applyTable(origTyre, Car.tune, "tyre", scaleTyre, GS.gripOn and GS.grip or 1)
 			applyTable(origBrake, Car.tune, "brakeTorque", scaleBrakes, GS.brakesOn and GS.brakes or 1)
+			applyOverrides(Car.tune)
 		end
 	end
 	local function restoreAll()
@@ -974,6 +1022,10 @@ do
 		table.clear(origTyre)
 		for t, o in pairs(origBrake) do if rawget(t, "brakeTorque") == o.mine then t.brakeTorque = o.orig end end
 		table.clear(origBrake)
+		for t, store in pairs(origOv) do
+			for key, rec in pairs(store) do if rawget(t, key) == rec.mine then t[key] = rec.orig end end
+		end
+		table.clear(origOv)
 	end
 	GF.applyCar = function() pcall(applyAll) end
 
@@ -981,7 +1033,7 @@ do
 	task.spawn(function()
 		while alive do
 			if driverSeat() then
-				if not valid() and os.clock() - Car.searchAt > 2 and (GS.powerOn or GS.gripOn or GS.brakesOn or GS.nitro) then
+				if not valid() and os.clock() - Car.searchAt > 2 and anyCarFeature() then
 					Car.searchAt = os.clock()
 					pcall(find)
 				end
@@ -993,10 +1045,23 @@ do
 		end
 	end)
 	-- infinite nitrous: keep the bottle full (engine.nos, 0..1)
+	-- no visible damage: the game's own Damage.clear on your car every frame (its damage is only looks,
+	-- and the levels go out in car_state, so others see a clean car too)
+	local Damage
+	pcall(function() Damage = require(ReplicatedStorage.Modules.Game.Racer.FX.Damage) end)
 	local nosConn = RunService.Heartbeat:Connect(function()
 		local e = GS.nitro and Car.engine
 		if e and type(rawget(e, "nos")) == "number" and e.nos < 1 then e.nos = 1 end
+		if GS.noDamage and Damage then
+			local seat = driverSeat()
+			local car = seat and seat.Parent
+			if car then pcall(function()
+				local d = Damage.of(car)
+				if d and Damage.any(d) then Damage.clear(d) end
+			end) end
+		end
 	end)
+	GF.driverSeat = driverSeat
 	GF.speedKmh = function()
 		local c = Car.ctx
 		local rootPart = c and rawget(c, "root")
@@ -1016,7 +1081,8 @@ do
 	GF.carStatus = function()
 		if not driverSeat() then return "not driving" end
 		if not getgc then return "your executor has no getgc" end
-		if not Car.ctx then return (GS.powerOn or GS.gripOn or GS.brakesOn or GS.nitro) and "looking for your car..." or "ready" end
+		if not Car.ctx then return anyCarFeature() and "looking for your car..." or "ready" end
+		if GS.drift and type(rawget(Car.tune, "drift")) ~= "table" then return "this car has no drift setup" end
 		return Car.engine and "engine and handling found" or "handling found (engine not yet)"
 	end
 	root:add(function()
@@ -1285,6 +1351,237 @@ do
 	end)
 end
 
+------------------------------------------------------------------------------------------------ traffic, HUD, FPS
+do
+	-- drive through traffic: traffic cars (tagged RacerTraffic) are simulated on your side, so turning off
+	-- their collision on your side lets your car pass through them. Put back when switched off.
+	GS.ghostTraffic, GS.hideHud, GS.fpsCapOn, GS.fpsCap = false, false, false, 144
+	local ghosted = setmetatable({}, { __mode = "k" })   -- part -> its CanCollide before
+	local hudOff = setmetatable({}, { __mode = "k" })    -- ScreenGui -> true while we hid it
+	local fpsSet = false
+	local function step()
+		if GS.ghostTraffic then
+			for _, m in ipairs(CollectionService:GetTagged("RacerTraffic")) do
+				for _, d in ipairs(m:GetDescendants()) do
+					if d:IsA("BasePart") and d.CanCollide then ghosted[d] = true; d.CanCollide = false end
+				end
+			end
+		elseif next(ghosted) then
+			for d in pairs(ghosted) do pcall(function() d.CanCollide = true end) end
+			table.clear(ghosted)
+		end
+		-- hide the game's HUD (for screenshots or a clean view); every ScreenGui in PlayerGui
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if GS.hideHud and pg then
+			for _, g in ipairs(pg:GetChildren()) do
+				if g:IsA("ScreenGui") and g.Enabled then hudOff[g] = true; g.Enabled = false end
+			end
+		elseif next(hudOff) then
+			for g in pairs(hudOff) do pcall(function() g.Enabled = true end) end
+			table.clear(hudOff)
+		end
+		-- frame rate cap (the executor's setfpscap)
+		if setfpscap then
+			if GS.fpsCapOn then pcall(setfpscap, GS.fpsCap); fpsSet = true
+			elseif fpsSet then pcall(setfpscap, 60); fpsSet = false end
+		end
+	end
+	GF.applyMisc = function() pcall(step) end
+	local alive = true
+	task.spawn(function()
+		while alive do pcall(step); task.wait(0.5) end
+	end)
+	root:add(function()
+		alive = false
+		GS.ghostTraffic, GS.hideHud, GS.fpsCapOn = false, false, false
+		pcall(step)
+	end)
+end
+
+------------------------------------------------------------------------------------------------ players
+-- Every player carries public stats as attributes: HwCash, OwnedCars, RaceTier, HwDistance (m), HwTime (s),
+-- HwLaps, and Where - their live position, even when they're too far away to be loaded in.
+do
+	GS.espFar = true
+	local markGui = hidden("ScreenGui", { IgnoreGuiInset = true, ResetOnSpawn = false, DisplayOrder = 985 })
+	root:add(markGui)
+	local marks = {}
+	local function label(i)
+		local l = marks[i]
+		if not l then
+			l = Instance.new("TextLabel")
+			l.AnchorPoint, l.Size, l.BackgroundTransparency = Vector2.new(0.5, 1), UDim2.fromOffset(200, 30), 1
+			l.Font, l.TextSize, l.TextColor3, l.TextStrokeTransparency, l.RichText = Enum.Font.GothamMedium, 12, Color3.fromRGB(255, 190, 140), 0.45, true
+			l.Parent = markGui
+			marks[i] = l
+		end
+		return l
+	end
+	-- far players: a marker on screen at their reported position when their car isn't loaded near you
+	local hb = RunService.RenderStepped:Connect(function()
+		local n = 0
+		if GS.esp and GS.espFar then
+			local cam = Workspace.CurrentCamera
+			local near = {}
+			for _, m in ipairs(CollectionService:GetTagged("RacerCar")) do
+				local uid = m:GetAttribute("Owner")
+				if uid then near[uid] = true end
+			end
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= LocalPlayer and not near[plr.UserId] then
+					local where = plr:GetAttribute("Where")
+					if typeof(where) == "Vector3" then
+						local d = (where - cam.CFrame.Position).Magnitude * M_PER_STUD
+						if d <= GS.espRange * 4 then
+							local sp, on = cam:WorldToViewportPoint(where)
+							if on then
+								n += 1
+								local l = label(n)
+								l.Position = UDim2.fromOffset(sp.X, sp.Y)
+								l.Text = "<b>" .. plr.DisplayName .. "</b>\n" .. (d >= 1000 and string.format("%.1f km", d / 1000) or (math.floor(d) .. " m"))
+								l.Visible = true
+							end
+						end
+					end
+				end
+			end
+		end
+		for i = n + 1, #marks do marks[i].Visible = false end
+	end)
+	root:add(hb)
+
+	GF.playerNames = function()
+		local out = {}
+		for _, plr in ipairs(Players:GetPlayers()) do if plr ~= LocalPlayer then out[#out + 1] = plr.Name end end
+		table.sort(out, function(a, b) return a:lower() < b:lower() end)
+		return out
+	end
+	GF.selected = nil
+	local function sel() return GF.selected and Players:FindFirstChild(GF.selected) end
+	local function money(v) return type(v) == "number" and ("$" .. tostring(math.floor(v)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")) or "-" end
+	GF.money = money
+	GF.statOf = function(plr, what)
+		if not plr then return "-" end
+		local a = function(k) return plr:GetAttribute(k) end
+		if what == "cash" then return money(a("HwCash")) end
+		if what == "cars" then
+			local c = a("OwnedCars")
+			if type(c) ~= "string" or c == "" then return "-" end
+			local list = string.split(c, ",")
+			return #list .. ": " .. table.concat(list, ", "):lower()
+		end
+		if what == "tier" then return tostring(a("RaceTier") or "-") end
+		if what == "dist" then local v = a("HwDistance"); return type(v) == "number" and string.format("%.1f km", v / 1000) or "-" end
+		if what == "time" then local v = a("HwTime"); return type(v) == "number" and string.format("%dh %02dm", v // 3600, (v % 3600) // 60) or "-" end
+		if what == "laps" then return tostring(a("HwLaps") or "-") end
+		if what == "where" then
+			local w = a("Where")
+			local cam = Workspace.CurrentCamera
+			if typeof(w) ~= "Vector3" or not cam then return "-" end
+			local d = (w - cam.CFrame.Position).Magnitude * M_PER_STUD
+			return (d >= 1000 and string.format("%.1f km", d / 1000) or (math.floor(d) .. " m")) .. (a("WhereSeated") and " · driving" or " · on foot")
+		end
+		return "-"
+	end
+	GF.selStat = function(what) return GF.statOf(sel(), what) end
+
+	-- spectate: the camera follows their car (or them on foot) while they're loaded near you
+	local spectating
+	GF.spectate = function()
+		local plr = sel()
+		if not plr then error("pick a player first") end
+		local cam = Workspace.CurrentCamera
+		local subject
+		for _, m in ipairs(CollectionService:GetTagged("RacerCar")) do
+			if m:GetAttribute("Owner") == plr.UserId then subject = m:FindFirstChild("Root") or m.PrimaryPart end
+		end
+		if not subject and plr.Character then subject = plr.Character:FindFirstChildOfClass("Humanoid") end
+		if not subject then error(plr.DisplayName .. " isn't loaded near you - teleport closer first") end
+		spectating = spectating or cam.CameraSubject
+		cam.CameraSubject = subject
+	end
+	GF.stopSpectate = function()
+		if spectating then
+			local cam = Workspace.CurrentCamera
+			local ch = LocalPlayer.Character
+			cam.CameraSubject = (spectating.Parent and spectating) or (ch and ch:FindFirstChildOfClass("Humanoid")) or cam.CameraSubject
+			spectating = nil
+		end
+	end
+	root:add(function() pcall(GF.stopSpectate) end)
+end
+
+------------------------------------------------------------------------------------------------ teleport
+-- Moves your car if you're driving (the car is simulated on your side and the game sends its position),
+-- otherwise your character. The server may pull you back from a long jump.
+do
+	local function moveTo(pos)
+		local seat = GF.driverSeat and GF.driverSeat()
+		local car = seat and seat.Parent
+		local target = pos + Vector3.new(0, 4, 0)
+		if car and car:IsA("Model") then
+			local rootPart = car:FindFirstChild("Root") or car.PrimaryPart
+			if rootPart then
+				rootPart.AssemblyLinearVelocity = Vector3.zero
+				rootPart.AssemblyAngularVelocity = Vector3.zero
+			end
+			local look = rootPart and rootPart.CFrame.LookVector or Vector3.new(0, 0, -1)
+			car:PivotTo(CFrame.lookAt(target, target + Vector3.new(look.X, 0, look.Z)))
+			return
+		end
+		local ch = LocalPlayer.Character
+		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		if not hrp then error("no character") end
+		hrp.CFrame = CFrame.new(target)
+	end
+	GF.teleportTo = moveTo
+	-- the game's own places, by tag
+	GF.SITES = { { "Highway", "HighwayPad" }, { "Garage", "GarageSite" }, { "Hub", "HubSite" }, { "Warehouse", "WarehouseSite" } }
+	GF.goSite = function(tag)
+		local list = CollectionService:GetTagged(tag)
+		local obj = list[1]
+		if not obj then error("not loaded yet - try again closer to it") end
+		local pos = obj:IsA("BasePart") and obj.Position or (obj:IsA("Model") and obj:GetPivot().Position) or nil
+		if not pos then error("can't find where it is") end
+		moveTo(pos)
+	end
+	GF.goPlayer = function()
+		local plr = GF.selected and Players:FindFirstChild(GF.selected)
+		if not plr then error("pick a player first") end
+		local where = plr:GetAttribute("Where")
+		if typeof(where) ~= "Vector3" then error("their position isn't known") end
+		moveTo(where + Vector3.new(8, 0, 8))
+	end
+	-- your own waypoints (saved with your settings)
+	GS.wp1, GS.wp2, GS.wp3 = "", "", ""
+	local function here()
+		local seat = GF.driverSeat and GF.driverSeat()
+		local p = seat and seat.Parent and seat.Parent:GetPivot().Position
+		if not p then
+			local ch = LocalPlayer.Character
+			local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			p = hrp and hrp.Position
+		end
+		return p
+	end
+	GF.saveWaypoint = function(i)
+		local p = here()
+		if not p then error("no position") end
+		GS["wp" .. i] = string.format("%.1f,%.1f,%.1f", p.X, p.Y, p.Z)
+		if GF.markDirty then GF.markDirty() end
+	end
+	GF.goWaypoint = function(i)
+		local v = GS["wp" .. i]
+		local x, y, z = string.match(v or "", "^(-?[%d%.]+),(-?[%d%.]+),(-?[%d%.]+)$")
+		if not x then error("waypoint " .. i .. " is empty - save one first") end
+		moveTo(Vector3.new(tonumber(x), tonumber(y), tonumber(z)))
+	end
+	GF.waypointText = function(i)
+		local v = GS["wp" .. i]
+		return (v and v ~= "") and v or "empty"
+	end
+end
+
 ------------------------------------------------------------------------------------------------ misc
 do
 	GS.antiAfk, GS.autoSave = true, true
@@ -1338,6 +1635,7 @@ do
 		if keys.esp and Enum.KeyCode[keys.esp] then E.setToggleKey(Enum.KeyCode[keys.esp]) end
 		if GF.applyCar then GF.applyCar() end
 		if GF.applyWorld then GF.applyWorld() end
+		if GF.applyMisc then GF.applyMisc() end
 		return true
 	end
 	local dirty = false
@@ -1513,6 +1811,22 @@ local function buildCar(cols)
 	SliderRow(eh, 6, false, { "Brakes (x)", 1, 3, GS.brakes, "", 2 }, GS.brakes, function(v) GS.brakes = v; GF.applyCar() end)
 	ToggleRow(eh, 7, false, "Infinite Nitrous", "The bottle never empties (cars that have nitrous)", GS.nitro, function(v) GS.nitro = v end)
 
+	local hx = Card(cols[1], "Handling Extras", 2)
+	ToggleRow(hx, 1, true, "Drift Mode", "The car's own drift setup (cars that have one)", GS.drift, function(v) GS.drift = v; GF.applyCar() end)
+	ToggleRow(hx, 2, false, "No Off-road Slowdown", "Grass, gravel and leaving the road don't slow you", GS.noOffroad, function(v) GS.noOffroad = v; GF.applyCar() end)
+	ToggleRow(hx, 3, false, "Handbrake", "Stronger handbrake for slides", GS.handbrakeOn, function(v) GS.handbrakeOn = v; GF.applyCar() end)
+	SliderRow(hx, 4, false, { "Handbrake (x)", 1, 3, GS.handbrake, "", 2 }, GS.handbrake, function(v) GS.handbrake = v; GF.applyCar() end)
+
+	local ae = Card(cols[2], "Aero & Nitrous", 2)
+	ToggleRow(ae, 1, true, "Air Drag", "Less drag = a higher top speed", GS.dragOn, function(v) GS.dragOn = v; GF.applyCar() end)
+	SliderRow(ae, 2, false, { "Drag (x, lower = faster)", 0.2, 1, GS.drag, "", 2 }, GS.drag, function(v) GS.drag = v; GF.applyCar() end)
+	ToggleRow(ae, 3, false, "Downforce", "More grip at speed", GS.downforceOn, function(v) GS.downforceOn = v; GF.applyCar() end)
+	SliderRow(ae, 4, false, { "Downforce (x)", 1, 4, GS.downforce, "", 2 }, GS.downforce, function(v) GS.downforce = v; GF.applyCar() end)
+	ToggleRow(ae, 5, false, "Nitrous Power", "A stronger shot", GS.nosPowerOn, function(v) GS.nosPowerOn = v; GF.applyCar() end)
+	SliderRow(ae, 6, false, { "Nitrous Power (x)", 1, 3, GS.nosPower, "", 2 }, GS.nosPower, function(v) GS.nosPower = v; GF.applyCar() end)
+	ToggleRow(ae, 7, false, "Fast Nitrous Refill", "The bottle refills in about a second", GS.nosRefill, function(v) GS.nosRefill = v; GF.applyCar() end)
+	ToggleRow(ae, 8, false, "No Visible Damage", "Keep the car clean (damage is only looks)", GS.noDamage, function(v) GS.noDamage = v end)
+
 	local st = Card(cols[2], "Your Car", 1)
 	StatusRow(st, 1, true, "Car", 0.5, function() return GF.carName() or "not driving" end)
 	StatusRow(st, 2, false, "Speed", 0.2, function()
@@ -1557,7 +1871,8 @@ local function buildWorld(cols)
 	local tr = Card(cols[2], "Traffic", 1)
 	ToggleRow(tr, 1, true, "Set Traffic", "Change how much traffic you drive through", GS.trafficOn, function(v) GS.trafficOn = v; GF.applyWorld() end)
 	SliderRow(tr, 2, false, { "Traffic Density (0 - 1)", 0, 1, GS.traffic, "", 2 }, GS.traffic, function(v) GS.traffic = v; GF.applyWorld() end)
-	SubLabel(tr, 3, "Traffic is simulated on your side. The game pays less for driving in light traffic and nothing with none, so lowering it may cost you cash and level progress.")
+	ToggleRow(tr, 3, false, "Drive Through Traffic", "Traffic cars don't collide with you (only on your side)", GS.ghostTraffic, function(v) GS.ghostTraffic = v; GF.applyMisc() end)
+	SubLabel(tr, 4, "Traffic is simulated on your side. The game pays less for driving in light traffic and nothing with none, so lowering it may cost you cash and level progress.")
 end
 
 -- Camera: field of view and zoom
@@ -1581,6 +1896,16 @@ local function buildMisc(cols)
 
 	local se = Card(cols[1], "Session", 2)
 	ToggleRow(se, 1, true, "Anti-AFK", "Stops Roblox's 20-minute idle kick", GS.antiAfk, function(v) GS.antiAfk = v end)
+	ToggleRow(se, 2, false, "Hide Game HUD", "Hide the game's screens (Abel stays)", GS.hideHud, function(v) GS.hideHud = v; GF.applyMisc() end)
+	ToggleRow(se, 3, false, "Frame Rate Cap", setfpscap and "Cap (or raise) your frame rate to the value below" or "Your executor has no setfpscap", GS.fpsCapOn, function(v) GS.fpsCapOn = v; GF.applyMisc() end)
+	SliderRow(se, 4, false, { "Frame Rate (FPS)", 30, 360, GS.fpsCap, "", 0 }, GS.fpsCap, function(v) GS.fpsCap = v; GF.applyMisc() end)
+
+	local me = Card(cols[1], "You", 3)
+	StatusRow(me, 1, true, "Cash", 1, function() return GF.statOf(LocalPlayer, "cash") end)
+	StatusRow(me, 2, false, "Distance Driven", 2, function() return GF.statOf(LocalPlayer, "dist") end)
+	StatusRow(me, 3, false, "Time Driving", 2, function() return GF.statOf(LocalPlayer, "time") end)
+	StatusRow(me, 4, false, "Daily Bonus", 2, function() return LocalPlayer:GetAttribute("DailyBonusReady") and "ready to claim" or "not yet" end)
+	StatusRow(me, 5, false, "Challenges", 2, function() return LocalPlayer:GetAttribute("ChallengesClaimable") and "rewards to claim" or "nothing to claim" end)
 
 	local sv = Card(cols[2], "Server", 1)
 	ButtonRow(sv, 1, { { "Rejoin", "rotate-ccw", false, GF.rejoin }, { "Server Hop", "server", true, GF.serverHop } })
@@ -1591,13 +1916,57 @@ local function buildMisc(cols)
 	SubLabel(cf, 3, "Saved settings load automatically every time Abel starts.")
 end
 
+-- Players: who's here, their stats, spectate and teleport to them
+local function buildPlayers(cols)
+	local names = GF.playerNames()
+	if not GF.selected or not table.find(names, GF.selected) then GF.selected = names[1] end
+	local pk = Card(cols[1], "Player", 1)
+	if #names == 0 then
+		SubLabel(pk, 1, "Nobody else is in this server.")
+	else
+		DropRow(pk, 1, true, "Player", names, GF.selected, function(v) GF.selected = v end, 210)
+		ButtonRow(pk, 2, { { "Spectate", "play", true, GF.spectate }, { "Stop", "x", false, GF.stopSpectate } })
+		ButtonRow(pk, 3, { { "Teleport to Them", "user", true, GF.goPlayer } })
+		SubLabel(pk, 4, "The list is read when you open this tab. Spectate needs them loaded near you; teleport uses their live position.")
+	end
+	local ps = Card(cols[2], "Their Stats", 1)
+	StatusRow(ps, 1, true, "Cash", 1, function() return GF.selStat("cash") end)
+	StatusRow(ps, 2, false, "Where", 0.5, function() return GF.selStat("where") end)
+	StatusRow(ps, 3, false, "Race Tier", 2, function() return GF.selStat("tier") end)
+	StatusRow(ps, 4, false, "Distance Driven", 2, function() return GF.selStat("dist") end)
+	StatusRow(ps, 5, false, "Time Driving", 2, function() return GF.selStat("time") end)
+	StatusRow(ps, 6, false, "Laps", 2, function() return GF.selStat("laps") end)
+	StatusRow(ps, 7, false, "Cars", 2, function() return GF.selStat("cars") end)
+
+	local fp = Card(cols[1], "Map Markers", 2)
+	ToggleRow(fp, 1, true, "Far Players", "With the car ESP on: a marker for players too far away to be loaded", GS.espFar, function(v) GS.espFar = v end)
+end
+
+-- Teleport: the game's places and your own waypoints
+local function buildTeleport(cols)
+	local pl = Card(cols[1], "Places", 1)
+	local defs = {}
+	for _, site in ipairs(GF.SITES) do defs[#defs + 1] = { site[1], "server", false, function() GF.goSite(site[2]) end } end
+	ButtonRow(pl, 1, { defs[1], defs[2] })
+	ButtonRow(pl, 2, { defs[3], defs[4] })
+	SubLabel(pl, 3, "Moves your car if you're driving, otherwise you. A place has to be loaded (drive towards it once). The server may pull you back from a long jump.")
+
+	local wp = Card(cols[2], "Waypoints", 1)
+	for i = 1, 3 do
+		ButtonRow(wp, i * 2 - 1, { { "Save " .. i, "save", false, function() GF.saveWaypoint(i) end }, { "Go to " .. i, "play", true, function() GF.goWaypoint(i) end } })
+		StatusRow(wp, i * 2, false, "Waypoint " .. i, 1, function() return GF.waypointText(i) end)
+	end
+end
+
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
-	{ id = "car", icon = "gauge", name = "Car", desc = "Engine power, grip, brakes and nitrous on the car you're driving.", build = buildCar },
+	{ id = "car", icon = "gauge", name = "Car", desc = "Power, grip, brakes, drift, top speed, downforce, nitrous and damage on the car you're driving.", build = buildCar },
 	{ id = "visuals", icon = "scan", name = "Visuals", desc = "Other players' cars: highlight, name, car, distance and speed.", build = buildVisuals },
-	{ id = "world", icon = "monitor", name = "World", desc = "Time, weather, traffic and lighting, on your side only.", build = buildWorld },
+	{ id = "players", icon = "user", name = "Players", desc = "Everyone's stats, spectate them, teleport to them, far-player markers.", build = buildPlayers },
+	{ id = "teleport", icon = "server", name = "Teleport", desc = "The game's places and your own saved waypoints.", build = buildTeleport },
+	{ id = "world", icon = "monitor", name = "World", desc = "Time, weather, traffic, drive-through traffic and lighting, on your side only.", build = buildWorld },
 	{ id = "camera", icon = "sliders-horizontal", name = "Camera", desc = "Field of view and hold-to-zoom.", build = buildCamera },
-	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, anti-AFK, server and saved settings.", build = buildMisc },
+	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, anti-AFK, HUD, frame rate, your stats, server and saved settings.", build = buildMisc },
 }
 
 

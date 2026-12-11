@@ -16,7 +16,7 @@ The loader checks which game you're in (`game.GameId`, falling back to `game.Pla
 |------|------|------------|
 | [`adam`](adam/) | Legends Of Speed (GameId 1119466531) | Hub UI: auto orbs / gems / rebirth, races, hoops, chests, crystals, pets & trails, teleports, ESP, movement |
 | [`eve`](eve/) | Deadline (GameId 4283416256) | ESP Suite port: ESP of living players (teams from the on-screen name tags, health bars), time & fog override, sound rings, fullbright, no spread / recoil, hitmarker |
-| [`abel`](abel/) | driving game (GameId 10768476566, PlaceId 120511086614436) | Car power / grip / brakes multipliers and infinite nitrous on your live car, player-car ESP (name, car, distance, speed), time / weather / traffic / lighting, field of view and zoom |
+| [`abel`](abel/) | driving game (GameId 10768476566, PlaceId 120511086614436) | Car power / grip / brakes / drift / drag / downforce / nitrous / damage on your live car, player-car ESP and far-player markers, player stats / spectate / teleport, place and waypoint teleports, time / weather / traffic / drive-through traffic / lighting, FOV and zoom, HUD hide, FPS cap |
 
 ## Layout
 

@@ -12,14 +12,32 @@ What the game does that the features rely on:
 Tabs:
 
 - **Car**
-  - Engine Power ×1–3: scales the live torque table.
-  - Grip ×1–2 and Brakes ×1–3: scale the tune values the chassis reads every step.
-  - Infinite Nitrous: keeps `engine.nos` full.
+  - Engine Power ×1–3: scales the engine's live torque table.
+  - Grip ×1–2, Brakes ×1–3.
+  - Infinite Nitrous.
+  - Handling extras: Drift Mode (the car's own drift setup), No Off-road Slowdown (`offTrackDrag` / `surfaceDrag`), Handbrake ×1–3.
+  - Aero & nitrous: Air Drag ×0.2–1 (`aero.cdA`, the main limit on top speed), Downforce ×1–4, Nitrous Power ×1–3 (`nitrousShotPS` / `nitrousMaxTorque`), Fast Nitrous Refill, No Visible Damage (the game's own `Damage.clear`; damage is only looks).
   - Live car / speed / status readout.
-  - Values are applied in place, re-applied after a respawn or tune change, and put back exactly when switched off or when Abel closes.
-- **Visuals:** player-car ESP with the nearest 30 highlighted, through walls or not, range, and a tag with name, car, distance (m) and speed (km/h, measured from movement).
-- **World:** lock time of day, weather, traffic density (with the earnings warning), fullbright, no fog. Time, weather and traffic are set on your side only and handed back when switched off.
-- **Camera:** field of view override and hold-to-zoom (default B), both put on top of the game's own camera every time it sets the FOV.
-- **Misc:** keybinds (car ESP K, menu Right Shift), anti-AFK, rejoin, server hop, save / load and auto-save (`GardenOfEden/abel/config.json`), private session log (`GardenOfEden/abel/session.log`).
+  - Every value is changed in place on the live car, re-applied after a respawn or tune change, and put back exactly when switched off or when Abel closes.
+- **Visuals:** player-car ESP (nearest 30 highlighted, through walls or not, range) with a tag: name, car, distance, speed.
+- **Players**
+  - Pick anyone in the server to see their cash, where they are (distance, driving or on foot), race tier, distance and time driven, laps and owned cars. These come from public player attributes.
+  - Spectate them, or teleport to them using their live `Where` position.
+  - Far-player markers: on-screen labels for players too far away to be loaded.
+- **Teleport:** the game's places (Highway pad, Garage, Hub, Warehouse, by tag) and three saved waypoints. Moves your car if you're driving, otherwise you; the server may pull you back from a long jump.
+- **World:** lock time of day, weather, traffic density (with the earnings warning), Drive Through Traffic (traffic cars don't collide with you, on your side), fullbright, no fog.
+- **Camera:** field of view override and hold-to-zoom (default B).
+- **Misc**
+  - Keybinds (car ESP K, menu Right Shift), anti-AFK.
+  - Hide Game HUD, Frame Rate Cap (`setfpscap`).
+  - Your own stats: cash, distance, time, whether the daily bonus or challenge rewards are ready.
+  - Rejoin, server hop, save / load and auto-save (`GardenOfEden/abel/config.json`), private session log.
+
+Not done:
+
+- Faking race / drag times (`track_report`, `drag_report`), breakable hits or score: those are reports to the server that would put fake results on leaderboards or farm cash.
+- An unflip key: the game has one (Backspace).
+- Wanted / cop features: the wanted system is switched off in this game.
+- Crate features: crates are shop purchases.
 
 Default keys avoid the game's own (it uses X, C, Z, Backspace and most letters).
