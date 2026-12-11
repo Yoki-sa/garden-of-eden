@@ -2387,19 +2387,17 @@ local hmBox = Instance.new("Frame")
 hmBox.AnchorPoint, hmBox.Position, hmBox.Size, hmBox.BackgroundTransparency = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(44, 44), 1
 hmBox.Parent = hmGui
 local hmScale = Instance.new("UIScale"); hmScale.Parent = hmBox
-local hmGroup = Instance.new("CanvasGroup")
-hmGroup.Size, hmGroup.BackgroundTransparency, hmGroup.GroupTransparency = UDim2.fromScale(1, 1), 1, 1
-hmGroup.Parent = hmBox
-local hmLines = {}
+local hmLines, hmStrokes = {}, {}
 for _, deg in ipairs({ 45, 135, 225, 315 }) do
 	local rad = math.rad(deg)
 	local line = Instance.new("Frame")                -- a stroke along the diagonal, starting 7 px out from the centre
 	line.AnchorPoint, line.Size = Vector2.new(0.5, 0.5), UDim2.fromOffset(11, 2)
 	line.Position = UDim2.new(0.5, math.cos(rad) * 12.5, 0.5, math.sin(rad) * 12.5)
-	line.Rotation, line.BorderSizePixel, line.BackgroundColor3 = deg, 0, Color3.new(1, 1, 1)
-	local st = Instance.new("UIStroke"); st.Color, st.Thickness, st.Transparency = Color3.new(0, 0, 0), 1, 0.55; st.Parent = line
-	line.Parent = hmGroup
+	line.Rotation, line.BorderSizePixel, line.BackgroundColor3, line.BackgroundTransparency = deg, 0, Color3.new(1, 1, 1), 1
+	local st = Instance.new("UIStroke"); st.Color, st.Thickness, st.Transparency = Color3.new(0, 0, 0), 1, 1; st.Parent = line
+	line.Parent = hmBox
 	hmLines[#hmLines + 1] = line
+	hmStrokes[#hmStrokes + 1] = st
 end
 local hmSound = Instance.new("Sound")                -- a short tick, made from the game's own head-hit sound
 hmSound.SoundId, hmSound.Volume, hmSound.PlaybackSpeed = "rbxassetid://3689682801", 0.45, 1.6
@@ -2411,9 +2409,14 @@ local function showMarker(kind)                       -- "hit" / "kill"
 	for _, t in ipairs(hmTweens) do t:Cancel() end
 	table.clear(hmTweens)
 	hmScale.Scale = kill and 1.45 or 1.25
-	hmGroup.GroupTransparency = 0
-	hmTweens[1] = TweenService:Create(hmScale, TweenInfo.new(0.09, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 })
-	hmTweens[2] = TweenService:Create(hmGroup, TweenInfo.new(kill and 0.45 or 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In, 0, false, kill and 0.25 or 0.12), { GroupTransparency = 1 })
+	hmTweens[#hmTweens + 1] = TweenService:Create(hmScale, TweenInfo.new(0.09, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 })
+	local fade = TweenInfo.new(kill and 0.45 or 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In, 0, false, kill and 0.25 or 0.12)
+	for i, line in ipairs(hmLines) do
+		line.BackgroundTransparency = 0
+		hmStrokes[i].Transparency = 0.55
+		hmTweens[#hmTweens + 1] = TweenService:Create(line, fade, { BackgroundTransparency = 1 })
+		hmTweens[#hmTweens + 1] = TweenService:Create(hmStrokes[i], fade, { Transparency = 1 })
+	end
 	for _, t in ipairs(hmTweens) do t:Play() end
 	if GS.hitSound then
 		hmSound.PlaybackSpeed = kill and 1.15 or 1.6
@@ -2615,7 +2618,8 @@ GF.setArrows = function(on) GS.arrows = on end
 
 -- scope reticle ---------------------------------------------------------------------------------------------
 -- Every optic draws its reticle as an image inside the sight model: glass.display.reticle_frame.reticle
--- (an ImageLabel, sometimes with ImageLabels inside it). On your own viewmodel (workspace.ignore.effects),
+-- (an ImageLabel, sometimes with ImageLabels inside it). On your own viewmodel (workspace.ignore, named
+-- viewmodel_<id>_<gun> by the game's BaseItem; only your own exists on your side),
 -- Eve swaps that image and/or its colour; only your screen changes. The presets are every reticle the
 -- game's optics offer (from their attributes modules); "Custom" takes any image id.
 GS.reticleOn, GS.reticlePreset, GS.reticleCustom, GS.reticleColor = false, "Original", "", "Original"
@@ -2674,12 +2678,9 @@ end
 local function reticleTargets()
 	local out = {}
 	local ign = Workspace:FindFirstChild("ignore")
-	local fx = ign and ign:FindFirstChild("effects")
-	local cam = Workspace.CurrentCamera
-	if not (fx and cam) then return out end
-	for _, m in ipairs(fx:GetChildren()) do
-		local rec = m:IsA("Model") and m:FindFirstChild("receiver")
-		if rec and rec:IsA("BasePart") and (rec.Position - cam.CFrame.Position).Magnitude < 25 then   -- your viewmodel
+	if not ign then return out end
+	for _, m in ipairs(ign:GetChildren()) do
+		if m:IsA("Model") and string.sub(m.Name, 1, 10) == "viewmodel_" then   -- your viewmodel(s)
 			for _, d in ipairs(m:GetDescendants()) do
 				if d.Name == "reticle_frame" then
 					local ret = d:FindFirstChild("reticle")
