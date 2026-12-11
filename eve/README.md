@@ -10,7 +10,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-ede
 
 A port of the original ESP Suite script onto the Garden of Eden UI. World, Misc and keybinds are the original code; the ESP is the original with these changes:
 
-- Teams come from the game itself: each rig's controller says which team it's on (`replicated_team`), and the team chat channels (`TextChatService.TextChannels`, one per team, named by the team id) list every player's team. Tags show the player's name and team (ANTO / SYNO). Ragdolls and dead players are never shown.
+- Teams come from the game's own replicator: its live table of every player's controller (`UserId -> controller`, with `character`, `replicated_team`, `dead`) and your own team as the game holds it (read from `set_tag_visible`). Friend or foe is the game's own test (`replicated_team == your team`), rebuilt every 0.2 s, so respawns, new rounds, mode changes and team scrambles show up straight away, and a rig is never matched by its reused number. Players the game hasn't placed yet show as Unknown (orange) instead of being hidden, and aim assist / triggerbot never target them. When the 30 highlights are used up, dead players and teammates make room before any enemy does. Misc → Troubleshooting shows where team data comes from and which team the game says you're on.
 - Team lookups are cached for 0.5 s instead of re-run (with a full descendant walk) several times per player every 0.4 s.
 - When all 30 highlights are taken, a nearer living player takes the farthest one's highlight.
 - Name tags show a health bar and the weapon each player is holding; character parts nested inside the rig are found.

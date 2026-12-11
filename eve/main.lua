@@ -850,6 +850,8 @@ local PRESET_ORDER = { "Default", "Neon Cyber", "High Contrast", "Stealth" }
 local FULLBRIGHT_ORIG                        -- Lighting.Ambient before fullbright (kept here, not on Lighting)
 CFG = {
 	ToggleKey     = Enum.KeyCode.X,
+	ShowUnknown   = true,                        -- players whose side isn't known yet: shown as Unknown
+	ColorUnknown  = Color3.fromRGB(255, 170, 40),
 	VisibleCheck  = false,                       -- enemies you can see right now get ColorVisible
 	ColorVisible  = Color3.fromRGB(70, 255, 120),
 	MenuKey       = Enum.KeyCode.RightShift,
@@ -1052,7 +1054,6 @@ end
 --  * is_player_friendly is read live from the controller, so team scrambles show up straight away.
 local rigCtl = setmetatable({}, { __mode = "k" })       -- rig model -> controller table
 local rigOwner = {}                                       -- rig number (string) -> Player
-local memAvailable = getgc ~= nil or (getconnections ~= nil and debug ~= nil and debug.getupvalues ~= nil)
 local gcBusy, gcLastFull, gcWanted = false, -100, true
 local fastWorks                                           -- nil until known; printed once
 local function isController(t) return type(t) == "table" and rawget(t, "is_player_friendly") ~= nil end
@@ -1155,6 +1156,106 @@ task.spawn(function()
 	end
 end)
 
+-- PLAYER REGISTRY ----------------------------------------------------------------------------------------
+-- The authoritative source: Deadline's own replicator (ReplicatedStorage.client.module.dl_replicator).
+--   * u41 = { [UserId] = controller } holds every living replicated player. The table is created once and
+--     never replaced, so once found it stays valid for the whole session (new rounds and modes included).
+--   * controller.character   = the rig model in workspace.characters
+--     controller.replicated_team = that player's team id, updated by the server on every team change
+--     controller.dead        = true once they die;  .user_id / .player_name = who it is
+--   * u43 = your own team id, updated by the server; the class method set_tag_visible compares it with
+--     replicated_team to decide friend or foe (it's one of that method's upvalues).
+-- Everything is read only: getgc finds the two tables once, debug.getupvalue reads your team. The map
+-- rig -> controller is rebuilt from the live table every 0.2 s, so a respawn, a round change, a mode change
+-- or a team scramble is reflected within 0.2 s, and a rig is never matched by its (reused) number.
+local Reg = { class = nil, players = nil, teamFn = nil, teamIdx = nil, myTeam = nil, byRig = {}, count = 0,
+	scanning = false, nextScan = 0, source = "starting" }
+local TEAM_PATTERN = "^%d+%.%d+$"
+local function regLooksLikeClass(t)
+	return rawget(t, "set_tag_visible") ~= nil and rawget(t, "constructor") ~= nil and rawget(t, "__index") == t
+end
+local function regIsPlayers(t, class)
+	local k, v = next(t)
+	return type(k) == "number" and type(v) == "table" and getmetatable(v) == class and rawget(v, "user_id") == k
+end
+local function regScan()
+	if Reg.scanning or not getgc then return end
+	Reg.scanning = true
+	local ok, objs = pcall(getgc, true)
+	if ok and type(objs) == "table" then
+		local cands = {}
+		for i, t in ipairs(objs) do
+			if type(t) == "table" then
+				if not Reg.class and regLooksLikeClass(t) then
+					Reg.class = t
+				else
+					local k, v = next(t)
+					if type(k) == "number" and k > 0 and type(v) == "table" and rawget(v, "user_id") == k then cands[#cands + 1] = t end
+				end
+			end
+			if i % 8000 == 0 then task.wait() end
+		end
+		if Reg.class then
+			for _, t in ipairs(cands) do
+				if regIsPlayers(t, Reg.class) then Reg.players = t; break end
+			end
+			local fn = rawget(Reg.class, "set_tag_visible")
+			if type(fn) == "function" and debug and debug.getupvalues then
+				local okU, ups = pcall(debug.getupvalues, fn)
+				if okU and type(ups) == "table" then
+					for i, v in pairs(ups) do
+						if (type(v) == "string" or type(v) == "number") and string.match(tostring(v), TEAM_PATTERN) then
+							Reg.teamFn, Reg.teamIdx = fn, i
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+	Reg.scanning = false
+end
+local function regRefresh()
+	-- your team, live
+	if Reg.teamFn and debug and debug.getupvalue then
+		local ok, v = pcall(debug.getupvalue, Reg.teamFn, Reg.teamIdx)
+		if ok and v ~= nil and string.match(tostring(v), TEAM_PATTERN) then Reg.myTeam = tostring(v) end
+	end
+	-- rig -> controller, live
+	local byRig, n = {}, 0
+	if Reg.players then
+		for uid, ctl in pairs(Reg.players) do
+			if type(ctl) == "table" then
+				local ch = rawget(ctl, "character")
+				if typeof(ch) == "Instance" and ch.Parent then byRig[ch] = ctl; n += 1 end
+			end
+		end
+	end
+	Reg.byRig, Reg.count = byRig, n
+	Reg.source = (Reg.players and Reg.myTeam) and "game registry" or (Reg.players and "game registry (team pending)") or "fallback"
+end
+task.spawn(function()
+	while hlContainer.Parent do
+		if (not Reg.players or not Reg.teamFn) and os.clock() >= Reg.nextScan then
+			Reg.nextScan = os.clock() + 3
+			pcall(regScan)
+		end
+		pcall(regRefresh)
+		task.wait(0.2)
+	end
+end)
+-- side of a rig: "enemy" / "ally" / "dead" / "unknown", plus the controller when the game has one
+local function regSide(model)
+	local ctl = Reg.byRig[model]
+	if ctl then
+		if rawget(ctl, "dead") then return "dead", ctl end
+		local team = rawget(ctl, "replicated_team")
+		if team ~= nil and Reg.myTeam then return (tostring(team) == Reg.myTeam) and "ally" or "enemy", ctl end
+		return "unknown", ctl
+	end
+	return nil, nil
+end
+
 -- ESP: which team every player is on, from the game's team chat: TextChatService.TextChannels has one
 -- channel per team, named by the team's id ("360420.81025792006" = ANTO, "566519.5557870505" = SYNO),
 -- with a TextSource for each member. Read from instances, so it needs no memory access and follows
@@ -1243,6 +1344,7 @@ end
 -- nothing is hooked or changed). Re-read once a second, so team switches are picked up.
 local gameTeamCache, gameTeamAt = nil, -10
 local function gameLocalTeam()
+	if Reg.myTeam then return Reg.myTeam end
 	local now = os.clock()
 	if now - gameTeamAt < 1 then return gameTeamCache end
 	gameTeamAt = now
@@ -1271,6 +1373,10 @@ E.localTeam = gameLocalTeam
 -- (the game creates every controller with is_player_friendly = true and only sets the real value later,
 -- so that flag is only trusted when there are no teams at all, e.g. free-for-all modes)
 local function memFriendly(model, owner)
+	local side, rctl = regSide(model)
+	if side == "ally" then return true end
+	if side == "enemy" then return false end
+	if rctl then rigCtl[model] = rctl end
 	local t = rigCtl[model]
 	if not t then
 		t = fastLookup(model)
@@ -1297,13 +1403,24 @@ end
 -- owner / name are looked up once per rig; the side is read live
 local relCache = setmetatable({}, { __mode = "k" })
 local function getTeamRelation(model)
+	local rctl = Reg.byRig[model]
+	if rctl then
+		-- the game's own record: who this is and which side, read live (nothing cached)
+		local uid = rawget(rctl, "user_id")
+		local plr = uid and Players:GetPlayerByUserId(uid)
+		local f = memFriendly(model, plr)
+		local side = (f == nil and "Unknown") or (f and "Ally" or "Enemy")
+		local tn = teamName(rawget(rctl, "replicated_team") ~= nil and tostring(rawget(rctl, "replicated_team")) or nil)
+		local name = (plr and plr.DisplayName) or rawget(rctl, "player_name") or (uid == nil and "Bot") or model.Name
+		local tColor = plr and plr.Team and plr.TeamColor and plr.TeamColor.Color or nil
+		return f == true, tColor, name, tn and (side .. " · " .. tn) or side, f ~= nil
+	end
 	local c = relCache[model]
 	if not c then
-		c = { owner = rigOwner[model.Name] or safeResolveOwner(model) }
+		c = { owner = safeResolveOwner(model) }               -- never by rig number: the game reuses them
 		relCache[model] = c
 	end
 	if not c.owner then
-		c.owner = rigOwner[model.Name]
 		local t = rigCtl[model]
 		local uid = t and rawget(t, "user_id")
 		if not c.owner and uid then c.owner = Players:GetPlayerByUserId(uid) end
@@ -1311,7 +1428,7 @@ local function getTeamRelation(model)
 	local owner = c.owner
 	local f = memFriendly(model, owner)
 	local tColor = owner and owner.Team and owner.TeamColor and owner.TeamColor.Color or nil
-	local side = (f == nil and "?") or (f and "Ally" or "Enemy")
+	local side = (f == nil and "Unknown") or (f and "Ally" or "Enemy")
 	local tn = teamName(rigTeam(model, owner))
 	local name = (owner and owner.DisplayName) or (rigCtl[model] and rawget(rigCtl[model], "user_id") == nil and "Bot") or model.Name
 	return f == true, tColor, name, tn and (side .. " · " .. tn) or side, f ~= nil
@@ -1350,19 +1467,24 @@ end
 
 -- ESP: when the 30 highlights are used up, a nearer living player takes the farthest one's highlight
 -- (the original dropped any newcomer once the list was full of living players, however close).
-local function enforceHighlightBudget(incomingIsDead, incomingDist)
+local function enforceHighlightBudget(incomingIsDead, incomingDist, incomingRank)
+	-- Roblox draws at most 31 Highlights. When full, make room in this order: dead, teammates, unknown,
+	-- and only then the farthest enemy - a teammate never pushes out an enemy.
+	incomingRank = incomingRank or 3
 	while countActive() >= CFG.MaxHighlights do
 		local oldestDead = table.remove(deadQueue, 1)
 		if oldestDead and active[oldestDead] then
 			removeESP(oldestDead)
 		else
 			if incomingIsDead then return false end
-			local far, farDist = nil, incomingDist or math.huge
+			local victim, vRank, vDist = nil, incomingRank, incomingDist or math.huge
 			for m, entry in pairs(active) do
-				if not entry.isDead and (entry.dist or 0) > farDist then far, farDist = m, entry.dist end
+				local rank = entry.rank or 3
+				local d = entry.dist or 0
+				if rank < vRank or (rank == vRank and d > vDist) then victim, vRank, vDist = m, rank, d end
 			end
-			if not far then return false end
-			removeESP(far)
+			if not victim then return false end
+			removeESP(victim)
 		end
 	end
 	return true
@@ -1373,7 +1495,8 @@ local function computeFillColor(model, isDead)
 		return CFG.ColorDead
 	end
 
-	local isTeammate, teamColor = getTeamRelation(model)
+	local isTeammate, teamColor, _, _, known = getTeamRelation(model)
+	if not known then return CFG.ColorUnknown end
 	if CFG.UseTeamColor and teamColor then
 		return teamColor
 	end
@@ -1471,9 +1594,12 @@ local function shouldShowModel(model, isDead)
 	if isDead then
 		if not CFG.ShowDead then return false end
 	else
+		local side = regSide(model)
+		if side == "dead" then return false end
 		local isTeammate, _, _, _, known = getTeamRelation(model)
-		-- ESP: never guess - a player isn't shown until the game says which side they're on
-		if not known and memAvailable then return false end
+		-- ESP: a player whose side isn't known yet is shown as Unknown (its own colour), never hidden and
+		-- never guessed; aim assist and the triggerbot leave them alone
+		if not known then return CFG.ShowUnknown end
 		if isTeammate and not CFG.ShowTeammates then return false end
 		if (not isTeammate) and not CFG.ShowEnemies then return false end
 	end
@@ -1491,11 +1617,11 @@ local function addOrUpdateESP(model, isDead)
 	if not model or not model:IsA("Model") or not model.Parent then return end
 	-- ESP: no ragdolls or dead players at all
 	local hum = model:FindFirstChildOfClass("Humanoid")
-	if isDead or (hum and hum.Health <= 0) then
+	if isDead or (hum and hum.Health <= 0) or regSide(model) == "dead" then
 		removeESP(model)
 		return
 	end
-	if isMyModel(model) then return end
+	if not Reg.byRig[model] and isMyModel(model) then return end     -- a rig the game lists as another player is never yours
 	if not shouldShowModel(model, isDead) then
 		removeESP(model)
 		return
@@ -1509,7 +1635,11 @@ local function addOrUpdateESP(model, isDead)
 	if existing then
 		existing.isDead = isDead
 		existing.teamName = teamName
+		local isTm2, _, _, _, isKnown2 = getTeamRelation(model)
+		existing.rank = (not isKnown2) and 2 or (isTm2 and 1 or 3)
+		if CFG.VisibleCheck and existing.visible then fillColor = CFG.ColorVisible end   -- no flicker against the visible check
 		existing.hl.FillColor = fillColor
+		existing.lastColor = fillColor
 		existing.hl.OutlineColor = CFG.ColorStroke
 		existing.hl.DepthMode = CFG.ThroughWalls
 			and Enum.HighlightDepthMode.AlwaysOnTop
@@ -1525,7 +1655,9 @@ local function addOrUpdateESP(model, isDead)
 		end
 		return
 	end
-	if not enforceHighlightBudget(isDead, getDistanceToModel(model)) then return end
+	local isTm, _, _, _, isKnown = getTeamRelation(model)
+	local rank = (not isKnown) and 2 or (isTm and 1 or 3)          -- 3 enemy > 2 unknown > 1 teammate
+	if not enforceHighlightBudget(isDead, getDistanceToModel(model), rank) then return end
 	local hl = Instance.new("Highlight")
 	hl.Name = "ESP_HL"
 	hl.Adornee = model
@@ -1547,6 +1679,7 @@ local function addOrUpdateESP(model, isDead)
 		hpFill     = hpFill,
 		teamName   = teamName,
 		isDead     = isDead,
+		rank       = rank,
 		fadeFactor = 0,
 		dist       = getDistanceToModel(model),
 	}
@@ -2008,7 +2141,17 @@ end
 E.relation = getTeamRelation
 E.cfg = function() return CFG end
 E.isMine = isMyModel
+E.side = function(model)                     -- "enemy" / "ally" / "unknown" / "dead" (the game's own data first)
+	local side = regSide(model)
+	if side then return side end
+	local isTeammate, _, _, _, known = getTeamRelation(model)
+	if not known then return "unknown" end
+	return isTeammate and "ally" or "enemy"
+end
+E.registry = function() return Reg end
+E.teamName = function(id) return teamName(id) end
 E.alive = function(model)
+	if regSide(model) == "dead" then return false end
 	local hum = model:FindFirstChildOfClass("Humanoid")
 	return not (hum and hum.Health <= 0)
 end
@@ -2923,7 +3066,7 @@ local SETTERS = {
 	reticleColor = GF.setReticleColor, visibleColor = GF.setVisibleColor, stats = GF.setStats,
 }
 local ESP_TAG = { "ShowNames", "ShowTeamLabel", "ShowDistance", "ShowHealth", "ShowWeapon" }
-local ESP_FILTER = { "ShowTeammates", "ThroughWalls", "DistanceFilter", "VisibleCheck" }
+local ESP_FILTER = { "ShowTeammates", "ThroughWalls", "DistanceFilter", "VisibleCheck", "ShowUnknown" }
 local ESP_PLAIN = { "RangeFade", "FillAlpha", "StrokeAlpha", "SoundVizMaxDist" }
 GF.saveConfig = function()
 	local cfg = E.cfg()
@@ -3171,12 +3314,13 @@ local function buildVisuals(cols)
 	ToggleRow(vc, 1, true, "Enable ESP", "Highlight enemies (" .. CFG.ToggleKey.Name .. ")", E.isEnabled(), E.setEnabled, "esp")
 	CfgToggle(vc, 2, false, "Show Teammates", "Also highlight your own team, in blue", "ShowTeammates")
 	CfgToggle(vc, 3, false, "Through Walls", "Off: only highlight what you can see", "ThroughWalls")
-	ButtonRow(vc, 4, { { "Tactical Pulse (" .. CFG.PulseDuration .. "s Scan)", "scan", true, E.pulse } })
-	ToggleRow(vc, 5, false, "Visible Colour", "Enemies you can see right now change colour", CFG.VisibleCheck, function(v) E.setFilter("VisibleCheck", v) end)
+	CfgToggle(vc, 4, false, "Show Unknown", "Players whose side the game hasn't sent yet, in orange (never aimed at)", "ShowUnknown")
+	ButtonRow(vc, 5, { { "Tactical Pulse (" .. CFG.PulseDuration .. "s Scan)", "scan", true, E.pulse } })
+	ToggleRow(vc, 6, false, "Visible Colour", "Enemies you can see right now change colour", CFG.VisibleCheck, function(v) E.setFilter("VisibleCheck", v) end)
 	local vnames = {}
 	for _, c in ipairs(GF.VISIBLE_COLOURS) do vnames[#vnames + 1] = c[1] end
-	DropRow(vc, 6, false, "Visible Colour", vnames, GS.visibleColor, GF.setVisibleColor, 140)
-	StatusRow(vc, 7, false, "Highlighted", 0.3, function()
+	DropRow(vc, 7, false, "Visible Colour", vnames, GS.visibleColor, GF.setVisibleColor, 140)
+	StatusRow(vc, 8, false, "Highlighted", 0.3, function()
 		return E.isEnabled() and (E.count() .. " / " .. CFG.MaxHighlights) or "ESP off"
 	end)
 
@@ -3308,6 +3452,14 @@ local function buildMisc(cols)
 
 	local tl = Card(cols[2], "Troubleshooting", 3)
 	ButtonRow(tl, 1, { { "Rescan Players", "scan", false, E.rescan } })
+	StatusRow(tl, 2, false, "Team Data", 1, function()
+		local r = E.registry()
+		return r.source .. "  ·  " .. r.count .. " players"
+	end)
+	StatusRow(tl, 3, false, "Your Team", 1, function()
+		local r = E.registry()
+		return r.myTeam and (E.teamName(r.myTeam) or r.myTeam) or "not known yet"
+	end)
 end
 
 local TABS = {
