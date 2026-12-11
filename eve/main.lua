@@ -2522,27 +2522,53 @@ GF.setStats = function(on) GS.stats = on end
 GF.resetStats = function() GF.stats.hits, GF.stats.heads, GF.stats.kills = 0, 0, 0 end
 
 -- zoom ------------------------------------------------------------------------------------------------------
--- Hold the zoom key to narrow the camera's field of view. The game sets the FOV itself every frame it aims
--- or moves the camera, so this runs after the camera update (render step priority Last + 5) and works from
--- whatever FOV the game set that frame; nothing is changed once the key is let go.
+-- Hold the zoom key to narrow the camera's field of view. In a match the game's first-person controller
+-- sets camera.FieldOfView every frame from its own RenderStepped connection (FirstPersonController
+-- .render_stepped -> get_fov), after anything bound with BindToRenderStep. So Eve listens for the FOV
+-- changing: whenever the game writes its value, the zoom is applied on top of it straight away, before the
+-- frame is drawn. A render step only animates the zoom in and out (and applies it where nothing else sets
+-- the FOV, e.g. the menu). Nothing is changed once the key is let go.
 GS.zoom, GS.zoomAmount, GS.zoomKey = false, 3, "CapsLock"
 local zoomBind = "eve" .. randomName()
-local zoomCur, zoomBase, zoomSet = 1, nil, nil
+local zoomCur, zoomBase, zoomSet, zoomWriting = 1, nil, nil, false
+local function zoomApply(cam)
+	local f = cam.FieldOfView
+	if zoomSet and math.abs(f - zoomSet) < 0.01 then f = zoomBase else zoomBase = f end   -- the game's own value
+	if zoomCur > 1.005 then
+		zoomSet = math.clamp(zoomBase / zoomCur, 1, 120)
+		zoomWriting = true
+		cam.FieldOfView = zoomSet
+		zoomWriting = false
+	elseif zoomSet then
+		zoomWriting = true
+		cam.FieldOfView = zoomBase
+		zoomWriting = false
+		zoomSet = nil
+	end
+end
+local zoomCam, zoomCamConn
+local function watchCamera()
+	local cam = Workspace.CurrentCamera
+	if cam == zoomCam then return end
+	if zoomCamConn then zoomCamConn:Disconnect() end
+	zoomCam, zoomSet, zoomBase = cam, nil, nil
+	if cam then
+		zoomCamConn = cam:GetPropertyChangedSignal("FieldOfView"):Connect(function()
+			if zoomWriting or (zoomCur <= 1.005 and not zoomSet) then return end
+			zoomApply(cam)                             -- the game just set its FOV: put the zoom back on top
+		end)
+	end
+end
+watchCamera()
+local zoomCamChanged = Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(watchCamera)
 RunService:BindToRenderStep(zoomBind, Enum.RenderPriority.Last.Value + 5, function(dt)
 	local cam = Workspace.CurrentCamera
 	if not cam then return end
+	if cam ~= zoomCam then watchCamera() end
 	local key = Enum.KeyCode[GS.zoomKey] or Enum.KeyCode.CapsLock
 	local want = (GS.zoom and UIS:IsKeyDown(key) and not UIS:GetFocusedTextBox()) and GS.zoomAmount or 1
 	zoomCur = zoomCur + (want - zoomCur) * math.clamp(dt * 14, 0, 1)
-	local f = cam.FieldOfView
-	if zoomSet and math.abs(f - zoomSet) < 0.01 then f = zoomBase else zoomBase = f end
-	if zoomCur > 1.005 then
-		zoomSet = math.clamp(zoomBase / zoomCur, 1, 120)
-		cam.FieldOfView = zoomSet
-	elseif zoomSet then
-		cam.FieldOfView = zoomBase
-		zoomSet = nil
-	end
+	if zoomCur > 1.005 or zoomSet then zoomApply(cam) end
 end)
 GF.setZoom = function(on) GS.zoom = on end
 
@@ -2755,6 +2781,8 @@ end
 root:add(function()
 	hmConn:Disconnect(); fireConn:Disconnect(); statsConn:Disconnect(); snapConn:Disconnect()
 	pcall(function() RunService:UnbindFromRenderStep(zoomBind) end)
+	if zoomCamConn then zoomCamConn:Disconnect() end
+	zoomCamChanged:Disconnect()
 	if zoomSet and Workspace.CurrentCamera then Workspace.CurrentCamera.FieldOfView = zoomBase end
 	GS.reticleOn = false
 	pcall(applyReticle)                                -- puts every reticle back
