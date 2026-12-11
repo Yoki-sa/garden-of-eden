@@ -22,6 +22,12 @@ local PROJECTS = {
 		gameIds = { 4283416256 },
 		placeIds = { 12144402492, 80025211518856, 119426593006199, 109603888803276 },   -- lobby, match, half-capacity match, mobile
 	},
+	abel = {
+		path = "abel/main.lua",
+		game = "driving game (Racer)",
+		gameIds = { 10768476566 },
+		placeIds = { 120511086614436 },
+	},
 }
 
 local function forThisGame()
