@@ -2259,6 +2259,7 @@ end
 -- Targets are rigs in workspace.characters that the ESP's team check says are enemies (never unknown
 -- ones). Aim assist moves the mouse toward the target while you hold right mouse (aiming down sights).
 GS.aim, GS.aimFov, GS.aimSmooth, GS.aimPart, GS.aimVisible, GS.aimCircle = false, 140, 0.3, "head", true, true
+GS.aimTeamCheck = true
 GS.trigger, GS.triggerDelay, GS.crosshair = false, 0.05, false
 local aimGui = Instance.new("ScreenGui")
 aimGui.Name, aimGui.IgnoreGuiInset, aimGui.ResetOnSpawn, aimGui.DisplayOrder = randomName(), true, false, 999
@@ -2305,17 +2306,23 @@ local function isEnemyRig(m)
 	local isTeammate, _, _, _, known = E.relation(m)
 	return known and not isTeammate
 end
-local function bestTarget(cam, mouse)
+-- aim target: nearest the crosshair (the middle of the screen; in a match the mouse is locked and hidden,
+-- so its reported position is not where you're aiming)
+local function aimTarget(m)
+	if GS.aimTeamCheck then return isEnemyRig(m) end
+	return m:IsA("Model") and not E.isMine(m) and E.alive(m)        -- team check off: anyone but you
+end
+local function bestTarget(cam, centre)
 	local chars = Workspace:FindFirstChild("characters")
 	if not chars then return nil end
 	local best, bestD = nil, GS.aimFov
 	for _, m in ipairs(chars:GetChildren()) do
-		if isEnemyRig(m) then
+		if aimTarget(m) then
 			local part = m:FindFirstChild(GS.aimPart) or m:FindFirstChild("head")
 			if part and part:IsA("BasePart") then
 				local sp, onScreen = cam:WorldToViewportPoint(part.Position)
 				if onScreen then
-					local d = (Vector2.new(sp.X, sp.Y) - mouse).Magnitude
+					local d = (Vector2.new(sp.X, sp.Y) - centre).Magnitude
 					if d < bestD then
 						local ok = true
 						if GS.aimVisible then
@@ -2331,31 +2338,53 @@ local function bestTarget(cam, mouse)
 	end
 	return best
 end
+-- The game turns mouse movement into camera rotation with your sensitivity (and scope sensitivity, and
+-- zoom), so one pixel of mouse movement doesn't move the target one pixel on screen. Each frame the aim
+-- assist measures how far the target actually moved toward the crosshair for the mouse movement it sent
+-- (aimGain: screen pixels per mouse pixel), and divides the next correction by it. It learns your setup in
+-- a few frames and then lands on the target instead of overshooting.
+local aimGain, aimSamples, aimLastCmd, aimLastErr, aimLastPart = 3, 0, nil, nil, nil   -- starts cautious; kept between targets
 local filterAt, lastShot = 0, 0
 local aimConn = RunService.RenderStepped:Connect(function()
 	local cam = Workspace.CurrentCamera
 	if not cam then return end
-	local mouse = UIS:GetMouseLocation()
+	local centre = cam.ViewportSize / 2
 	circle.Visible = GS.aim and GS.aimCircle
 	if circle.Visible then
-		circle.Position = UDim2.fromOffset(mouse.X, mouse.Y)
+		circle.Position = UDim2.fromOffset(centre.X, centre.Y)
 		circle.Size = UDim2.fromOffset(GS.aimFov * 2, GS.aimFov * 2)
 	end
 	if not (GS.aim or GS.trigger) then return end
 	local now = os.clock()
 	if now - filterAt > 1 then filterAt = now; rayFilter() end
-	if GS.aim and mousemoverel and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
-		local part = bestTarget(cam, mouse)
-		if part then
-			local sp = cam:WorldToViewportPoint(part.Position)
-			local dx, dy = (sp.X - mouse.X) * GS.aimSmooth, (sp.Y - mouse.Y) * GS.aimSmooth
-			if math.abs(dx) + math.abs(dy) > 0.5 then mousemoverel(dx, dy) end
+	local aiming = GS.aim and mousemoverel and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+	local part = aiming and bestTarget(cam, centre) or nil
+	if part then
+		local sp = cam:WorldToViewportPoint(part.Position)
+		local err = Vector2.new(sp.X, sp.Y) - centre
+		if part == aimLastPart and aimLastCmd and aimLastCmd.Magnitude > 2 then
+			local moved = aimLastErr - err                           -- how far the target came toward the crosshair
+			local ratio = moved:Dot(aimLastCmd) / aimLastCmd:Dot(aimLastCmd)
+			if ratio == ratio then aimGain = aimGain * 0.6 + math.clamp(ratio, 0.05, 20) * 0.4; aimSamples += 1 end
 		end
+		local cmd = err * GS.aimSmooth / aimGain
+		local cap = aimSamples < 3 and 8 or 150                  -- small probing moves until it knows your sensitivity
+		if cmd.Magnitude > cap then cmd = cmd.Unit * cap end
+		if err.Magnitude > 1 then
+			mousemoverel(cmd.X, cmd.Y)
+			aimLastCmd = cmd
+		else
+			aimLastCmd = nil
+		end
+		aimLastErr, aimLastPart = err, part
+	else
+		aimLastCmd, aimLastErr, aimLastPart = nil, nil, nil
 	end
 	if GS.trigger and mouse1click and now - lastShot > 0.12 then
-		local ray = cam:ViewportPointToRay(mouse.X, mouse.Y)
+		local ray = cam:ViewportPointToRay(centre.X, centre.Y)
 		local hit = Workspace:Raycast(ray.Origin, ray.Direction * 1500, rayParams)
-		if hit and isEnemyRig(rigOf(hit.Instance)) then
+		local rig = hit and rigOf(hit.Instance)
+		if rig and (GS.aimTeamCheck and isEnemyRig(rig) or (not GS.aimTeamCheck and aimTarget(rig))) then
 			lastShot = now
 			task.delay(GS.triggerDelay, function() pcall(mouse1click) end)
 		end
@@ -3120,7 +3149,8 @@ local function buildCombat(cols)
 	SliderRow(am, 3, false, { "Field of View (px)", 30, 500, GS.aimFov, "", 0 }, GS.aimFov, function(v) GS.aimFov = v end)
 	SliderRow(am, 4, false, { "Strength (1 = snap)", 0.05, 1, GS.aimSmooth, "", 2 }, GS.aimSmooth, function(v) GS.aimSmooth = v end)
 	ToggleRow(am, 5, false, "Visible Only", "Skip enemies behind walls", GS.aimVisible, function(v) GS.aimVisible = v end)
-	ToggleRow(am, 6, false, "Show Field of View", "Draw the circle around your cursor", GS.aimCircle, function(v) GS.aimCircle = v end)
+	ToggleRow(am, 6, false, "Show Field of View", "Draw the circle around the crosshair", GS.aimCircle, function(v) GS.aimCircle = v end)
+	ToggleRow(am, 7, false, "Team Check", "Only enemies (off: anyone but you); also used by the triggerbot", GS.aimTeamCheck, function(v) GS.aimTeamCheck = v end)
 
 	local tb = Card(cols[1], "Triggerbot", 2)
 	ToggleRow(tb, 1, true, "Triggerbot", "Fires when your crosshair is on an enemy", GS.trigger, GF.setTrigger)
