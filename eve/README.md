@@ -19,10 +19,10 @@ A port of the original ESP Suite script onto the Garden of Eden UI. World, Misc 
 
 Tabs:
 
-- **Visuals** – Player ESP (on/off, teammates, through walls, tactical pulse, highlight count), Overhead Tag (name, team, distance, health), Range & Style, Throwables (grenades, grenade paths, molotov fire).
-- **Combat** – Aim Assist (hold right mouse; aim point, field of view, strength, visible only, FOV circle), Triggerbot, Weapon (recoil and spread sliders, no suppression, bullet path, hitmarker from the game's own hit sound, no hooks, crosshair), Movement (infinite stamina).
+- **Visuals** – Player ESP (on/off, teammates, through walls, visible-colour check with a choice of colour, tactical pulse, highlight count), Overhead Tag (name, team, distance, health, weapon), Range & Style, Throwables (grenades, grenade paths, molotov fire), Screen (snaplines, off-screen arrows), Scope Reticle (swap your sight's reticle for any of the game's 30 reticles or any image id, and recolour it; only you see it).
+- **Combat** – Aim Assist, Triggerbot, Zoom (hold a key, 1.5–8x), Weapon (recoil and spread sliders, no suppression, bullet path, crosshair), Hitmarker (Call of Duty style, white for a hit and red for a kill, with a hit tick; only counts your own hits on living enemies), Movement (infinite stamina).
 - **World** – Lighting (fullbright, no weather, time of day, fog), Battlefield Effects (smoke opacity, no flashbang, every tracer, tracer size, IR lasers & lights without night vision), Sound rings.
-- **Misc** – Keybinds, Session (anti-AFK, ping warning and readout), Server (rejoin, server hop), Settings (save / load; saved settings load on start).
+- **Misc** – Keybinds, Session (anti-AFK, ping warning and readout, session stats: kills / hits / headshots), Server (rejoin, server hop), Settings (save / load, auto-save on every change; saved settings load on start).
 
 The game-setting features (Combat, smoke, tracers, paths, weather) change Deadline's own settings table (`ReplicatedStorage.module.shared_state`) on your side; the client reads those values each time it uses them. The server can push new values, so Eve puts its own back every half second, and restores the game's values when you turn a feature off or close Eve.
 

@@ -850,6 +850,8 @@ local PRESET_ORDER = { "Default", "Neon Cyber", "High Contrast", "Stealth" }
 local FULLBRIGHT_ORIG                        -- Lighting.Ambient before fullbright (kept here, not on Lighting)
 CFG = {
 	ToggleKey     = Enum.KeyCode.X,
+	VisibleCheck  = false,                       -- enemies you can see right now get ColorVisible
+	ColorVisible  = Color3.fromRGB(70, 255, 120),
 	MenuKey       = Enum.KeyCode.RightShift,
 	ActionName    = "ToggleESP",
 	MenuAction    = "ToggleESPMenu",
@@ -1342,6 +1344,28 @@ local function computeFillColor(model, isDead)
 	return isTeammate and CFG.ColorTeammate or CFG.ColorEnemy
 end
 
+-- ESP: can you see this rig right now? A ray from the camera to the head (or root), ignoring the effects
+-- folder, your own rigs and your character. Run 8 times a second per player, not every frame.
+local visParams = RaycastParams.new()
+visParams.FilterType = Enum.RaycastFilterType.Exclude
+local visFilterAt = 0
+local function rigVisible(model, camPos, now)
+	if now - visFilterAt > 1 then
+		visFilterAt = now
+		local list = {}
+		local ign = Workspace:FindFirstChild("ignore")
+		if ign then list[#list + 1] = ign end
+		local chars = Workspace:FindFirstChild("characters")
+		if chars then for _, m in ipairs(chars:GetChildren()) do if isMyModel(m) then list[#list + 1] = m end end end
+		if LP.Character then list[#list + 1] = LP.Character end
+		visParams.FilterDescendantsInstances = list
+	end
+	local part = model:FindFirstChild("head") or getModelRoot(model)
+	if not part then return false end
+	local hit = Workspace:Raycast(camPos, part.Position - camPos, visParams)
+	return hit == nil or hit.Instance:IsDescendantOf(model)
+end
+
 -- ESP: the tag is drawn when any of its parts is on
 local function tagsWanted()
 	return CFG.ShowNames or CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowHealth or CFG.ShowWeapon
@@ -1643,6 +1667,19 @@ local function espStep(dt)
 				local outline = 1 - ((1 - CFG.StrokeAlpha) * visibility)
 				if entry.lastFill ~= fill then entry.hl.FillTransparency = fill; entry.lastFill = fill end
 				if entry.lastOutline ~= outline then entry.hl.OutlineTransparency = outline; entry.lastOutline = outline end
+				if CFG.VisibleCheck then
+					if now >= (entry.nextVis or 0) then
+						entry.nextVis = now + 0.12
+						local isTeammate = getTeamRelation(model)
+						local vis = (not isTeammate) and rigVisible(model, camPos, now)
+						entry.visible = vis
+						local col = vis and CFG.ColorVisible or computeFillColor(model, false)
+						if entry.lastColor ~= col then entry.hl.FillColor = col; entry.lastColor = col end
+					end
+				elseif entry.lastColor ~= nil then
+					entry.lastColor, entry.visible = nil, nil
+					entry.hl.FillColor = computeFillColor(model, false)
+				end
 				if entry.tag then
 					local on = tagsWanted() and (visibility > 0.15)
 					if entry.tag.Enabled ~= on then entry.tag.Enabled = on end
@@ -1842,6 +1879,9 @@ end)
 CFG.PresetOrder = PRESET_ORDER
 E.isEnabled = function() return enabled end
 E.count = countActive
+E.entries = function() return active end          -- model -> ESP entry (entry.visible when the visible check is on)
+E.setVisibleCheck = function(on) CFG.VisibleCheck = on end
+E.setVisibleColor = function(c) CFG.ColorVisible = c end
 E.setEnabled = setEnabled
 E.pulse = triggerTacticalPulse
 E.setTagPart = function(key, state)      -- ShowNames / ShowTeamLabel / ShowDistance / ShowHealth / ShowWeapon
@@ -2331,43 +2371,58 @@ GF.setTrigger = function(on)
 end
 
 -- hitmarker ------------------------------------------------------------------------------------------------
--- Passive: no hooks, nothing in the game is changed. When one of YOUR bullets hits a player, the game's
--- caster plays its own hit sound (particle_effect_emitter.emit_player): an Attachment in Workspace.Terrain
--- holding a "hitSound" whose SoundId is one of game_sounds.body_hits / head_hits. Other players' bullets
--- never make that sound on your side. Eve just notices that sound: the marker is yellow when the hit is at
--- the nearest rig's head, and red if that rig dies or is removed within a second and a half.
-GS.hitmarker = true
+-- Passive: no hooks. When a bullet hits a player the game plays its own hit sound (particle_effect_emitter
+-- .emit_player): an Attachment in Workspace.Terrain holding a "hitSound" with a body_hits / head_hits id.
+-- That sound also plays when ANY bullet hits a ragdoll and for other players' melee shoves, which is what
+-- made the old marker go off at random. So a hit only counts when
+--   * you fired in the last second (bullets take time to arrive), and
+--   * the hit point is on a living enemy rig in workspace.characters (not a ragdoll, teammate or you).
+-- The marker is Call of Duty style: four short strokes around the crosshair with a gap; white for a hit,
+-- red for a kill (the rig you hit dies or is removed within 1.5 s).
+GS.hitmarker, GS.hitSound, GS.stats = true, true, false
 local hmGui = Instance.new("ScreenGui")
 hmGui.Name, hmGui.IgnoreGuiInset, hmGui.ResetOnSpawn, hmGui.DisplayOrder = randomName(), true, false, 998
 hmGui.Parent = HUI
 local hmBox = Instance.new("Frame")
-hmBox.AnchorPoint, hmBox.Position, hmBox.Size, hmBox.BackgroundTransparency = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(32, 32), 1
+hmBox.AnchorPoint, hmBox.Position, hmBox.Size, hmBox.BackgroundTransparency = Vector2.new(0.5, 0.5), UDim2.fromScale(0.5, 0.5), UDim2.fromOffset(44, 44), 1
 hmBox.Parent = hmGui
 local hmScale = Instance.new("UIScale"); hmScale.Parent = hmBox
+local hmGroup = Instance.new("CanvasGroup")
+hmGroup.Size, hmGroup.BackgroundTransparency, hmGroup.GroupTransparency = UDim2.fromScale(1, 1), 1, 1
+hmGroup.Parent = hmBox
 local hmLines = {}
 for _, deg in ipairs({ 45, 135, 225, 315 }) do
 	local rad = math.rad(deg)
-	local line = Instance.new("Frame")
-	line.Size, line.AnchorPoint = UDim2.fromOffset(10, 2), Vector2.new(0.5, 0.5)
-	line.Position = UDim2.new(0.5, math.cos(rad) * 8, 0.5, math.sin(rad) * 8)
-	line.Rotation, line.BorderSizePixel, line.BackgroundTransparency = deg, 0, 1
-	line.Parent = hmBox
+	local line = Instance.new("Frame")                -- a stroke along the diagonal, starting 7 px out from the centre
+	line.AnchorPoint, line.Size = Vector2.new(0.5, 0.5), UDim2.fromOffset(11, 2)
+	line.Position = UDim2.new(0.5, math.cos(rad) * 12.5, 0.5, math.sin(rad) * 12.5)
+	line.Rotation, line.BorderSizePixel, line.BackgroundColor3 = deg, 0, Color3.new(1, 1, 1)
+	local st = Instance.new("UIStroke"); st.Color, st.Thickness, st.Transparency = Color3.new(0, 0, 0), 1, 0.55; st.Parent = line
+	line.Parent = hmGroup
 	hmLines[#hmLines + 1] = line
 end
+local hmSound = Instance.new("Sound")                -- a short tick, made from the game's own head-hit sound
+hmSound.SoundId, hmSound.Volume, hmSound.PlaybackSpeed = "rbxassetid://3689682801", 0.45, 1.6
+hmSound.Parent = hmGui
 local hmTweens = {}
-local function showMarker(kind)                 -- "body" / "head" / "kill"
-	local color = kind == "kill" and Color3.fromRGB(255, 65, 65) or kind == "head" and Color3.fromRGB(255, 215, 80) or Color3.new(1, 1, 1)
-	hmScale.Scale = kind == "kill" and 1.4 or 1.15
-	TweenService:Create(hmScale, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
-	for i, line in ipairs(hmLines) do
-		if hmTweens[i] then hmTweens[i]:Cancel() end
-		line.BackgroundColor3, line.BackgroundTransparency = color, 0
-		hmTweens[i] = TweenService:Create(line, TweenInfo.new(kind == "kill" and 0.5 or 0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { BackgroundTransparency = 1 })
-		hmTweens[i]:Play()
+local function showMarker(kind)                       -- "hit" / "kill"
+	local kill = kind == "kill"
+	for _, line in ipairs(hmLines) do line.BackgroundColor3 = kill and Color3.fromRGB(255, 45, 45) or Color3.new(1, 1, 1) end
+	for _, t in ipairs(hmTweens) do t:Cancel() end
+	table.clear(hmTweens)
+	hmScale.Scale = kill and 1.45 or 1.25
+	hmGroup.GroupTransparency = 0
+	hmTweens[1] = TweenService:Create(hmScale, TweenInfo.new(0.09, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 })
+	hmTweens[2] = TweenService:Create(hmGroup, TweenInfo.new(kill and 0.45 or 0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In, 0, false, kill and 0.25 or 0.12), { GroupTransparency = 1 })
+	for _, t in ipairs(hmTweens) do t:Play() end
+	if GS.hitSound then
+		hmSound.PlaybackSpeed = kill and 1.15 or 1.6
+		hmSound.TimePosition = 0
+		hmSound:Play()
 	end
 end
+GF.stats = { hits = 0, heads = 0, kills = 0 }
 local hmPending = setmetatable({}, { __mode = "k" })   -- rig -> time its kill window ends
--- the game's player-hit sounds (fallback: the ids from the dump)
 local HIT_IDS = {}
 do
 	local ok, gs = pcall(function() return require(ReplicatedStorage.module.data.sound.game_sounds) end)
@@ -2379,33 +2434,44 @@ do
 		for _, n in ipairs({ 3689669503, 3689669828, 3689670131, 3689682801, 3689683132 }) do HIT_IDS["rbxassetid://" .. n] = true end
 	end
 end
+local lastFire = -10                                  -- when you last had the fire button down
+local fireConn = RunService.Heartbeat:Connect(function()
+	if UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then lastFire = os.clock() end
+end)
+local HIT_PARTS = { "head", "torso", "hitbox", "humanoid_root_part", "left_arm_vis", "right_arm_vis", "left_leg_vis", "right_leg_vis" }
 local hmLastAt = 0
 local function onHitSound(snd)
 	if not GS.hitmarker or not HIT_IDS[snd.SoundId] then return end
 	local att = snd.Parent
 	if not (att and att:IsA("Attachment")) then return end
 	local now = os.clock()
-	if now - hmLastAt < 0.05 then return end          -- a shotgun blast is one marker
-	hmLastAt = now
-	-- which rig was hit: the one whose body is nearest the hit point
+	if now - lastFire > 1 then return end                -- not your shot
+	-- the living enemy rig the hit point is on: within 1.5 studs of one of its body parts
 	local pos = att.WorldPosition
 	local chars = Workspace:FindFirstChild("characters")
-	local rig, bestD, nearHead = nil, 6, false
-	if chars then
-		for _, m in ipairs(chars:GetChildren()) do
-			if not E.isMine(m) then
-				local root = m:FindFirstChild("humanoid_root_part")
-				local d = root and (root.Position - pos).Magnitude
-				if d and d < bestD then
-					rig, bestD = m, d
-					local head = m:FindFirstChild("head")
-					nearHead = head ~= nil and (head.Position - pos).Magnitude < 1.1
+	if not chars then return end
+	local rig, bestD, onHead = nil, 1.5, false
+	for _, m in ipairs(chars:GetChildren()) do
+		if isEnemyRig(m) then
+			for _, pn in ipairs(HIT_PARTS) do
+				local part = m:FindFirstChild(pn)
+				if part and part:IsA("BasePart") then
+					local lp = part.CFrame:PointToObjectSpace(pos)
+					local half = part.Size / 2
+					local out = Vector3.new(math.max(math.abs(lp.X) - half.X, 0), math.max(math.abs(lp.Y) - half.Y, 0), math.max(math.abs(lp.Z) - half.Z, 0))
+					local d = out.Magnitude
+					if d < bestD then rig, bestD, onHead = m, d, pn == "head" end
 				end
 			end
 		end
 	end
-	showMarker(nearHead and "head" or "body")
-	if rig then hmPending[rig] = now + 1.5 end
+	if not rig then return end                          -- a ragdoll, a teammate, or not a player at all
+	if now - hmLastAt < 0.05 and not onHead then return end   -- a shotgun blast is one marker
+	hmLastAt = now
+	GF.stats.hits += 1
+	if onHead then GF.stats.heads += 1 end
+	showMarker("hit")
+	hmPending[rig] = now + 1.5
 end
 local hitSoundConn
 GF.setHitmarker = function(on)
@@ -2426,14 +2492,254 @@ local hmConn = RunService.Heartbeat:Connect(function()
 	local chars = Workspace:FindFirstChild("characters")
 	local now = os.clock()
 	for rig, untilT in pairs(hmPending) do
-		if not rig.Parent or rig.Parent ~= chars or not E.alive(rig) then
+		if not rig.Parent or rig.Parent ~= chars then
 			hmPending[rig] = nil
+			GF.stats.kills += 1
 			showMarker("kill")
 		elseif now > untilT then
 			hmPending[rig] = nil
 		end
 	end
 end)
+-- session stats: a small line under the crosshair area
+local statsLbl = Instance.new("TextLabel")
+statsLbl.AnchorPoint, statsLbl.Position, statsLbl.Size = Vector2.new(1, 1), UDim2.new(1, -18, 1, -18), UDim2.fromOffset(260, 20)
+statsLbl.BackgroundTransparency, statsLbl.Font, statsLbl.TextSize = 1, Enum.Font.GothamMedium, 13
+statsLbl.TextColor3, statsLbl.TextStrokeTransparency, statsLbl.TextXAlignment = Color3.fromRGB(235, 235, 240), 0.5, Enum.TextXAlignment.Right
+statsLbl.Visible = false
+statsLbl.Parent = hmGui
+local statsConn = RunService.Heartbeat:Connect(function()
+	statsLbl.Visible = GS.stats
+	if GS.stats then
+		local s = GF.stats
+		statsLbl.Text = ("Kills %d   Hits %d   Headshots %d"):format(s.kills, s.hits, s.heads)
+	end
+end)
+GF.setStats = function(on) GS.stats = on end
+GF.resetStats = function() GF.stats.hits, GF.stats.heads, GF.stats.kills = 0, 0, 0 end
+
+-- zoom ------------------------------------------------------------------------------------------------------
+-- Hold the zoom key to narrow the camera's field of view. The game sets the FOV itself every frame it aims
+-- or moves the camera, so this runs after the camera update (render step priority Last + 5) and works from
+-- whatever FOV the game set that frame; nothing is changed once the key is let go.
+GS.zoom, GS.zoomAmount, GS.zoomKey = false, 3, "CapsLock"
+local zoomBind = "eve" .. randomName()
+local zoomCur, zoomBase, zoomSet = 1, nil, nil
+RunService:BindToRenderStep(zoomBind, Enum.RenderPriority.Last.Value + 5, function(dt)
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	local key = Enum.KeyCode[GS.zoomKey] or Enum.KeyCode.CapsLock
+	local want = (GS.zoom and UIS:IsKeyDown(key) and not UIS:GetFocusedTextBox()) and GS.zoomAmount or 1
+	zoomCur = zoomCur + (want - zoomCur) * math.clamp(dt * 14, 0, 1)
+	local f = cam.FieldOfView
+	if zoomSet and math.abs(f - zoomSet) < 0.01 then f = zoomBase else zoomBase = f end
+	if zoomCur > 1.005 then
+		zoomSet = math.clamp(zoomBase / zoomCur, 1, 120)
+		cam.FieldOfView = zoomSet
+	elseif zoomSet then
+		cam.FieldOfView = zoomBase
+		zoomSet = nil
+	end
+end)
+GF.setZoom = function(on) GS.zoom = on end
+
+-- snaplines and off-screen arrows -------------------------------------------------------------------------
+-- Drawn for every enemy the ESP is tracking: a line from the bottom of the screen to them, and an arrow at
+-- the edge of the screen for enemies behind you or out of view. Visible enemies use the visible colour.
+GS.snaplines, GS.arrows = false, false
+local snapGui = Instance.new("ScreenGui")
+snapGui.Name, snapGui.IgnoreGuiInset, snapGui.ResetOnSpawn, snapGui.DisplayOrder = randomName(), true, false, 990
+snapGui.Parent = HUI
+local snapPool, arrowPool = {}, {}
+local function poolItem(pool, i, make)
+	local o = pool[i]
+	if not o then o = make(); pool[i] = o end
+	return o
+end
+local function makeLine()
+	local f = Instance.new("Frame")
+	f.AnchorPoint, f.BorderSizePixel, f.BackgroundTransparency = Vector2.new(0.5, 0.5), 0, 0.25
+	f.Parent = snapGui
+	return f
+end
+local function makeArrow()
+	local t = Instance.new("TextLabel")
+	t.AnchorPoint, t.Size, t.BackgroundTransparency = Vector2.new(0.5, 0.5), UDim2.fromOffset(22, 22), 1
+	t.Font, t.TextSize, t.Text, t.TextStrokeTransparency = Enum.Font.GothamBold, 20, "▲", 0.4
+	t.Parent = snapGui
+	return t
+end
+local snapConn = RunService.RenderStepped:Connect(function()
+	local nl, na = 0, 0
+	if GS.snaplines or GS.arrows then
+		local cam = Workspace.CurrentCamera
+		local cfg = E.cfg()
+		local vp = cam.ViewportSize
+		local from, centre = Vector2.new(vp.X / 2, vp.Y - 4), vp / 2
+		for model, entry in pairs(E.entries()) do
+			local root = model.Parent and (model:FindFirstChild("humanoid_root_part") or model:FindFirstChild("torso"))
+			if root and isEnemyRig(model) then
+				local col = entry.visible and cfg.ColorVisible or cfg.ColorEnemy
+				local sp, onScreen = cam:WorldToViewportPoint(root.Position)
+				if onScreen and GS.snaplines then
+					nl += 1
+					local to = Vector2.new(sp.X, sp.Y)
+					local d = to - from
+					local line = poolItem(snapPool, nl, makeLine)
+					line.Position = UDim2.fromOffset((from.X + to.X) / 2, (from.Y + to.Y) / 2)
+					line.Size = UDim2.fromOffset(d.Magnitude, 1.5)
+					line.Rotation = math.deg(math.atan2(d.Y, d.X))
+					line.BackgroundColor3 = col
+					line.Visible = true
+				elseif not onScreen and GS.arrows then
+					na += 1
+					local dir = Vector2.new(sp.X, sp.Y) - centre
+					if sp.Z < 0 then dir = -dir end                -- behind you: the projection is mirrored
+					if dir.Magnitude < 1 then dir = Vector2.new(0, -1) end
+					dir = dir.Unit
+					local r = math.min(vp.X, vp.Y) * 0.32
+					local a = poolItem(arrowPool, na, makeArrow)
+					a.Position = UDim2.fromOffset(centre.X + dir.X * r, centre.Y + dir.Y * r)
+					a.Rotation = math.deg(math.atan2(dir.Y, dir.X)) + 90
+					a.TextColor3 = col
+					a.Visible = true
+				end
+			end
+		end
+	end
+	for i = nl + 1, #snapPool do snapPool[i].Visible = false end
+	for i = na + 1, #arrowPool do arrowPool[i].Visible = false end
+end)
+GF.setSnaplines = function(on) GS.snaplines = on end
+GF.setArrows = function(on) GS.arrows = on end
+
+-- scope reticle ---------------------------------------------------------------------------------------------
+-- Every optic draws its reticle as an image inside the sight model: glass.display.reticle_frame.reticle
+-- (an ImageLabel, sometimes with ImageLabels inside it). On your own viewmodel (workspace.ignore.effects),
+-- Eve swaps that image and/or its colour; only your screen changes. The presets are every reticle the
+-- game's optics offer (from their attributes modules); "Custom" takes any image id.
+GS.reticleOn, GS.reticlePreset, GS.reticleCustom, GS.reticleColor = false, "Original", "", "Original"
+GF.RETICLES = { { "Original", "" } }
+for _, r in ipairs({
+	{ "Holotec Vudu 1 6X24 #1", "rbxassetid://15244195330" },
+	{ "Holotec Vudu 1 6X24 #2", "rbxassetid://15244195101" },
+	{ "Holotec Vudu 1 6X24 #3", "rbxassetid://15244194772" },
+	{ "Alistair Ar332 Prism 3X Si #2", "rbxassetid://102134819025409" },
+	{ "Holotec Exps3 Holo Sight #1", "rbxassetid://15235559785" },
+	{ "Holotec Exps3 Holo Sight #3", "rbxassetid://15235559480" },
+	{ "Holotec Exps3 Holo Sight #2", "rbxassetid://15235559615" },
+	{ "Holotec Exps3 Holo Sight #4", "rbxassetid://113892768825769" },
+	{ "Strauss Deltapoint Pro Sig #1", "rbxassetid://12835584085" },
+	{ "Strauss Deltapoint Pro Sig #2", "rbxassetid://12836624487" },
+	{ "Virticon Drd Dr06 Type2 Ad #1", "rbxassetid://13930033820" },
+	{ "Swampfox Kingslayer Micro  #1", "rbxassetid://15277709981" },
+	{ "Swampfox Kingslayer Micro  #2", "rbxassetid://15277710193" },
+	{ "Holostar Hx508T Rd X2 Refl #1", "rbxassetid://111613378746344" },
+	{ "Holostar Hx508T Rd X2 Refl #2", "rbxassetid://112626385600799" },
+	{ "Holostar Hx508T Rd X2 Refl #3", "rbxassetid://98312867333427" },
+	{ "Virticon Arcs Ta01 4X Scop #1", "rbxassetid://16315104247" },
+	{ "Virticon Arcs Ta01 4X Scop #2", "rbxassetid://16314665551" },
+	{ "Virticon Arcs Ta31 Comspec #1", "rbxassetid://84374747606005" },
+	{ "Virticon Arcs Ta31 Comspec #2", "rbxassetid://136039185621066" },
+	{ "Virticon Arcs Ta31 Comspec #3", "rbxassetid://105934343031255" },
+	{ "Gunther Mrs Red Dot Sight #1", "rbxassetid://13930275757" },
+	{ "Gunther Mrs Red Dot Sight #3", "rbxassetid://13930275466" },
+	{ "Gunther Mrs Red Dot Sight #2", "rbxassetid://13930275600" },
+	{ "Gunther Mrs Red Dot Sight #4", "rbxassetid://13930275294" },
+	{ "Pilad P1X42 #1", "rbxassetid://15276615430" },
+	{ "Pilad P1X42 #2", "rbxassetid://15276615179" },
+	{ "Pilad P1X42 #3", "rbxassetid://15276614922" },
+	{ "Cosmotac Mark 3 Tactical G #1", "rbxassetid://15276840620" },
+	{ "Cosmotac Mark 3 Tactical G #2", "rbxassetid://15276841580" },
+}) do GF.RETICLES[#GF.RETICLES + 1] = r end
+GF.RETICLES[#GF.RETICLES + 1] = { "Custom", "" }
+GF.RETICLE_COLOURS = {
+	{ "Original" }, { "Red", Color3.fromRGB(255, 45, 45) }, { "Green", Color3.fromRGB(60, 255, 100) },
+	{ "Cyan", Color3.fromRGB(60, 230, 255) }, { "White", Color3.new(1, 1, 1) }, { "Yellow", Color3.fromRGB(255, 230, 60) },
+	{ "Magenta", Color3.fromRGB(255, 70, 230) }, { "Orange", Color3.fromRGB(255, 150, 40) },
+}
+local retOriginal = setmetatable({}, { __mode = "k" })   -- ImageLabel -> { Image, ImageColor3 }
+local function reticleImage()
+	if GS.reticlePreset == "Custom" then
+		local id = tostring(GS.reticleCustom or ""):match("%d+")
+		return id and ("rbxassetid://" .. id) or nil
+	end
+	for _, r in ipairs(GF.RETICLES) do if r[1] == GS.reticlePreset and r[2] ~= "" then return r[2] end end
+	return nil
+end
+local function reticleColour()
+	for _, c in ipairs(GF.RETICLE_COLOURS) do if c[1] == GS.reticleColor then return c[2] end end
+	return nil
+end
+local function reticleTargets()
+	local out = {}
+	local ign = Workspace:FindFirstChild("ignore")
+	local fx = ign and ign:FindFirstChild("effects")
+	local cam = Workspace.CurrentCamera
+	if not (fx and cam) then return out end
+	for _, m in ipairs(fx:GetChildren()) do
+		local rec = m:IsA("Model") and m:FindFirstChild("receiver")
+		if rec and rec:IsA("BasePart") and (rec.Position - cam.CFrame.Position).Magnitude < 25 then   -- your viewmodel
+			for _, d in ipairs(m:GetDescendants()) do
+				if d.Name == "reticle_frame" then
+					local ret = d:FindFirstChild("reticle")
+					if ret then
+						if ret:IsA("ImageLabel") then out[#out + 1] = ret end
+						for _, x in ipairs(ret:GetDescendants()) do if x:IsA("ImageLabel") then out[#out + 1] = x end end
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+local function applyReticle()
+	local img, col = reticleImage(), reticleColour()
+	for _, lbl in ipairs(reticleTargets()) do
+		local o = retOriginal[lbl]
+		if not o then o = { lbl.Image, lbl.ImageColor3 }; retOriginal[lbl] = o end
+		local wantImg = (GS.reticleOn and img and (lbl.Image ~= "" or o[1] ~= "")) and img or o[1]
+		local wantCol = (GS.reticleOn and col) or o[2]
+		if lbl.Image ~= wantImg then lbl.Image = wantImg end
+		if lbl.ImageColor3 ~= wantCol then lbl.ImageColor3 = wantCol end
+	end
+end
+GF.setReticle = function(on) GS.reticleOn = on; pcall(applyReticle) end
+GF.setReticlePreset = function(v) GS.reticlePreset = v; pcall(applyReticle) end
+GF.setReticleCustom = function(v) GS.reticleCustom = v; pcall(applyReticle) end
+GF.setReticleColor = function(v) GS.reticleColor = v; pcall(applyReticle) end
+task.spawn(function()                                 -- new viewmodels (a gun switch, a respawn) get it too
+	while hmGui.Parent do
+		task.wait(0.4)
+		if GS.reticleOn or next(retOriginal) then pcall(applyReticle) end
+	end
+end)
+
+-- visible colour (the ESP engine does the check; the colour is picked by name so it can be saved)
+GS.visibleColor = "Green"
+GF.VISIBLE_COLOURS = {
+	{ "Green", Color3.fromRGB(70, 255, 120) }, { "Yellow", Color3.fromRGB(255, 225, 60) }, { "Cyan", Color3.fromRGB(60, 230, 255) },
+	{ "White", Color3.new(1, 1, 1) }, { "Orange", Color3.fromRGB(255, 150, 40) }, { "Magenta", Color3.fromRGB(255, 70, 230) },
+}
+GF.setVisibleColor = function(name)
+	GS.visibleColor = name
+	for _, c in ipairs(GF.VISIBLE_COLOURS) do if c[1] == name then E.setVisibleColor(c[2]) end end
+end
+
+-- settings auto-save: any change is saved 2 s later
+GS.autoSave = true
+local dirty = false
+GF.markDirty = function() dirty = true end
+task.spawn(function()
+	while hmGui.Parent do
+		task.wait(2)
+		if dirty and GS.autoSave and GF.saveConfig then
+			dirty = false
+			pcall(GF.saveConfig)
+		end
+	end
+end)
+
 -- when Roblox shows a disconnect/kick, write what Eve had on at that moment to the session log
 do
 	local GuiService = ref(game:GetService("GuiService"))
@@ -2446,9 +2752,13 @@ do
 	root:add(c)
 end
 root:add(function()
-	hmConn:Disconnect()
+	hmConn:Disconnect(); fireConn:Disconnect(); statsConn:Disconnect(); snapConn:Disconnect()
+	pcall(function() RunService:UnbindFromRenderStep(zoomBind) end)
+	if zoomSet and Workspace.CurrentCamera then Workspace.CurrentCamera.FieldOfView = zoomBase end
+	GS.reticleOn = false
+	pcall(applyReticle)                                -- puts every reticle back
 	if hitSoundConn then hitSoundConn:Disconnect() end
-	hmGui:Destroy()
+	hmGui:Destroy(); snapGui:Destroy()
 end)
 
 -- server -------------------------------------------------------------------------------------------------
@@ -2474,10 +2784,12 @@ local SETTERS = {
 	grenadeEsp = GF.setGrenadeEsp, molotovEsp = GF.setMolotovEsp, smokeOpacity = GF.setSmokeOpacity, noFlash = GF.setNoFlash, seeIR = GF.setSeeIR,
 	antiAfk = GF.setAntiAfk, pingWarn = GF.setPingWarn, allTracers = GF.setAllTracers, tracerSize = GF.setTracerSize,
 	bulletPath = GF.setBulletPath, grenadePath = GF.setGrenadePath, noWeather = GF.setNoWeather,
-	aim = GF.setAim, trigger = GF.setTrigger, crosshair = GF.setCrosshair, hitmarker = GF.setHitmarker,
+	aim = GF.setAim, trigger = GF.setTrigger, crosshair = GF.setCrosshair, hitmarker = GF.setHitmarker, zoom = GF.setZoom, snaplines = GF.setSnaplines, arrows = GF.setArrows,
+	reticleOn = GF.setReticle, reticlePreset = GF.setReticlePreset, reticleCustom = GF.setReticleCustom,
+	reticleColor = GF.setReticleColor, visibleColor = GF.setVisibleColor, stats = GF.setStats,
 }
 local ESP_TAG = { "ShowNames", "ShowTeamLabel", "ShowDistance", "ShowHealth", "ShowWeapon" }
-local ESP_FILTER = { "ShowTeammates", "ThroughWalls", "DistanceFilter" }
+local ESP_FILTER = { "ShowTeammates", "ThroughWalls", "DistanceFilter", "VisibleCheck" }
 local ESP_PLAIN = { "RangeFade", "FillAlpha", "StrokeAlpha", "SoundVizMaxDist" }
 GF.saveConfig = function()
 	local cfg = E.cfg()
@@ -2597,6 +2909,7 @@ local function ToggleRow(card, order, first, label, desc, value, onChange, key)
 		TextTruncate = Enum.TextTruncate.AtEnd, Parent = r })
 	local tg = Toggle(r, value, function(v, ...)
 		elog("toggle", label, v and "ON" or "off")
+		if GF.markDirty then GF.markDirty() end
 		return onChange(v, ...)
 	end)
 	if key then TOGGLES[key] = tg end
@@ -2609,7 +2922,10 @@ local function DropRow(card, order, first, label, options, current, onPick, widt
 	width = width or 210
 	local r = Row(card, 57, order, first)
 	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Size = UDim2.new(1, -(width + 15), 1, 0), Parent = r })
-	return Dropdown(r, options, table.find(options, current), function(k) onPick(options[k]) end, panelMaid, width)
+	return Dropdown(r, options, table.find(options, current), function(k)
+		if GF.markDirty then GF.markDirty() end
+		onPick(options[k])
+	end, panelMaid, width)
 end
 local function SliderRow(card, order, first, def, value, onChange)
 	local r = Row(card, 64, order, first)
@@ -2620,6 +2936,7 @@ local function SliderRow(card, order, first, def, value, onChange)
 			task.delay(1, function() pending = nil; elog("slider", def[1], "=", def.__last) end)
 		end
 		def.__last = v
+		if GF.markDirty then GF.markDirty() end
 		return onChange(v, ...)
 	end, panelMaid)
 end
@@ -2665,11 +2982,30 @@ local function KeyRow(card, order, first, label, desc, get, set)
 		conn = UIS.InputBegan:Connect(function(i)
 			if i.UserInputType ~= Enum.UserInputType.Keyboard then return end
 			stop()
-			if i.KeyCode ~= Enum.KeyCode.Escape then set(i.KeyCode) end
+			if i.KeyCode ~= Enum.KeyCode.Escape then
+				set(i.KeyCode)
+				if GF.markDirty then GF.markDirty() end
+			end
 			if b.Parent then b.Text = get().Name; tween(bs, 0.2, { Color = C.line2 }) end
 		end)
 	end)
 	panelMaid:add(function() if conn then stop() end end)
+end
+local function InputRow(card, order, first, label, desc, value, placeholder, onDone)
+	local r = Row(card, 52, order, first)
+	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 9), Size = UDim2.new(1, -170, 0, 18), Parent = r })
+	text({ Text = desc, TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(0, 27), Size = UDim2.new(1, -170, 0, 15),
+		TextTruncate = Enum.TextTruncate.AtEnd, Parent = r })
+	local box = new("TextBox", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(160, 34),
+		BackgroundColor3 = C.field, Text = value or "", PlaceholderText = placeholder or "", ClearTextOnFocus = false,
+		TextColor3 = C.ink, PlaceholderColor3 = C.g1, FontFace = F(Enum.FontWeight.Medium), TextSize = 13, Parent = r })
+	corner(box, 8)
+	stroke(box, C.line2)
+	box.FocusLost:Connect(function()
+		if GF.markDirty then GF.markDirty() end
+		onDone(box.Text)
+	end)
+	return box
 end
 local function CfgToggle(card, order, first, label, desc, key)
 	return ToggleRow(card, order, first, label, desc, CFG[key], function(v) E.setFilter(key, v) end)
@@ -2702,7 +3038,11 @@ local function buildVisuals(cols)
 	CfgToggle(vc, 2, false, "Show Teammates", "Also highlight your own team, in blue", "ShowTeammates")
 	CfgToggle(vc, 3, false, "Through Walls", "Off: only highlight what you can see", "ThroughWalls")
 	ButtonRow(vc, 4, { { "Tactical Pulse (" .. CFG.PulseDuration .. "s Scan)", "scan", true, E.pulse } })
-	StatusRow(vc, 5, false, "Highlighted", 0.3, function()
+	ToggleRow(vc, 5, false, "Visible Colour", "Enemies you can see right now change colour", CFG.VisibleCheck, function(v) E.setFilter("VisibleCheck", v) end)
+	local vnames = {}
+	for _, c in ipairs(GF.VISIBLE_COLOURS) do vnames[#vnames + 1] = c[1] end
+	DropRow(vc, 6, false, "Visible Colour", vnames, GS.visibleColor, GF.setVisibleColor, 140)
+	StatusRow(vc, 7, false, "Highlighted", 0.3, function()
 		return E.isEnabled() and (E.count() .. " / " .. CFG.MaxHighlights) or "ESP off"
 	end)
 
@@ -2725,6 +3065,20 @@ local function buildVisuals(cols)
 	ToggleRow(th, 1, true, "Grenades", "Live grenades with their distance, through walls", GS.grenadeEsp, GF.setGrenadeEsp)
 	ToggleRow(th, 2, false, "Grenade Paths", "The game's own flight lines for every grenade, kept 10 s", GS.grenadePath, GF.setGrenadePath)
 	ToggleRow(th, 3, false, "Molotov Fire", "Outline the burning area", GS.molotovEsp, GF.setMolotovEsp)
+
+	local sc = Card(cols[1], "Screen", 3)
+	ToggleRow(sc, 1, true, "Snaplines", "A line from the bottom of the screen to every enemy", GS.snaplines, GF.setSnaplines)
+	ToggleRow(sc, 2, false, "Off-screen Arrows", "Arrows at the screen edge for enemies out of view", GS.arrows, GF.setArrows)
+
+	local rt = Card(cols[2], "Scope Reticle", 3)
+	ToggleRow(rt, 1, true, "Custom Reticle", "Swap your sight's reticle image and colour (only you see it)", GS.reticleOn, GF.setReticle)
+	local rnames = {}
+	for _, r in ipairs(GF.RETICLES) do rnames[#rnames + 1] = r[1] end
+	DropRow(rt, 2, false, "Reticle", rnames, GS.reticlePreset, GF.setReticlePreset, 230)
+	InputRow(rt, 3, false, "Custom Image", "Pick Custom above, then paste any image id", GS.reticleCustom, "rbxassetid / id", GF.setReticleCustom)
+	local cnames = {}
+	for _, c in ipairs(GF.RETICLE_COLOURS) do cnames[#cnames + 1] = c[1] end
+	DropRow(rt, 4, false, "Reticle Colour", cnames, GS.reticleColor, GF.setReticleColor, 140)
 end
 
 -- Combat: aiming and your weapon
@@ -2743,20 +3097,29 @@ local function buildCombat(cols)
 	ToggleRow(tb, 1, true, "Triggerbot", "Fires when your crosshair is on an enemy", GS.trigger, GF.setTrigger)
 	SliderRow(tb, 2, false, { "Delay (s)", 0, 0.3, GS.triggerDelay, "", 2 }, GS.triggerDelay, function(v) GS.triggerDelay = v end)
 
+	local zm = Card(cols[1], "Zoom", 3)
+	ToggleRow(zm, 1, true, "Zoom", "Hold the zoom key to zoom in", GS.zoom, GF.setZoom)
+	SliderRow(zm, 2, false, { "Zoom Amount (x)", 1.5, 8, GS.zoomAmount, "", 1 }, GS.zoomAmount, function(v) GS.zoomAmount = v end)
+	KeyRow(zm, 3, false, "Zoom Key", "Hold to zoom", function() return Enum.KeyCode[GS.zoomKey] or Enum.KeyCode.CapsLock end,
+		function(k) GS.zoomKey = k.Name end)
+
+	local hm = Card(cols[2], "Hitmarker", 3)
+	ToggleRow(hm, 1, true, "Hitmarker", "Call of Duty style: white for a hit, red for a kill; only your own hits", GS.hitmarker, GF.setHitmarker)
+	ToggleRow(hm, 2, false, "Hit Sound", "A short tick with the marker", GS.hitSound, function(v) GS.hitSound = v end)
+
 
 	local wp = Card(cols[2], "Weapon", 1)
 	SliderRow(wp, 1, true, { "Recoil (1 = normal, 0 = none)", 0, 1, GS.recoil, "", 2 }, GS.recoil, GF.setRecoil)
 	SliderRow(wp, 2, false, { "Bullet Spread (1 = normal, 0 = none)", 0, 1, GS.spread, "", 2 }, GS.spread, GF.setSpread)
 	ToggleRow(wp, 3, false, "No Suppression", "No screen shake when bullets fly past you", GS.noSuppression, GF.setNoSuppression)
 	ToggleRow(wp, 4, false, "Bullet Path", "The game's debug lines: barrel direction and the real shot", GS.bulletPath, GF.setBulletPath)
-	ToggleRow(wp, 5, false, "Hitmarker", "A marker when the game reports your hit: yellow for the head, red for a kill", GS.hitmarker, GF.setHitmarker)
-	ToggleRow(wp, 6, false, "Crosshair", "A small cross in the middle of the screen", GS.crosshair, GF.setCrosshair)
+	ToggleRow(wp, 5, false, "Crosshair", "A small cross in the middle of the screen", GS.crosshair, GF.setCrosshair)
 
 	local mv = Card(cols[2], "Movement", 2)
 	ToggleRow(mv, 1, true, "Infinite Stamina", "Running, jumping, leaning, vaulting and holding breath cost nothing", GS.infStamina, GF.setInfStamina)
 	SubLabel(mv, 2, "The server checks movement, so speed, fly and similar aren't offered.")
 	if not GF.available() then
-		SubLabel(wp, 7, "The game's settings module didn't load, so the sliders and switches here have no effect.")
+		SubLabel(wp, 6, "The game's settings module didn't load, so the sliders and switches here have no effect.")
 	end
 end
 
@@ -2797,13 +3160,16 @@ local function buildMisc(cols)
 	ToggleRow(se, 1, true, "Anti-AFK", "Stops the match's 60 s and Roblox's 20 min idle kicks", GS.antiAfk, GF.setAntiAfk)
 	ToggleRow(se, 2, false, "Ping Warning", "Warns above 450 ms (the match kicks at 600 ms)", GS.pingWarn, GF.setPingWarn)
 	StatusRow(se, 3, false, "Ping", 0.5, function() return math.floor(GF.ping() * 1000) .. " ms" end)
+	ToggleRow(se, 4, false, "Session Stats", "Kills, hits and headshots in the corner of the screen", GS.stats, GF.setStats)
+	ButtonRow(se, 5, { { "Reset Stats", "rotate-ccw", false, GF.resetStats } })
 
 	local sv = Card(cols[2], "Server", 1)
 	ButtonRow(sv, 1, { { "Rejoin", "rotate-ccw", false, GF.rejoin }, { "Server Hop", "server", true, GF.serverHop } })
 
 	local cf = Card(cols[2], "Settings", 2)
 	ButtonRow(cf, 1, { { "Save", "save", true, GF.saveConfig }, { "Load", "undo-2", false, function() GF.loadConfig(false) end } })
-	SubLabel(cf, 2, "Saved settings load automatically every time Eve starts.")
+	ToggleRow(cf, 2, false, "Auto-save", "Save every change automatically", GS.autoSave, function(v) GS.autoSave = v end)
+	SubLabel(cf, 3, "Saved settings load automatically every time Eve starts.")
 
 	local tl = Card(cols[2], "Troubleshooting", 3)
 	ButtonRow(tl, 1, { { "Rescan Players", "scan", false, E.rescan } })
@@ -2811,10 +3177,10 @@ end
 
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
-	{ id = "visuals", icon = "scan", name = "Visuals", desc = "Player ESP, overhead tags, range and colours, throwables.", build = buildVisuals },
-	{ id = "combat", icon = "gauge", name = "Combat", desc = "Aim assist, triggerbot, recoil, spread and stamina.", build = buildCombat },
+	{ id = "visuals", icon = "scan", name = "Visuals", desc = "Player ESP, tags, colours, throwables, snaplines and your scope reticle.", build = buildVisuals },
+	{ id = "combat", icon = "gauge", name = "Combat", desc = "Aim assist, triggerbot, zoom, weapon, hitmarker and stamina.", build = buildCombat },
 	{ id = "world", icon = "monitor", name = "World", desc = "Lighting, weather, smoke, flashbangs, tracers and sound.", build = buildWorld },
-	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, anti-AFK, ping, server and saved settings.", build = buildMisc },
+	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, anti-AFK, ping, session stats, server and settings.", build = buildMisc },
 }
 
 local function buildPanel(t)
