@@ -1166,7 +1166,9 @@ local function refreshTeams()
 	table.clear(teamOfUser)
 	if folder then
 		for _, ch in ipairs(folder:GetChildren()) do
-			if ch:IsA("TextChannel") and tonumber(ch.Name) then
+			-- team channels are named by the team id ("360420.81025792006"); other numeric channels (squads)
+			-- would otherwise overwrite a player's team
+			if ch:IsA("TextChannel") and string.match(ch.Name, "^%d+%.%d+$") then
 				for _, src in ipairs(ch:GetChildren()) do
 					if src:IsA("TextSource") then teamOfUser[src.UserId] = ch.Name end
 				end
@@ -1235,6 +1237,36 @@ local function rigWeapon(model)
 	return type(raw) == "string" and prettyWeapon(raw) or nil
 end
 
+-- your team, exactly as the game has it: dl_replicator keeps it in a local (u43, set from the server's
+-- team updates) and every controller's set_tag_visible compares it with the controller's replicated_team
+-- to decide friend or foe. It's one of set_tag_visible's upvalues, read with debug.getupvalues (read only,
+-- nothing is hooked or changed). Re-read once a second, so team switches are picked up.
+local gameTeamCache, gameTeamAt = nil, -10
+local function gameLocalTeam()
+	local now = os.clock()
+	if now - gameTeamAt < 1 then return gameTeamCache end
+	gameTeamAt = now
+	local getups = debug and debug.getupvalues
+	if not getups then return gameTeamCache end
+	for _, t in pairs(rigCtl) do
+		local okF, fn = pcall(function() return t.set_tag_visible end)
+		if okF and type(fn) == "function" then
+			local okU, ups = pcall(getups, fn)
+			if okU and type(ups) == "table" then
+				for _, v in pairs(ups) do
+					if (type(v) == "string" or type(v) == "number") and string.match(tostring(v), "^%d+%.%d+$") then
+						gameTeamCache = tostring(v)
+						return gameTeamCache
+					end
+				end
+			end
+			break
+		end
+	end
+	return gameTeamCache
+end
+E.localTeam = gameLocalTeam
+
 -- true / false, or nil while this rig's side isn't known yet
 -- (the game creates every controller with is_player_friendly = true and only sets the real value later,
 -- so that flag is only trusted when there are no teams at all, e.g. free-for-all modes)
@@ -1247,8 +1279,13 @@ local function memFriendly(model, owner)
 			if fastWorks == nil then fastWorks = true; elog("team lookup: fast path (network handler)") end
 		end
 	end
+	-- the game's own test: your team (u43) == the rig's replicated_team
+	local gt = gameLocalTeam()
+	local rt = t and rawget(t, "replicated_team")
+	if gt and rt ~= nil then return tostring(rt) == gt end
 	local team = rigTeam(model, owner)
-	if team and myTeamId then return team == myTeamId end
+	local mine = gt or myTeamId
+	if team and mine then return team == mine end
 	if t and myTeamId == nil and next(teamOfUser) == nil then
 		local f = rawget(t, "is_player_friendly")
 		if f ~= nil then return f == true end
@@ -2338,12 +2375,38 @@ local function bestTarget(cam, centre)
 	end
 	return best
 end
--- The game turns mouse movement into camera rotation with your sensitivity (and scope sensitivity, and
--- zoom), so one pixel of mouse movement doesn't move the target one pixel on screen. Each frame the aim
--- assist measures how far the target actually moved toward the crosshair for the mouse movement it sent
--- (aimGain: screen pixels per mouse pixel), and divides the next correction by it. It learns your setup in
--- a few frames and then lands on the target instead of overshooting.
-local aimGain, aimSamples, aimLastCmd, aimLastErr, aimLastPart = 3, 0, nil, nil, nil   -- starts cautious; kept between targets
+-- How the game turns the mouse into camera rotation (FirstPersonController.render_stepped):
+--   mouse_delta = GetMouseDelta() * get_sensitivity() * 0.0075      (radians)
+--   rot_x -= mouse_delta.X  (yaw: moving right turns right),  rot_y -= mouse_delta.Y  (moving up looks up)
+-- get_sensitivity() is your look / aim / scope sensitivity setting, scaled by zoom, in the air (x0.7) and
+-- while inspecting (x0.1). Eve reads that value from your controller (read only), works out the angle to
+-- the target and sends exactly the mouse movement that turns that far, times Strength. A turn it already
+-- sent but the camera hasn't applied yet is remembered, so a frame of delay never makes it double up.
+local fpCtl, fpSearchAt = nil, -10
+local function findController()
+	if fpCtl and not rawget(fpCtl, "broken") and rawget(fpCtl, "character") then return fpCtl end
+	fpCtl = nil
+	local now = os.clock()
+	if not getgc or now - fpSearchAt < 2 then return nil end
+	fpSearchAt = now
+	for _, t in ipairs(getgc(true)) do
+		if type(t) == "table" and rawget(t, "springs") ~= nil and rawget(t, "smooth_values") ~= nil and rawget(t, "character") ~= nil then
+			local ok, f = pcall(function() return t.get_sensitivity end)
+			if ok and type(f) == "function" and not rawget(t, "broken") then fpCtl = t; break end
+		end
+	end
+	return fpCtl
+end
+local function radiansPerPixel()
+	local fp = findController()
+	if fp then
+		local ok, sens = pcall(fp.get_sensitivity, fp)
+		if ok and type(sens) == "number" and sens > 0 then return sens * 0.0075, true end
+	end
+	return 0.0075, false                                       -- sensitivity 1 if the controller isn't found
+end
+local function yawPitch(look) return math.atan2(-look.X, -look.Z), math.asin(math.clamp(look.Y, -1, 1)) end
+local aimPendR, aimPendU, aimLastYaw, aimLastPitch = 0, 0, nil, nil   -- turn sent but not applied yet (right / up)
 local filterAt, lastShot = 0, 0
 local aimConn = RunService.RenderStepped:Connect(function()
 	local cam = Workspace.CurrentCamera
@@ -2357,28 +2420,41 @@ local aimConn = RunService.RenderStepped:Connect(function()
 	if not (GS.aim or GS.trigger) then return end
 	local now = os.clock()
 	if now - filterAt > 1 then filterAt = now; rayFilter() end
+	-- how far the camera actually turned since last frame uses up the pending turn
+	local yaw, pitch = yawPitch(cam.CFrame.LookVector)
+	if aimLastYaw then
+		local turnedR = -((yaw - aimLastYaw + math.pi) % (2 * math.pi) - math.pi)
+		local turnedU = pitch - aimLastPitch
+		aimPendR = (aimPendR > 0) and math.max(aimPendR - turnedR, 0) or math.min(aimPendR - turnedR, 0)
+		aimPendU = (aimPendU > 0) and math.max(aimPendU - turnedU, 0) or math.min(aimPendU - turnedU, 0)
+		aimPendR, aimPendU = aimPendR * 0.8, aimPendU * 0.8          -- don't wait on it forever
+	end
+	aimLastYaw, aimLastPitch = yaw, pitch
 	local aiming = GS.aim and mousemoverel and UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
 	local part = aiming and bestTarget(cam, centre) or nil
 	if part then
-		local sp = cam:WorldToViewportPoint(part.Position)
-		local err = Vector2.new(sp.X, sp.Y) - centre
-		if part == aimLastPart and aimLastCmd and aimLastCmd.Magnitude > 2 then
-			local moved = aimLastErr - err                           -- how far the target came toward the crosshair
-			local ratio = moved:Dot(aimLastCmd) / aimLastCmd:Dot(aimLastCmd)
-			if ratio == ratio then aimGain = aimGain * 0.6 + math.clamp(ratio, 0.05, 20) * 0.4; aimSamples += 1 end
+		local d = cam.CFrame:VectorToObjectSpace(part.Position - cam.CFrame.Position)
+		local errR = math.atan2(d.X, -d.Z)                         -- radians to turn right
+		local errU = math.atan2(d.Y, math.sqrt(d.X * d.X + d.Z * d.Z))   -- radians to turn up
+		local effR, effU = errR - aimPendR, errU - aimPendU
+		if math.abs(effR) + math.abs(effU) > 0.0008 then
+			local k = radiansPerPixel()
+			local cmdR, cmdU = effR * GS.aimSmooth, effU * GS.aimSmooth
+			local dx, dy = cmdR / k, -cmdU / k
+			-- the last stretch in whole pixels: with high sensitivity one pixel is a big turn, so a scaled-down
+			-- step would round to nothing and stop short of the head
+			if math.abs(dx) < 0.5 then dx = math.round(effR / k) end
+			if math.abs(dy) < 0.5 then dy = math.round(-effU / k) end
+			local mag = math.sqrt(dx * dx + dy * dy)
+			if mag > 400 then dx, dy = dx / mag * 400, dy / mag * 400; cmdR, cmdU = dx * k, -dy * k end
+			if math.abs(dx) >= 0.5 or math.abs(dy) >= 0.5 then
+				mousemoverel(math.round(dx), math.round(dy))
+				aimPendR += math.round(dx) * k
+				aimPendU += -math.round(dy) * k
+			end
 		end
-		local cmd = err * GS.aimSmooth / aimGain
-		local cap = aimSamples < 3 and 8 or 150                  -- small probing moves until it knows your sensitivity
-		if cmd.Magnitude > cap then cmd = cmd.Unit * cap end
-		if err.Magnitude > 1 then
-			mousemoverel(cmd.X, cmd.Y)
-			aimLastCmd = cmd
-		else
-			aimLastCmd = nil
-		end
-		aimLastErr, aimLastPart = err, part
 	else
-		aimLastCmd, aimLastErr, aimLastPart = nil, nil, nil
+		aimPendR, aimPendU = 0, 0
 	end
 	if GS.trigger and mouse1click and now - lastShot > 0.12 then
 		local ray = cam:ViewportPointToRay(centre.X, centre.Y)
