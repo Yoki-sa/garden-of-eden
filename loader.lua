@@ -34,6 +34,12 @@ local PROJECTS = {
 		gameIds = { 4750561026 },
 		placeIds = { 13687899540, 92518636938049 },
 	},
+	seth = {
+		path = "seth/main.lua",
+		game = "Ghost Driver",
+		gameIds = { 10173311467 },
+		placeIds = { 137228775845999 },
+	},
 }
 
 local function forThisGame()
