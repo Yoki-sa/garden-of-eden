@@ -823,26 +823,18 @@ local PRESETS = {
 	["Default"] = {
 		Enemy    = Color3.fromRGB(255, 65, 65),
 		Teammate = Color3.fromRGB(60, 175, 255),
-		Dead     = Color3.fromRGB(130, 130, 130),
-		Stroke   = Color3.fromRGB(255, 255, 255),
 	},
 	["Neon Cyber"] = {
 		Enemy    = Color3.fromRGB(255, 0, 140),
 		Teammate = Color3.fromRGB(0, 255, 210),
-		Dead     = Color3.fromRGB(110, 95, 140),
-		Stroke   = Color3.fromRGB(255, 255, 255),
 	},
 	["High Contrast"] = {
 		Enemy    = Color3.fromRGB(255, 230, 0),
 		Teammate = Color3.fromRGB(0, 140, 255),
-		Dead     = Color3.fromRGB(160, 160, 160),
-		Stroke   = Color3.fromRGB(0, 0, 0),
 	},
 	["Stealth"] = {
 		Enemy    = Color3.fromRGB(195, 70, 70),
 		Teammate = Color3.fromRGB(75, 120, 170),
-		Dead     = Color3.fromRGB(90, 90, 95),
-		Stroke   = Color3.fromRGB(200, 200, 210),
 	},
 }
 local PRESET_ORDER = { "Default", "Neon Cyber", "High Contrast", "Stealth" }
@@ -857,11 +849,12 @@ CFG = {
 	MenuKey       = Enum.KeyCode.RightShift,
 	ActionName    = "ToggleESP",
 	MenuAction    = "ToggleESPMenu",
-	MaxHighlights = 30,
+	ShowBoxes     = true,
+	ShowSkeletons = true,
+	LineThickness = 1.5,
 
 	ShowEnemies    = true,
 	ShowTeammates  = true,
-	ShowDead       = true,
 	ShowNames      = false,     -- ESP: each part of the overhead tag has its own toggle
 	ShowTeamLabel  = false,
 	ShowDistance   = true,
@@ -874,7 +867,6 @@ CFG = {
 	DistanceFilter = true,
 	RangeFade      = true,
 	MaxDistance    = 500,
-	FillAlpha      = 0.60,
 	StrokeAlpha    = 0.20,
 	FadeInTime     = 0.25,
 	FadeOutTime    = 0.20,
@@ -883,8 +875,6 @@ CFG = {
 	ActivePreset   = "Default",
 	ColorEnemy     = PRESETS["Default"].Enemy,
 	ColorTeammate  = PRESETS["Default"].Teammate,
-	ColorDead      = PRESETS["Default"].Dead,
-	ColorStroke    = PRESETS["Default"].Stroke,
 
 	TimeOverrideEnabled = false,
 	ClockTime           = 14.0,
@@ -894,7 +884,6 @@ CFG = {
 	SoundVizMaxDist     = 250,
 
 	AliveTag = "AliveCharacter",
-	DeadTag  = "DeadRagdoll",
 
 	MiscModules = {
 		{
@@ -913,7 +902,7 @@ CFG = {
 	},
 }
 
-local hlContainer = hidden("Folder")       -- highlights and tags (hidden container, random name)
+local hlContainer = hidden("Folder")       -- its parent says whether Eve is still running
 root:add(hlContainer)
 local vizFolder = hidden("Folder")         -- sound rings: adornments drawn in the world from the hidden container
 root:add(vizFolder)
@@ -921,7 +910,6 @@ root:add(vizFolder)
 local enabled       = false
 local pulseToken    = 0
 local active        = {}
-local deadQueue     = {}
 local ignoreSelf    = {}
 local myUserId      = tostring(LP.UserId)
 local idAttrNames   = { "userid", "UserId", "user_id", "PlayerId" }
@@ -978,8 +966,9 @@ local function getDistanceToModel(model)
 	return (root.Position - getCameraOrigin()).Magnitude
 end
 
+local listedRig                                 -- set by the player registry below
 local function isMyModel(model)
-	if not CFG.SkipSelf then return false end
+	if not CFG.SkipSelf or listedRig(model) then return false end     -- a rig the game lists as another player is never yours
 	if ignoreSelf[model] then return true end
 
 	if LP.Character and (model == LP.Character or model:IsDescendantOf(LP.Character)) then
@@ -992,7 +981,6 @@ local function isMyModel(model)
 	local cam = Workspace.CurrentCamera
 	local subj = cam and cam.CameraSubject
 	if subj and (subj == model or subj:IsDescendantOf(model)) then
-		ignoreSelf[model] = true
 		return true
 	end
 	local root = getModelRoot(model)
@@ -1054,6 +1042,7 @@ end
 --  * is_player_friendly is read live from the controller, so team scrambles show up straight away.
 local rigCtl = setmetatable({}, { __mode = "k" })       -- rig model -> controller table
 local rigOwner = {}                                       -- rig number (string) -> Player
+local Reg                                                 -- the player registry, below
 local gcBusy, gcLastFull, gcWanted = false, -100, true
 local fastWorks                                           -- nil until known; printed once
 local function isController(t) return type(t) == "table" and rawget(t, "is_player_friendly") ~= nil end
@@ -1140,7 +1129,7 @@ local function fullMemoryScan(chars)
 end
 task.spawn(function()
 	while hlContainer.Parent do
-		if enabled and gcWanted and not gcBusy and getgc and os.clock() - gcLastFull > 5 then
+		if enabled and gcWanted and Reg.source ~= "game registry" and not gcBusy and getgc and os.clock() - gcLastFull > 5 then
 			gcBusy, gcWanted = true, false
 			local chars = Workspace:FindFirstChild("characters")
 			if chars then
@@ -1157,93 +1146,87 @@ task.spawn(function()
 end)
 
 -- PLAYER REGISTRY ----------------------------------------------------------------------------------------
--- The authoritative source: Deadline's own replicator (ReplicatedStorage.client.module.dl_replicator).
---   * u41 = { [UserId] = controller } holds every living replicated player. The table is created once and
---     never replaced, so once found it stays valid for the whole session (new rounds and modes included).
---   * controller.character   = the rig model in workspace.characters
---     controller.replicated_team = that player's team id, updated by the server on every team change
---     controller.dead        = true once they die;  .user_id / .player_name = who it is
---   * u43 = your own team id, updated by the server; the class method set_tag_visible compares it with
---     replicated_team to decide friend or foe (it's one of that method's upvalues).
--- Everything is read only: getgc finds the two tables once, debug.getupvalue reads your team. The map
--- rig -> controller is rebuilt from the live table every 0.2 s, so a respawn, a round change, a mode change
--- or a team scramble is reflected within 0.2 s, and a rig is never matched by its (reused) number.
-local Reg = { class = nil, players = nil, teamFn = nil, teamIdx = nil, myTeam = nil, byRig = {}, count = 0,
-	scanning = false, nextScan = 0, source = "starting" }
+-- The authoritative source: Deadline's own replicator (ReplicatedStorage.client.controller.dl_replicator).
+--   * u40 = { controller, ... }        every loaded, living player. It's REPLACED by a new table on each death,
+--                                      so it has to be read from the script's variable, never kept.
+--   * u41 = { [UserId] = controller }  only players still loading in (they move to u40 once loaded).
+--   * u43 = your own team id, set from the server's team updates.
+--   * controller.character / .replicated_team / .dead / .user_id / .player_name = the rig and who it is
+-- The handler for team changes captures exactly those: (LocalPlayer, u43, u40, u41). It's found once in script
+-- memory by that shape, then its captured variables are read live. Friend or foe is the same comparison the game
+-- makes for its own friendly tags: controller.replicated_team == u43. Read only, nothing is hooked.
+Reg = { fn = nil, myTeam = nil, byRig = {}, gone = setmetatable({}, { __mode = "k" }), count = 0,
+	scanning = false, nextScan = 0, scans = 0, source = "starting" }
 local TEAM_PATTERN = "^%d+%.%d+$"
-local function regLooksLikeClass(t)
-	return rawget(t, "set_tag_visible") ~= nil and rawget(t, "constructor") ~= nil and rawget(t, "__index") == t
-end
-local function regIsPlayers(t, class)
-	local k, v = next(t)
-	return type(k) == "number" and type(v) == "table" and getmetatable(v) == class and rawget(v, "user_id") == k
+local function isTeamId(v) return (type(v) == "string" or type(v) == "number") and string.match(tostring(v), TEAM_PATTERN) ~= nil end
+local function regCaptures(fn)
+	local ok, a, b, c, d, e = pcall(function()
+		local u = debug.getupvalues(fn)
+		return u[1], u[2], u[3], u[4], u[5]
+	end)
+	if ok and a == LP and isTeamId(b) and type(c) == "table" and type(d) == "table" and e == nil then return b, c, d end
+	return nil
 end
 local function regScan()
-	if Reg.scanning or not getgc then return end
+	if Reg.scanning or not (getgc and debug and debug.getupvalues and debug.info) then return end
 	Reg.scanning = true
-	local ok, objs = pcall(getgc, true)
+	Reg.scans += 1
+	local ok, objs = pcall(getgc)
 	if ok and type(objs) == "table" then
-		local cands = {}
-		for i, t in ipairs(objs) do
-			if type(t) == "table" then
-				if not Reg.class and regLooksLikeClass(t) then
-					Reg.class = t
-				else
-					local k, v = next(t)
-					if type(k) == "number" and k > 0 and type(v) == "table" and rawget(v, "user_id") == k then cands[#cands + 1] = t end
+		for i, f in ipairs(objs) do
+			if type(f) == "function" then
+				local okI, src = pcall(debug.info, f, "s")
+				if okI and type(src) == "string" and string.find(src, "dl_replicator", 1, true) and regCaptures(f) then
+					Reg.fn = f
+					elog("team registry: connected to the game's player list")
+					break
 				end
 			end
 			if i % 8000 == 0 then task.wait() end
 		end
-		if Reg.class then
-			for _, t in ipairs(cands) do
-				if regIsPlayers(t, Reg.class) then Reg.players = t; break end
-			end
-			local fn = rawget(Reg.class, "set_tag_visible")
-			if type(fn) == "function" and debug and debug.getupvalues then
-				local okU, ups = pcall(debug.getupvalues, fn)
-				if okU and type(ups) == "table" then
-					for i, v in pairs(ups) do
-						if (type(v) == "string" or type(v) == "number") and string.match(tostring(v), TEAM_PATTERN) then
-							Reg.teamFn, Reg.teamIdx = fn, i
-							break
-						end
-					end
-				end
-			end
-		end
 	end
+	if not Reg.fn and Reg.scans == 5 then elog("team registry: the game's player list wasn't found, using the slower lookup") end
 	Reg.scanning = false
 end
 local function regRefresh()
-	-- your team, live
-	if Reg.teamFn and debug and debug.getupvalue then
-		local ok, v = pcall(debug.getupvalue, Reg.teamFn, Reg.teamIdx)
-		if ok and v ~= nil and string.match(tostring(v), TEAM_PATTERN) then Reg.myTeam = tostring(v) end
+	local team, loaded, loading
+	if Reg.fn then team, loaded, loading = regCaptures(Reg.fn) end
+	if not team then
+		Reg.byRig, Reg.count, Reg.myTeam = {}, 0, nil
+		Reg.source = "fallback"
+		return
 	end
-	-- rig -> controller, live
+	Reg.myTeam = tostring(team)
 	local byRig, n = {}, 0
-	if Reg.players then
-		for uid, ctl in pairs(Reg.players) do
-			if type(ctl) == "table" then
-				local ch = rawget(ctl, "character")
-				if typeof(ch) == "Instance" and ch.Parent then byRig[ch] = ctl; n += 1 end
-			end
-		end
+	local function add(ctl)
+		if type(ctl) ~= "table" then return end
+		local ch = rawget(ctl, "character")
+		if typeof(ch) ~= "Instance" then return end
+		if rawget(ctl, "dead") then Reg.gone[ch] = true return end
+		if not ch.Parent or byRig[ch] then return end
+		byRig[ch] = ctl
+		rigCtl[ch] = ctl
+		Reg.gone[ch] = nil
+		n += 1
 	end
-	Reg.byRig, Reg.count = byRig, n
-	Reg.source = (Reg.players and Reg.myTeam) and "game registry" or (Reg.players and "game registry (team pending)") or "fallback"
+	for _, ctl in pairs(loaded) do add(ctl) end
+	for _, ctl in pairs(loading) do add(ctl) end
+	-- a rig that was listed and isn't any more has died: it must not linger as anyone's
+	for ch in pairs(Reg.byRig) do if not byRig[ch] then Reg.gone[ch] = true end end
+	Reg.byRig, Reg.count, Reg.source = byRig, n, "game registry"
 end
 task.spawn(function()
 	while hlContainer.Parent do
-		if (not Reg.players or not Reg.teamFn) and os.clock() >= Reg.nextScan then
-			Reg.nextScan = os.clock() + 3
-			pcall(regScan)
+		if not Reg.fn and os.clock() >= Reg.nextScan then
+			Reg.nextScan = os.clock() + (Reg.scans < 5 and 3 or 15)
+			local ok, err = pcall(regScan)
+			if not ok then Reg.scanning = false; elog("team registry error: " .. tostring(err)) end
 		end
 		pcall(regRefresh)
-		task.wait(0.2)
+		task.wait(0.1)
 	end
 end)
+listedRig = function(model) return Reg.byRig[model] ~= nil or Reg.gone[model] == true end
 -- side of a rig: "enemy" / "ally" / "dead" / "unknown", plus the controller when the game has one
 local function regSide(model)
 	local ctl = Reg.byRig[model]
@@ -1253,6 +1236,7 @@ local function regSide(model)
 		if team ~= nil and Reg.myTeam then return (tostring(team) == Reg.myTeam) and "ally" or "enemy", ctl end
 		return "unknown", ctl
 	end
+	if Reg.gone[model] then return "dead", nil end
 	return nil, nil
 end
 
@@ -1376,7 +1360,7 @@ local function memFriendly(model, owner)
 	local side, rctl = regSide(model)
 	if side == "ally" then return true end
 	if side == "enemy" then return false end
-	if rctl then rigCtl[model] = rctl end
+	if rctl or Reg.source == "game registry" then return nil end
 	local t = rigCtl[model]
 	if not t then
 		t = fastLookup(model)
@@ -1442,65 +1426,17 @@ local function countActive()
 	return n
 end
 
-local function removeFromDeadQueue(model)
-	for i = #deadQueue, 1, -1 do
-		if deadQueue[i] == model then
-			table.remove(deadQueue, i)
-		end
-	end
-end
-
 local function removeESP(model)
 	local entry = active[model]
 	if not entry then return end
-
 	active[model] = nil
-	removeFromDeadQueue(model)
-
-	if entry.hl and entry.hl.Parent then
-		entry.hl:Destroy()
-	end
-	if entry.tag and entry.tag.Parent then
-		entry.tag:Destroy()
-	end
+	entry.gui:Destroy()
 end
 
--- ESP: when the 30 highlights are used up, a nearer living player takes the farthest one's highlight
--- (the original dropped any newcomer once the list was full of living players, however close).
-local function enforceHighlightBudget(incomingIsDead, incomingDist, incomingRank)
-	-- Roblox draws at most 31 Highlights. When full, make room in this order: dead, teammates, unknown,
-	-- and only then the farthest enemy - a teammate never pushes out an enemy.
-	incomingRank = incomingRank or 3
-	while countActive() >= CFG.MaxHighlights do
-		local oldestDead = table.remove(deadQueue, 1)
-		if oldestDead and active[oldestDead] then
-			removeESP(oldestDead)
-		else
-			if incomingIsDead then return false end
-			local victim, vRank, vDist = nil, incomingRank, incomingDist or math.huge
-			for m, entry in pairs(active) do
-				local rank = entry.rank or 3
-				local d = entry.dist or 0
-				if rank < vRank or (rank == vRank and d > vDist) then victim, vRank, vDist = m, rank, d end
-			end
-			if not victim then return false end
-			removeESP(victim)
-		end
-	end
-	return true
-end
-
-local function computeFillColor(model, isDead)
-	if isDead then
-		return CFG.ColorDead
-	end
-
+local function computeFillColor(model)
 	local isTeammate, teamColor, _, _, known = getTeamRelation(model)
 	if not known then return CFG.ColorUnknown end
-	if CFG.UseTeamColor and teamColor then
-		return teamColor
-	end
-
+	if CFG.UseTeamColor and teamColor then return teamColor end
 	return isTeammate and CFG.ColorTeammate or CFG.ColorEnemy
 end
 
@@ -1508,7 +1444,7 @@ end
 -- folder, your own rigs and your character. Run 8 times a second per player, not every frame.
 local visParams = RaycastParams.new()
 visParams.FilterType = Enum.RaycastFilterType.Exclude
-local visFilterAt = 0
+local visFilterAt = -10
 local function rigVisible(model, camPos, now)
 	if now - visFilterAt > 1 then
 		visFilterAt = now
@@ -1531,357 +1467,328 @@ local function tagsWanted()
 	return CFG.ShowNames or CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowHealth or CFG.ShowWeapon
 end
 
--- ESP: the tag also has a health bar; its parts stack, so hidden ones leave no gap
-local function createBillboardTag(model, displayName, teamName, fillColor)
-	local adorneePart = model:FindFirstChild("Head") or getModelRoot(model)
-	if not adorneePart then return nil, nil, nil end
-	local bb = Instance.new("BillboardGui")
-	bb.Name = "ESP_Tag"
-	bb.Adornee = adorneePart
-	bb.Size = UDim2.fromOffset(150, 40)
-	bb.StudsOffset = Vector3.new(0, 2.6, 0)
-	bb.AlwaysOnTop = true
-	bb.Enabled = tagsWanted()
-	bb.Parent = hlContainer
-	local stack = Instance.new("UIListLayout")
-	stack.SortOrder = Enum.SortOrder.LayoutOrder
-	stack.HorizontalAlignment = Enum.HorizontalAlignment.Center
-	stack.VerticalAlignment = Enum.VerticalAlignment.Bottom
-	stack.Padding = UDim.new(0, 1)
-	stack.Parent = bb
-	local nameLbl = Instance.new("TextLabel")
-	nameLbl.Size = UDim2.new(1, 0, 0, 16)
-	nameLbl.BackgroundTransparency = 1
-	nameLbl.Font = Enum.Font.GothamBold
-	nameLbl.Text = displayName
-	nameLbl.TextColor3 = fillColor
-	nameLbl.TextStrokeTransparency = 0.35
-	nameLbl.TextSize = 12
-	nameLbl.LayoutOrder = 1
-	nameLbl.Visible = CFG.ShowNames
-	nameLbl.Parent = bb
-	local distLbl = Instance.new("TextLabel")
-	distLbl.Size = UDim2.new(1, 0, 0, 14)
-	distLbl.Position = UDim2.fromOffset(0, 16)
-	distLbl.BackgroundTransparency = 1
-	distLbl.Font = Enum.Font.GothamMedium
-	distLbl.Text = string.format("[%s] • 0m", teamName)
-	distLbl.TextColor3 = Color3.fromRGB(230, 235, 245)
-	distLbl.TextStrokeTransparency = 0.4
-	distLbl.TextSize = 10
-	distLbl.LayoutOrder = 2
-	distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowWeapon
-	distLbl.Parent = bb
-	local hpBack = Instance.new("Frame")
-	hpBack.AnchorPoint = Vector2.new(0.5, 0)
-	hpBack.Position = UDim2.new(0.5, 0, 0, 32)
-	hpBack.Size = UDim2.fromOffset(56, 4)
-	hpBack.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-	hpBack.BackgroundTransparency = 0.2
-	hpBack.BorderSizePixel = 0
-	hpBack.Visible = false
-	hpBack.LayoutOrder = 3
-	hpBack.Parent = bb
-	local hpFill = Instance.new("Frame")
-	hpFill.Size = UDim2.fromScale(1, 1)
-	hpFill.BackgroundColor3 = Color3.fromRGB(90, 220, 110)
-	hpFill.BorderSizePixel = 0
-	hpFill.Parent = hpBack
-	return bb, nameLbl, distLbl, hpBack, hpFill
-end
-
-local function shouldShowModel(model, isDead)
-	if isDead then
-		if not CFG.ShowDead then return false end
-	else
-		local side = regSide(model)
-		if side == "dead" then return false end
-		local isTeammate, _, _, _, known = getTeamRelation(model)
-		-- ESP: a player whose side isn't known yet is shown as Unknown (its own colour), never hidden and
-		-- never guessed; aim assist and the triggerbot leave them alone
-		if not known then return CFG.ShowUnknown end
-		if isTeammate and not CFG.ShowTeammates then return false end
-		if (not isTeammate) and not CFG.ShowEnemies then return false end
+-- BOXES AND SKELETONS: plain frames on the screen, so there's no limit on how many players are drawn (Roblox
+-- stops at 31 Highlights). A rig has six body parts, so its skeleton is ten lines: head to neck, neck to hips,
+-- and for each limb a link to its joint and the limb itself. The box fits the same points, so it follows
+-- crouching, lying down and leaning.
+local espGui = hidden("ScreenGui", { IgnoreGuiInset = true, ResetOnSpawn = false, DisplayOrder = 980 })
+root:add(espGui)
+local LIMBS = { { "left_arm_vis", true }, { "right_arm_vis", true }, { "left_leg_vis", false }, { "right_leg_vis", false } }
+local BONES = 10
+-- half of a part along one of its axes; the longest one unless an axis is given
+local function halfAxis(part, toward)
+	local s, cf = part.Size, part.CFrame
+	local x, y, z = cf.RightVector, cf.UpVector, cf.LookVector
+	if toward then                                         -- the axis that points most at something (torso to head)
+		local dx, dy, dz = x:Dot(toward), y:Dot(toward), z:Dot(toward)
+		local ax, ay, az = math.abs(dx), math.abs(dy), math.abs(dz)
+		if ay >= ax and ay >= az then return y * (s.Y / 2 * (dy < 0 and -1 or 1)) end
+		if ax >= az then return x * (s.X / 2 * (dx < 0 and -1 or 1)) end
+		return z * (s.Z / 2 * (dz < 0 and -1 or 1))
 	end
-	if CFG.DistanceFilter then
-		local dist = getDistanceToModel(model)
-		if dist > CFG.MaxDistance then
-			return false
+	if s.Y >= s.X and s.Y >= s.Z then return y * (s.Y / 2) end
+	if s.X >= s.Z then return x * (s.X / 2) end
+	return z * (s.Z / 2)
+end
+-- the rig's points: pts[1..n] and the bones as pairs of indexes into it
+local function rigPoints(entry, model)
+	local parts = entry.parts
+	if not parts or not (parts.head and parts.head.Parent == model and parts.torso and parts.torso.Parent == model) then
+		parts = { head = model:FindFirstChild("head") or model:FindFirstChild("Head"), torso = model:FindFirstChild("torso") or model:FindFirstChild("Torso") }
+		for i, l in ipairs(LIMBS) do parts[i] = model:FindFirstChild(l[1]) end
+		entry.parts = parts
+	end
+	local head, torso = parts.head, parts.torso
+	if not (head and torso) then return nil end
+	local tp, hp = torso.Position, head.Position
+	local up = halfAxis(torso, hp - tp)
+	local neck, hips = tp + up, tp - up
+	local top = hp + halfAxis(head, hp - tp)
+	local pts, bones = { hp, neck, hips, top }, { 1, 2, 2, 3 }
+	for i, l in ipairs(LIMBS) do
+		local part = parts[i]
+		if part == nil or part.Parent ~= model then part = model:FindFirstChild(l[1]); parts[i] = part end
+		if part then
+			local h, p = halfAxis(part), part.Position
+			local a, b = p + h, p - h
+			local joint = l[2] and neck or hips
+			if (a - joint).Magnitude > (b - joint).Magnitude then a, b = b, a end     -- a = shoulder / hip, b = hand / foot
+			local n = #pts
+			pts[n + 1], pts[n + 2] = a, b
+			local k = #bones
+			bones[k + 1], bones[k + 2], bones[k + 3], bones[k + 4] = l[2] and 2 or 3, n + 1, n + 1, n + 2
 		end
 	end
-	return true
+	return pts, bones
 end
 
-local function addOrUpdateESP(model, isDead)
+local function label(parent, order, height, size, font, col)
+	local l = Instance.new("TextLabel")
+	l.Size, l.BackgroundTransparency, l.Font, l.TextSize = UDim2.new(1, 0, 0, height), 1, font, size
+	l.TextColor3, l.TextStrokeTransparency, l.LayoutOrder, l.Text = col, 0.35, order, ""
+	l.Parent = parent
+	return l
+end
+local function createEntry()
+	local holder = Instance.new("Folder")
+	holder.Parent = espGui
+	local e = { gui = holder, bones = {}, fadeFactor = 0, dist = 0 }
+	local box = Instance.new("Frame")
+	box.BackgroundTransparency, box.BorderSizePixel, box.Visible = 1, 0, false
+	box.Parent = holder
+	local st = Instance.new("UIStroke")
+	st.LineJoinMode, st.ApplyStrokeMode = Enum.LineJoinMode.Miter, Enum.ApplyStrokeMode.Border
+	st.Parent = box
+	e.box, e.boxStroke = box, st
+	for i = 1, BONES do
+		local f = Instance.new("Frame")
+		f.AnchorPoint, f.BorderSizePixel, f.Visible = Vector2.new(0.5, 0.5), 0, false
+		f.Parent = holder
+		e.bones[i] = f
+	end
+	local tag = Instance.new("Frame")
+	tag.AnchorPoint, tag.Size, tag.BackgroundTransparency, tag.Visible = Vector2.new(0.5, 1), UDim2.fromOffset(200, 40), 1, false
+	tag.Parent = holder
+	local stack = Instance.new("UIListLayout")
+	stack.SortOrder, stack.Padding = Enum.SortOrder.LayoutOrder, UDim.new(0, 1)
+	stack.HorizontalAlignment, stack.VerticalAlignment = Enum.HorizontalAlignment.Center, Enum.VerticalAlignment.Bottom
+	stack.Parent = tag
+	e.tag = tag
+	e.nameLbl = label(tag, 1, 14, 12, Enum.Font.GothamBold, Color3.new(1, 1, 1))
+	e.distLbl = label(tag, 2, 12, 10, Enum.Font.GothamMedium, Color3.fromRGB(230, 235, 245))
+	local back = Instance.new("Frame")
+	back.Size, back.BackgroundColor3, back.BackgroundTransparency = UDim2.fromOffset(56, 4), Color3.fromRGB(20, 20, 20), 0.2
+	back.BorderSizePixel, back.Visible, back.LayoutOrder = 0, false, 3
+	back.Parent = tag
+	local fill = Instance.new("Frame")
+	fill.Size, fill.BackgroundColor3, fill.BorderSizePixel = UDim2.fromScale(1, 1), Color3.fromRGB(90, 220, 110), 0
+	fill.Parent = back
+	e.hpBack, e.hpFill = back, fill
+	return e
+end
+local function applyTagParts(e)
+	e.nameLbl.Visible = CFG.ShowNames
+	e.distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowWeapon
+	if not CFG.ShowHealth then e.hpBack.Visible = false end
+	e.nextText, e.lastHp = 0, nil                          -- redraw text and health bar on the next frame
+end
+
+local function shouldShowModel(model)
+	if regSide(model) == "dead" then return false end
+	if CFG.DistanceFilter and getDistanceToModel(model) > CFG.MaxDistance then return false end
+	local isTeammate, _, _, _, known = getTeamRelation(model)
+	-- ESP: a player whose side isn't known yet is shown as Unknown (its own colour), never hidden and
+	-- never guessed; aim assist and the triggerbot leave them alone
+	if not known then return CFG.ShowUnknown end
+	if isTeammate then return CFG.ShowTeammates end
+	return CFG.ShowEnemies
+end
+
+local function addOrUpdateESP(model)
 	if not enabled then return end
 	if not model or not model:IsA("Model") or not model.Parent then return end
-	-- ESP: no ragdolls or dead players at all
 	local hum = model:FindFirstChildOfClass("Humanoid")
-	if isDead or (hum and hum.Health <= 0) or regSide(model) == "dead" then
+	if (hum and hum.Health <= 0) or isMyModel(model) or not shouldShowModel(model) then
 		removeESP(model)
 		return
 	end
-	if not Reg.byRig[model] and isMyModel(model) then return end     -- a rig the game lists as another player is never yours
-	if not shouldShowModel(model, isDead) then
-		removeESP(model)
-		return
+	local e = active[model]
+	if not e then
+		e = createEntry()
+		active[model] = e
+		applyTagParts(e)
 	end
-	local fillColor = computeFillColor(model, isDead)
-	local _, _, displayName, teamName = getTeamRelation(model)
-	if isDead then
-		teamName = "Ragdoll"
-	end
-	local existing = active[model]
-	if existing then
-		existing.isDead = isDead
-		existing.teamName = teamName
-		local isTm2, _, _, _, isKnown2 = getTeamRelation(model)
-		existing.rank = (not isKnown2) and 2 or (isTm2 and 1 or 3)
-		if CFG.VisibleCheck and existing.visible then fillColor = CFG.ColorVisible end   -- no flicker against the visible check
-		existing.hl.FillColor = fillColor
-		existing.lastColor = fillColor
-		existing.hl.OutlineColor = CFG.ColorStroke
-		existing.hl.DepthMode = CFG.ThroughWalls
-			and Enum.HighlightDepthMode.AlwaysOnTop
-			or  Enum.HighlightDepthMode.Occluded
-		if existing.tag then
-			existing.tag.Enabled = tagsWanted()
-			existing.nameLbl.Text = displayName
-			existing.nameLbl.TextColor3 = fillColor
-		end
-		removeFromDeadQueue(model)
-		if isDead then
-			table.insert(deadQueue, model)
-		end
-		return
-	end
-	local isTm, _, _, _, isKnown = getTeamRelation(model)
-	local rank = (not isKnown) and 2 or (isTm and 1 or 3)          -- 3 enemy > 2 unknown > 1 teammate
-	if not enforceHighlightBudget(isDead, getDistanceToModel(model), rank) then return end
-	local hl = Instance.new("Highlight")
-	hl.Name = "ESP_HL"
-	hl.Adornee = model
-	hl.FillColor = fillColor
-	hl.OutlineColor = CFG.ColorStroke
-	hl.FillTransparency = 1
-	hl.OutlineTransparency = 1
-	hl.DepthMode = CFG.ThroughWalls
-		and Enum.HighlightDepthMode.AlwaysOnTop
-		or  Enum.HighlightDepthMode.Occluded
-	hl.Parent = hlContainer
-	local bb, nameLbl, distLbl, hpBack, hpFill = createBillboardTag(model, displayName, teamName, fillColor)
-	active[model] = {
-		hl         = hl,
-		tag        = bb,
-		nameLbl    = nameLbl,
-		distLbl    = distLbl,
-		hpBack     = hpBack,
-		hpFill     = hpFill,
-		teamName   = teamName,
-		isDead     = isDead,
-		rank       = rank,
-		fadeFactor = 0,
-		dist       = getDistanceToModel(model),
-	}
-	if isDead then
-		table.insert(deadQueue, model)
-	end
+	local _, _, displayName, teamText = getTeamRelation(model)
+	e.teamName, e.color = teamText, computeFillColor(model)
+	if e.lastName ~= displayName then e.lastName = displayName; e.nameLbl.Text = displayName end
 end
 
 local function clearAll()
-	for model in pairs(active) do
-		removeESP(model)
-	end
-	hlContainer:ClearAllChildren()
-	deadQueue = {}
-	ignoreSelf = {}
+	for model in pairs(active) do removeESP(model) end
+	table.clear(ignoreSelf)
 end
 
 local hookedFolders = {}
-local function onModelAdded(model, isDead)
+local function onModelAdded(model)
 	if not enabled or not model:IsA("Model") then return end
 	task.defer(function()
-		if not enabled or not model.Parent then return end
-		if isMyModel(model) then
-			removeESP(model)
-			return
-		end
-		addOrUpdateESP(model, isDead)
+		pcall(regRefresh)
+		addOrUpdateESP(model)
 	end)
 end
 local function onModelRemoved(model)
 	removeESP(model)
 	ignoreSelf[model] = nil
 end
-
-local function hookFolder(folder, isDead)
-	if not folder or hookedFolders[folder] then return end
-	hookedFolders[folder] = true
-	table.insert(conns, folder.ChildAdded:Connect(function(m)
-		onModelAdded(m, isDead)
-	end))
-	table.insert(conns, folder.ChildRemoved:Connect(onModelRemoved))
-	table.insert(conns, folder.Destroying:Connect(function()
-		hookedFolders[folder] = nil
-	end))
-end
-
 local function refreshFolders()
-	local aliveFolder = Workspace:FindFirstChild("characters")
-	if aliveFolder then
-		hookFolder(aliveFolder, false)
+	local folder = Workspace:FindFirstChild("characters")
+	if folder and not hookedFolders[folder] then
+		hookedFolders[folder] = true
+		table.insert(conns, folder.ChildAdded:Connect(onModelAdded))
+		table.insert(conns, folder.ChildRemoved:Connect(onModelRemoved))
+		table.insert(conns, folder.Destroying:Connect(function() hookedFolders[folder] = nil end))
 	end
-	local ignore = Workspace:FindFirstChild("ignore")
-	local deadFolder = (ignore and ignore:FindFirstChild("ragdolls"))
-		or Workspace:FindFirstChild("ragdolls")
-	-- ESP: ragdolls are never shown, so the ragdoll folder isn't hooked
-	return aliveFolder, deadFolder
+	return folder
 end
-
 table.insert(conns, Workspace.ChildAdded:Connect(function(child)
-	if child.Name == "characters" or child.Name == "ragdolls" or child.Name == "ignore" then
-		task.defer(refreshFolders)
-	end
-end))
-table.insert(conns, CollectionService:GetInstanceAddedSignal(CFG.AliveTag):Connect(function(m)
-	onModelAdded(m, false)
+	if child.Name == "characters" then task.defer(refreshFolders) end
 end))
 table.insert(conns, CollectionService:GetInstanceRemovedSignal(CFG.AliveTag):Connect(onModelRemoved))
-table.insert(conns, CollectionService:GetInstanceRemovedSignal(CFG.DeadTag):Connect(onModelRemoved))
 
 local function scan()
-	local aliveFolder = refreshFolders()
-	if aliveFolder then
-		for _, m in ipairs(aliveFolder:GetChildren()) do
-			if m:IsA("Model") then
-				addOrUpdateESP(m, false)
-			end
-		end
-	end
-	for _, m in ipairs(CollectionService:GetTagged(CFG.AliveTag)) do
-		if m:IsA("Model") then
-			addOrUpdateESP(m, false)
-		end
-	end
+	pcall(regRefresh)
+	local folder = refreshFolders()
+	if folder then for _, m in ipairs(folder:GetChildren()) do addOrUpdateESP(m) end end
+	for _, m in ipairs(CollectionService:GetTagged(CFG.AliveTag)) do if m.Parent ~= folder then addOrUpdateESP(m) end end
+	for m in pairs(active) do if not m:IsDescendantOf(Workspace) then removeESP(m) end end
 end
 
 table.insert(conns, LP:GetPropertyChangedSignal("Team"):Connect(function()
 	table.clear(relCache)
-	if enabled then
-		scan()
-	end
+	if enabled then scan() end
 end))
 
 local function setEnabled(state)
 	pulseToken += 1
 	if enabled == state then return end
 	enabled = state
-	if enabled then
-		scan()
-	else
-		clearAll()
-	end
-	if syncMasterToggleUI then
-		syncMasterToggleUI(enabled)
-	end
+	if enabled then scan() else clearAll() end
+	syncMasterToggleUI(enabled)
 end
 
 local function triggerTacticalPulse()
 	setEnabled(true)
 	local myToken = pulseToken
 	task.delay(CFG.PulseDuration, function()
-		if pulseToken == myToken and enabled then
-			setEnabled(false)
-		end
+		if pulseToken == myToken and enabled then setEnabled(false) end
 	end)
+end
+
+-- hide everything an entry draws (out of view, behind you, or behind a wall with Through Walls off)
+local function hideEntry(e)
+	if e.hiddenNow then return end
+	e.hiddenNow = true
+	e.box.Visible, e.tag.Visible = false, false
+	for i = 1, BONES do e.bones[i].Visible = false end
+end
+local function drawEntry(e, model, cam, vp, visibility, col)
+	local pts, bones = rigPoints(e, model)
+	if not pts then hideEntry(e) return end
+	local xs, ys = {}, {}
+	local x0, y0, x1, y1 = math.huge, math.huge, -math.huge, -math.huge
+	for i, p in ipairs(pts) do
+		local sp = cam:WorldToViewportPoint(p)
+		if sp.Z <= 0.1 then hideEntry(e) return end           -- partly behind the camera: the projection is meaningless
+		local x, y = sp.X, sp.Y
+		xs[i], ys[i] = x, y
+		x0, y0, x1, y1 = math.min(x0, x), math.min(y0, y), math.max(x1, x), math.max(y1, y)
+	end
+	if x1 < 0 or y1 < 0 or x0 > vp.X or y0 > vp.Y then hideEntry(e) return end
+	e.hiddenNow = false
+	-- the points run through the middle of each limb: pad by about half a limb, and never thinner than a third
+	local pad = math.max((y1 - y0) * 0.06, 2)
+	x0, x1, y0, y1 = x0 - pad, x1 + pad, y0 - pad * 0.4, y1 + pad * 0.4
+	local minW = (y1 - y0) * 0.34
+	if x1 - x0 < minW then local c = (x0 + x1) / 2; x0, x1 = c - minW / 2, c + minW / 2 end
+	local alpha = 1 - (1 - CFG.StrokeAlpha) * visibility
+	if e.lastColor ~= col then
+		e.lastColor = col
+		e.boxStroke.Color, e.nameLbl.TextColor3 = col, col
+		for i = 1, BONES do e.bones[i].BackgroundColor3 = col end
+	end
+	if e.lastAlpha ~= alpha then
+		e.lastAlpha = alpha
+		e.boxStroke.Transparency = alpha
+		for i = 1, BONES do e.bones[i].BackgroundTransparency = alpha end
+	end
+	if e.lastThick ~= CFG.LineThickness then e.lastThick = CFG.LineThickness; e.boxStroke.Thickness = CFG.LineThickness end
+	e.box.Visible = CFG.ShowBoxes
+	if CFG.ShowBoxes then
+		e.box.Position, e.box.Size = UDim2.fromOffset(x0, y0), UDim2.fromOffset(x1 - x0, y1 - y0)
+	end
+	for i = 1, BONES do
+		local f, a, b = e.bones[i], bones[i * 2 - 1], bones[i * 2]
+		local on = CFG.ShowSkeletons and a ~= nil
+		if on then
+			local dx, dy = xs[b] - xs[a], ys[b] - ys[a]
+			f.Position = UDim2.fromOffset((xs[a] + xs[b]) / 2, (ys[a] + ys[b]) / 2)
+			f.Size = UDim2.fromOffset(math.sqrt(dx * dx + dy * dy) + CFG.LineThickness * 0.5, CFG.LineThickness)
+			f.Rotation = math.deg(math.atan2(dy, dx))
+		end
+		f.Visible = on
+	end
+	local tagOn = tagsWanted() and visibility > 0.15
+	e.tag.Visible = tagOn
+	if tagOn then e.tag.Position = UDim2.fromOffset((x0 + x1) / 2, y0 - 3) end
+end
+local function updateTagText(e, model, hum, dist)
+	local text
+	if CFG.ShowTeamLabel then text = "[" .. e.teamName .. "]" end
+	if CFG.ShowDistance then text = (text and text .. " • " or "") .. math.floor(dist) .. "m" end
+	if CFG.ShowWeapon then
+		local wpn = rigWeapon(model)
+		if wpn then text = text and (text .. " • " .. wpn) or wpn end
+	end
+	text = text or ""
+	if e.distLbl.Text ~= text then e.distLbl.Text = text end
+	if CFG.ShowHealth and hum and hum.MaxHealth > 0 then
+		local f = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
+		if e.lastHp ~= f then
+			e.lastHp = f
+			e.hpBack.Visible = true
+			e.hpFill.Size = UDim2.fromScale(f, 1)
+			e.hpFill.BackgroundColor3 = Color3.fromRGB(235, 70, 60):Lerp(Color3.fromRGB(90, 220, 110), f)
+		end
+	end
 end
 
 local lastScanCheck = 0
 local reported = false
 local function espStep(dt)
 	if not enabled then return end
-	local camPos = getCameraOrigin()
+	local cam = Workspace.CurrentCamera
+	if not cam then return end
+	local camPos, vp = cam.CFrame.Position, cam.ViewportSize
 	local fadeSpeed = (CFG.FadeInTime > 0) and (dt / CFG.FadeInTime) or 1
 	local now = os.clock()
 	lastScanCheck += dt
-	if lastScanCheck >= 0.5 then
+	if lastScanCheck >= 0.2 then                           -- sides, names and who's alive, five times a second
 		lastScanCheck = 0
 		scan()
 	end
-	for model, entry in pairs(active) do
-		local hum = entry.hum
+	for model, e in pairs(active) do
+		local hum = e.hum
 		if hum == nil or (hum and not hum.Parent) then          -- ESP: looked up once, not every frame
 			hum = model.Parent and model:FindFirstChildOfClass("Humanoid") or false
-			entry.hum = hum
+			e.hum = hum
 		end
 		if not model.Parent or (hum and hum.Health <= 0) then   -- ESP: died since the last scan
 			removeESP(model)
 		else
-			local root = getModelRoot(model)
-			local dist = root and (root.Position - camPos).Magnitude or math.huge
-			entry.dist = dist
-			if CFG.DistanceFilter and dist > CFG.MaxDistance then
-				removeESP(model)
+			local part = getModelRoot(model)
+			local dist = part and (part.Position - camPos).Magnitude or math.huge
+			e.dist = dist
+			if (CFG.VisibleCheck or not CFG.ThroughWalls) and now >= (e.nextVis or 0) then
+				e.nextVis = now + 0.12
+				e.visible = rigVisible(model, camPos, now)
+			elseif not CFG.VisibleCheck and CFG.ThroughWalls then
+				e.visible = nil
+			end
+			if (CFG.DistanceFilter and dist > CFG.MaxDistance) or (not CFG.ThroughWalls and not e.visible) then
+				hideEntry(e)
 			else
-				entry.fadeFactor = math.min(1, entry.fadeFactor + fadeSpeed)
-				local rangeMultiplier = 1
+				e.fadeFactor = math.min(1, e.fadeFactor + fadeSpeed)
+				local range = 1
 				if CFG.DistanceFilter and CFG.RangeFade and CFG.MaxDistance > 0 then
-					local fadeStart = CFG.MaxDistance * 0.70
-					if dist > fadeStart then
-						rangeMultiplier = math.clamp(1 - ((dist - fadeStart) / (CFG.MaxDistance - fadeStart)), 0, 1)
-					end
+					local from = CFG.MaxDistance * 0.70
+					if dist > from then range = math.clamp(1 - (dist - from) / (CFG.MaxDistance - from), 0, 1) end
 				end
-				local visibility = entry.fadeFactor * rangeMultiplier
-				-- ESP: only touch properties when they actually change
-				local fill = 1 - ((1 - CFG.FillAlpha) * visibility)
-				local outline = 1 - ((1 - CFG.StrokeAlpha) * visibility)
-				if entry.lastFill ~= fill then entry.hl.FillTransparency = fill; entry.lastFill = fill end
-				if entry.lastOutline ~= outline then entry.hl.OutlineTransparency = outline; entry.lastOutline = outline end
-				if CFG.VisibleCheck then
-					if now >= (entry.nextVis or 0) then
-						entry.nextVis = now + 0.12
-						local isTeammate = getTeamRelation(model)
-						local vis = (not isTeammate) and rigVisible(model, camPos, now)
-						entry.visible = vis
-						local col = vis and CFG.ColorVisible or computeFillColor(model, false)
-						if entry.lastColor ~= col then entry.hl.FillColor = col; entry.lastColor = col end
-					end
-				elseif entry.lastColor ~= nil then
-					entry.lastColor, entry.visible = nil, nil
-					entry.hl.FillColor = computeFillColor(model, false)
-				end
-				if entry.tag then
-					local on = tagsWanted() and (visibility > 0.15)
-					if entry.tag.Enabled ~= on then entry.tag.Enabled = on end
-					if on and entry.distLbl and now >= (entry.nextText or 0) then
-						entry.nextText = now + 0.1                       -- ESP: text and health bar at 10 Hz
-						local text
-						if CFG.ShowTeamLabel and CFG.ShowDistance then
-							text = string.format("[%s] • %dm", entry.teamName, math.floor(dist))
-						elseif CFG.ShowTeamLabel then
-							text = "[" .. entry.teamName .. "]"
-						elseif CFG.ShowDistance then
-							text = math.floor(dist) .. "m"
-						end
-						if CFG.ShowWeapon then
-							local wpn = rigWeapon(model)
-							if wpn then text = text and (text .. " • " .. wpn) or wpn end
-						end
-						if text and entry.distLbl.Text ~= text then entry.distLbl.Text = text end
-						if entry.hpBack then
-							if CFG.ShowHealth and hum and not entry.isDead and hum.MaxHealth > 0 then
-								local f = math.clamp(hum.Health / hum.MaxHealth, 0, 1)
-								if entry.lastHp ~= f then
-									entry.lastHp = f
-									entry.hpBack.Visible = true
-									entry.hpFill.Size = UDim2.fromScale(f, 1)
-									entry.hpFill.BackgroundColor3 = Color3.fromRGB(235, 70, 60):Lerp(Color3.fromRGB(90, 220, 110), f)
-								end
-							elseif entry.hpBack.Visible then
-								entry.hpBack.Visible = false
-							end
-						end
-					end
+				local col = e.color
+				if CFG.VisibleCheck and e.visible and regSide(model) ~= "ally" and col == CFG.ColorEnemy then col = CFG.ColorVisible end
+				drawEntry(e, model, cam, vp, e.fadeFactor * range, col)
+				if e.tag.Visible and now >= (e.nextText or 0) then
+					e.nextText = now + 0.1                              -- ESP: text and health bar at 10 Hz
+					updateTagText(e, model, hum, dist)
 				end
 			end
 		end
@@ -2056,17 +1963,9 @@ E.setEnabled = setEnabled
 E.pulse = triggerTacticalPulse
 E.setTagPart = function(key, state)      -- ShowNames / ShowTeamLabel / ShowDistance / ShowHealth / ShowWeapon
 	CFG[key] = state
-	for _, entry in pairs(active) do
-		if entry.tag then
-			entry.tag.Enabled = tagsWanted()
-			entry.nameLbl.Visible = CFG.ShowNames
-			entry.distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowWeapon
-			entry.nextText, entry.lastHp = 0, nil        -- redraw text and health bar on the next frame
-			if not CFG.ShowHealth and entry.hpBack then entry.hpBack.Visible = false end
-		end
-	end
+	for _, e in pairs(active) do applyTagParts(e) end
 end
-E.setFilter = function(key, state)       -- ShowEnemies / ShowTeammates / ShowDead / ThroughWalls / DistanceFilter / UseTeamColor
+E.setFilter = function(key, state)       -- ShowEnemies / ShowTeammates / ThroughWalls / DistanceFilter / UseTeamColor
 	CFG[key] = state
 	if enabled then scan() end
 end
@@ -2080,8 +1979,6 @@ E.setPreset = function(presetName)
 		CFG.ActivePreset = presetName
 		CFG.ColorEnemy = p.Enemy
 		CFG.ColorTeammate = p.Teammate
-		CFG.ColorDead = p.Dead
-		CFG.ColorStroke = p.Stroke
 		if enabled then scan() end
 	end
 end
@@ -3066,8 +2963,8 @@ local SETTERS = {
 	reticleColor = GF.setReticleColor, visibleColor = GF.setVisibleColor, stats = GF.setStats,
 }
 local ESP_TAG = { "ShowNames", "ShowTeamLabel", "ShowDistance", "ShowHealth", "ShowWeapon" }
-local ESP_FILTER = { "ShowTeammates", "ThroughWalls", "DistanceFilter", "VisibleCheck", "ShowUnknown" }
-local ESP_PLAIN = { "RangeFade", "FillAlpha", "StrokeAlpha", "SoundVizMaxDist" }
+local ESP_FILTER = { "ShowBoxes", "ShowSkeletons", "ShowTeammates", "ThroughWalls", "DistanceFilter", "VisibleCheck", "ShowUnknown" }
+local ESP_PLAIN = { "RangeFade", "LineThickness", "StrokeAlpha", "SoundVizMaxDist" }
 GF.saveConfig = function()
 	local cfg = E.cfg()
 	local out = { game = {}, esp = {}, keys = { toggle = cfg.ToggleKey.Name, menu = cfg.MenuKey.Name } }
@@ -3311,17 +3208,19 @@ end
 local function buildVisuals(cols)
 	local GS = GF.state
 	local vc = Card(cols[1], "Player ESP", 1)
-	ToggleRow(vc, 1, true, "Enable ESP", "Highlight enemies (" .. CFG.ToggleKey.Name .. ")", E.isEnabled(), E.setEnabled, "esp")
-	CfgToggle(vc, 2, false, "Show Teammates", "Also highlight your own team, in blue", "ShowTeammates")
-	CfgToggle(vc, 3, false, "Through Walls", "Off: only highlight what you can see", "ThroughWalls")
-	CfgToggle(vc, 4, false, "Show Unknown", "Players whose side the game hasn't sent yet, in orange (never aimed at)", "ShowUnknown")
-	ButtonRow(vc, 5, { { "Tactical Pulse (" .. CFG.PulseDuration .. "s Scan)", "scan", true, E.pulse } })
-	ToggleRow(vc, 6, false, "Visible Colour", "Enemies you can see right now change colour", CFG.VisibleCheck, function(v) E.setFilter("VisibleCheck", v) end)
+	ToggleRow(vc, 1, true, "Enable ESP", "Draw enemies (" .. CFG.ToggleKey.Name .. ")", E.isEnabled(), E.setEnabled, "esp")
+	CfgToggle(vc, 2, false, "Boxes", "A box around each player", "ShowBoxes")
+	CfgToggle(vc, 3, false, "Skeletons", "Lines along the head, body, arms and legs", "ShowSkeletons")
+	CfgToggle(vc, 4, false, "Show Teammates", "Also draw your own team, in blue", "ShowTeammates")
+	CfgToggle(vc, 5, false, "Through Walls", "Off: only draw players you can see", "ThroughWalls")
+	CfgToggle(vc, 6, false, "Show Unknown", "Players whose side the game hasn't sent yet, in orange (never aimed at)", "ShowUnknown")
+	ButtonRow(vc, 7, { { "Tactical Pulse (" .. CFG.PulseDuration .. "s Scan)", "scan", true, E.pulse } })
+	ToggleRow(vc, 8, false, "Visible Colour", "Enemies you can see right now change colour", CFG.VisibleCheck, function(v) E.setFilter("VisibleCheck", v) end)
 	local vnames = {}
 	for _, c in ipairs(GF.VISIBLE_COLOURS) do vnames[#vnames + 1] = c[1] end
-	DropRow(vc, 7, false, "Visible Colour", vnames, GS.visibleColor, GF.setVisibleColor, 140)
-	StatusRow(vc, 8, false, "Highlighted", 0.3, function()
-		return E.isEnabled() and (E.count() .. " / " .. CFG.MaxHighlights) or "ESP off"
+	DropRow(vc, 9, false, "Visible Colour", vnames, GS.visibleColor, GF.setVisibleColor, 140)
+	StatusRow(vc, 10, false, "Players Drawn", 0.3, function()
+		return E.isEnabled() and tostring(E.count()) or "ESP off"
 	end)
 
 	local tg = Card(cols[1], "Overhead Tag", 2)
@@ -3336,8 +3235,8 @@ local function buildVisuals(cols)
 	SliderRow(ds, 2, false, { "Max Distance (Studs)", 50, 1500, CFG.MaxDistance, "", 0 }, CFG.MaxDistance, E.setMaxDistance)
 	ToggleRow(ds, 3, false, "Fade Near the Limit", "Fade out over the last 30% of the range", CFG.RangeFade, function(v) CFG.RangeFade = v end)
 	DropRow(ds, 4, false, "Colours", CFG.PresetOrder, CFG.ActivePreset, E.setPreset)
-	SliderRow(ds, 5, false, { "Fill Transparency", 0, 1, CFG.FillAlpha, "", 2 }, CFG.FillAlpha, function(v) CFG.FillAlpha = v end)
-	SliderRow(ds, 6, false, { "Outline Transparency", 0, 1, CFG.StrokeAlpha, "", 2 }, CFG.StrokeAlpha, function(v) CFG.StrokeAlpha = v end)
+	SliderRow(ds, 5, false, { "Line Thickness (px)", 1, 4, CFG.LineThickness, "", 1 }, CFG.LineThickness, function(v) CFG.LineThickness = v end)
+	SliderRow(ds, 6, false, { "Line Transparency", 0, 0.9, CFG.StrokeAlpha, "", 2 }, CFG.StrokeAlpha, function(v) CFG.StrokeAlpha = v end)
 
 	local th = Card(cols[2], "Throwables", 2)
 	ToggleRow(th, 1, true, "Grenades", "Live grenades with their distance, through walls", GS.grenadeEsp, GF.setGrenadeEsp)
