@@ -17,6 +17,7 @@ The loader checks which game you're in (`game.GameId`, falling back to `game.Pla
 | [`adam`](adam/) | Legends Of Speed (GameId 1119466531) | Hub UI: auto orbs / gems / rebirth, races, hoops, chests, crystals, pets & trails, teleports, ESP, movement |
 | [`eve`](eve/) | Deadline (GameId 4283416256) | ESP Suite port: ESP of living players (teams from the on-screen name tags, health bars), time & fog override, sound rings, fullbright, no spread / recoil, hitmarker |
 | [`abel`](abel/) | driving game (GameId 10768476566, PlaceId 120511086614436) | Car power / grip / brakes / drift / drag / downforce / nitrous / damage on your live car, player-car ESP and far-player markers, player stats / spectate / teleport, place and waypoint teleports, time / weather / traffic / drive-through traffic / lighting, FOV and zoom, HUD hide, FPS cap |
+| [`cain`](cain/) | NATO vs PACT shooter (GameId 4750561026) | Player / vehicle / ammo ESP, radar, aim assist with real bullet drop, lead marker, recoil, hitmarker, clear vision, see-through leaves, weather, zoom |
 
 ## Layout
 
@@ -29,6 +30,8 @@ eve/
   main.lua            Eve's script (uses only shared assets)
 abel/
   main.lua            Abel's script (uses only shared assets)
+cain/
+  main.lua            Cain's script (uses only shared assets)
 tools/
   dumper.lua          full-game dumper (not a project; run it on its own)
   decompiler.lua      Luau decompiler + disassembler (bytecode v3-14), used by the dumper

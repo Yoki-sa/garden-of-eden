@@ -28,6 +28,12 @@ local PROJECTS = {
 		gameIds = { 10768476566 },
 		placeIds = { 120511086614436 },
 	},
+	cain = {
+		path = "cain/main.lua",
+		game = "NATO vs PACT shooter",
+		gameIds = { 4750561026 },
+		placeIds = { 13687899540, 92518636938049 },
+	},
 }
 
 local function forThisGame()
