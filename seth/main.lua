@@ -1688,13 +1688,39 @@ do
 	-- isn't there. A car you're inside of only comes back once you're clear of it.
 	-- Keep Scoring: your car has crash sensors (TrafficCollisionFront / Rear / Left / Right) and, beside them, wider
 	-- near-miss boxes (TrafficHitboxLeft / Right). Traffic stays normal, so passes count as always, and one car is
-	-- switched off only while a crash sensor is about to touch it (LEAD seconds ahead) or is inside it.
-	local LEAD, MARGIN = 0.25, 0.35
+	-- switched off only while a crash sensor is about to touch it (LEAD seconds ahead) or has just been through it.
+	-- The game stretches each sensor back over the last 0.1 to 0.2 s of travel (TrafficVanishController), so a car
+	-- you've cleared still counts as hit until that stretch has passed it: BACK covers it with room to spare.
+	local LEAD, BACK, MARGIN = 0.25, 0.26, 0.35
 	local SENSORS = { "TrafficCollisionFront", "TrafficCollisionRear", "TrafficCollisionLeft", "TrafficCollisionRight" }
 	local sensors, sensorsOf = {}, nil
+	local trail = {}                                        -- sensor -> { { time, position }, ... }, oldest first
+	-- the sensor's box stretched over everywhere it has been in the last BACK seconds, along its own axes
+	E.stretch = function(p, now)
+		local q, cf, pos, size = trail[p], p.CFrame, p.Position, p.Size
+		if not q then q = {}; trail[p] = q end
+		local last = q[#q]
+		if last and (now - last[1] > 0.5 or (pos - last[2]).Magnitude > 400) then q = {}; trail[p] = q end    -- respawned
+		q[#q + 1] = { now, pos }
+		while q[2] and now - q[2][1] >= BACK do table.remove(q, 1) end
+		local axes, lo, hi = { cf.RightVector, cf.UpVector, cf.LookVector }, { 0, 0, 0 }, { 0, 0, 0 }
+		for _, e in ipairs(q) do
+			local w = e[2] - pos
+			for i, a in ipairs(axes) do
+				local x = w:Dot(a)
+				lo[i], hi[i] = math.min(lo[i], x), math.max(hi[i], x)
+			end
+		end
+		-- turning swings the far end sideways: by next frame it's this much further over
+		local swing = 0
+		if q.look then swing = math.abs(q.look:Dot(axes[1])) * (hi[3] - lo[3]) * 1.5 end
+		q.look = axes[3]
+		return { CFrame = cf, Size = Vector3.new(size.X + hi[1] - lo[1] + swing * 2, size.Y + hi[2] - lo[2], size.Z + hi[3] - lo[3]),
+			Position = pos + axes[1] * ((lo[1] + hi[1]) / 2) + axes[2] * ((lo[2] + hi[2]) / 2) + axes[3] * ((lo[3] + hi[3]) / 2) }
+	end
 	local function findSensors(c)
 		if sensorsOf == c and #sensors > 0 then return sensors end
-		sensors, sensorsOf = {}, c
+		sensors, sensorsOf, trail = {}, c, {}
 		for _, n in ipairs(SENSORS) do
 			local p = c:FindFirstChild(n, true)
 			if p and p:IsA("BasePart") then sensors[#sensors + 1] = p end
@@ -1731,7 +1757,7 @@ do
 		local box = ghosts[m]
 		ghosts[m], inside[m] = nil, nil
 		if box and box.Parent then box.CanQuery = true end
-		if m.Parent then m:SetAttribute("RaceGhost", nil) end
+		m:SetAttribute("RaceGhost", nil)
 	end
 	E.ghosts = function()
 		local folder = Workspace:FindFirstChild("TrafficFolder")
@@ -1743,15 +1769,18 @@ do
 			if gameGhosts then return end
 			local now = os.clock()
 			if now - E.trafficAt > 0.02 then E.readTraffic(now) end
+			local zones = {}
+			for i, p in ipairs(marks) do zones[i] = E.stretch(p, now) end
+			local near = 250 + me.speed
 			for _, m in ipairs(folder and folder:GetChildren() or {}) do
 				local box = m:FindFirstChild("CoreHitbox")
 				if box and box:IsA("BasePart") and (box.CanQuery or ghosts[m]) then
 					local hit = false
-					if (box.Position - me.pos).Magnitude < 400 then
+					if (box.Position - me.pos).Magnitude < near then
 						-- a car that just appeared has no measured speed yet: the game assumes 77 studs a second too
 						local rel = (E.velOf(m) or box.CFrame.LookVector * 77) - me.vel
-						for _, p in ipairs(marks) do
-							if E.touches(p, box, rel, LEAD) then
+						for i, p in ipairs(marks) do
+							if E.touches(zones[i], box, rel, LEAD) then
 								hit = true
 								if not inside[m] and E.touches(p, box, rel, 0) then inside[m] = true; GF.avoided += 1 end
 								break
@@ -1769,11 +1798,46 @@ do
 		elseif next(ghosts) then
 			if gameGhosts then return end
 			for m, box in pairs(ghosts) do
-				if not (me and box.Parent) or (box.Position - me.pos).Magnitude > me.hl + 16 then solid(m) end
+				if not (me and box.Parent) or (box.Position - me.pos).Magnitude > me.hl + 16 + me.speed * BACK then solid(m) end
 			end
 		end
-		for m in pairs(ghosts) do if not m.Parent then ghosts[m], inside[m] = nil, nil end end
+		-- the game keeps cars that drove off and uses them again: hand them back switched on
+		for m in pairs(ghosts) do if not m.Parent then solid(m) end end
 	end
+	-- a crash that still gets through is written to the log with what was around, so the cause can be seen
+	GF.crashReport = function()
+		local me = E.me()
+		if not me then return "crash, not in a car" end
+		local right, rows = me.fwd:Cross(Vector3.new(0, 1, 0)), {}
+		local function row(kind, pos, extra)
+			local d = pos - me.pos
+			rows[#rows + 1] = { d.Magnitude, ("%s ahead %.0f right %.1f up %.1f %s"):format(kind, d:Dot(me.fwd), d:Dot(right), d.Y, extra) }
+		end
+		local folder = Workspace:FindFirstChild("TrafficFolder")
+		for _, m in ipairs(folder and folder:GetChildren() or {}) do
+			local box = m:FindFirstChild("CoreHitbox")
+			if box then row("traffic", box.Position, box.CanQuery and "ON" or "off") end
+		end
+		for _, c in ipairs(CollectionService:GetTagged("PlayerCar")) do
+			local seat = c ~= me.car and c:FindFirstChild("DriveSeat")
+			if seat then row("player car", seat.Position, "") end
+		end
+		for _, c in ipairs(E.cops) do row(c.kind, c.pos, "") end
+		table.sort(rows, function(a, b) return a[1] < b[1] end)
+		local out = {}
+		for i = 1, math.min(#rows, 5) do out[i] = rows[i][2] end
+		return ("crash at %.0f mph, through traffic %s (%s), %d sensors, half width %.1f | %s"):format(me.speed * MPH, GS.ghost and "on" or "off",
+			GS.ghostMode, #sensors, me.hw, table.concat(out, " ; "))
+	end
+	local crashAt = -10
+	local function crashed(from)
+		if os.clock() - crashAt < 1 then return end
+		crashAt = os.clock()
+		local ok, text = pcall(GF.crashReport)
+		elog(from .. ": " .. tostring(text))
+	end
+	pcall(function() root:add(ReplicatedStorage.CrashUIBridge.Event:Connect(function() crashed("client") end)) end)
+	pcall(function() root:add(LocalPlayer:GetAttributeChangedSignal("TrafficCrashSerial"):Connect(function() crashed("serial") end)) end)
 	GF.ghostStatus = function()
 		if GS.ghost and GS.ghostMode == "Keep Scoring" and car and sensorsOf == car and #sensors == 0 then return "no sensors on this car: all traffic off" end
 		return tostring(GF.avoided)

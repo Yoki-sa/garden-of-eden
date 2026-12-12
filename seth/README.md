@@ -19,7 +19,7 @@ How the car features work:
 
 - The drive script (A-Chassis) rereads the car's tune table every frame, so Seth scales its numbers there. When the garage rewrites one, that becomes the new stock value.
 - Electric cars read their power once at the start, so More Power does nothing for them; Boost does.
-- Traffic has no solid parts. Driving through it switches off the hitboxes' `CanQuery` and sets `RaceGhost`, what the game does itself for a moment after a restart (`RaceTrafficGhostController`). **Keep Scoring** does that to one car at a time, only while one of your car's crash sensors (`TrafficCollisionFront/Rear/Left/Right`) is touching it or would within 0.25 s. The separate near-miss boxes (`TrafficHitboxLeft/Right`) still meet normal traffic. **Everything** switches all traffic off, so passes may not score.
+- Traffic has no solid parts. Driving through it switches off the hitboxes' `CanQuery` and sets `RaceGhost`, what the game does itself for a moment after a restart (`RaceTrafficGhostController`). **Keep Scoring** does that to one car at a time, only while one of your car's crash sensors (`TrafficCollisionFront/Rear/Left/Right`) is touching it, would within 0.25 s, or has been through it in the last 0.26 s (the game stretches the sensors back along your recent travel). In sharp bends that costs about 5% of close passes. Crashes that still happen are written to `session.log` with what was around you. The separate near-miss boxes (`TrafficHitboxLeft/Right`) still meet normal traffic. **Everything** switches all traffic off, so passes may not score.
 - `CarSpeedLimits` lists a highest believable speed per car; the Car tab shows yours.
 
 Not done: sending made-up points or touching the game's protected scoring script.
