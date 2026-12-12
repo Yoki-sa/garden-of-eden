@@ -818,8 +818,9 @@ end
 --    workspace.RoadsidePatrols and go after anyone above 126 mph.
 --  * 1 stud a second is 0.49 mph (Shared.SpeedUnits).
 --  * Weather and sky are picked through Remotes.WeatherBridge / SkyboxBridge, the events its own settings use.
--- Seth only looks. Crashes, near misses and points are decided by the game's own protected script; nothing here
--- touches that script, your car or the traffic. The only thing it ever sends is the claim button's requests.
+-- Crashes, near misses and points are decided by the game's own protected script. Seth never touches that script or
+-- sends scores: the only thing it sends is the claim button's requests. The Car tab changes your own car's physics
+-- and the traffic's hitboxes, on your side.
 local ContextActionService = ref(game:GetService("ContextActionService"))
 local CollectionService = ref(game:GetService("CollectionService"))
 local Lighting = ref(game:GetService("Lighting"))
@@ -1526,6 +1527,196 @@ do
 	end
 end
 
+------------------------------------------------------------------------------------------------ your car
+-- The car's physics run on your side. Its drive script (A-Chassis) reads the car's tune table again every frame, so
+-- changed numbers work at once; tyres and drag are handled by two small scripts beside it:
+--   Horsepower, BrakeForce, Ratios (gears 1 and up start at index 3), ShiftUpTime / ShiftDnTime   in the tune
+--   TireGripMult, HandbrakeKick                                   attributes on the car, read when they change
+--   Body["Hinge (Body)"].Drag.T.Force                             air drag, written by the car every frame
+-- The garage rewrites the tune when you change parts. A number that isn't the one Seth wrote is therefore the
+-- game's, and becomes the new stock value. Everything goes back when a feature is off or Seth closes.
+do
+	GS.powerOn, GS.power, GS.topOn, GS.top, GS.gripOn, GS.grip, GS.brakesOn, GS.brakes = false, 2, false, 1.3, false, 1.5, false, 2
+	GS.dragOn, GS.drag, GS.slideOn, GS.slide, GS.fastShift = false, 0.3, false, 0.5, false
+	GS.boost, GS.boostPower, GS.boostMax, GS.boostKey = false, 40, 250, "LeftAlt"
+	GS.ghost = false
+	local stock = setmetatable({}, { __mode = "k" })       -- tune / car -> { key -> { base, mine } }
+	-- want(base) returns the number to use, or nil for the game's own
+	local function apply(o, key, get, set, want)
+		local cur = get(o, key)
+		local s = stock[o]
+		local rec = s and s[key]
+		if rec and (type(cur) ~= "number" or math.abs(cur - rec.mine) > 1e-6) then rec = nil; s[key] = nil end
+		if type(cur) ~= "number" then return end
+		local base = rec and rec.base or cur
+		local v = want and want(base)
+		if v == nil then
+			if rec then set(o, key, base); s[key] = nil end
+			return
+		end
+		if rec and rec.mine == v then return end
+		if not s then s = {}; stock[o] = s end
+		set(o, key, v)
+		s[key] = { base = base, mine = get(o, key), get = get, set = set }
+	end
+	local function tGet(t, k) return t[k] end
+	local function tSet(t, k, v) t[k] = v end
+	local function aGet(o, k) return o:GetAttribute(k) end
+	local function aSet(o, k, v) o:SetAttribute(k, v) end
+	local function times(on, k) return on and function(b) return b * k end or nil end
+
+	local car, tune, why
+	local function findTune(c)
+		local m = c:FindFirstChild("A-Chassis Tune")
+		if not m then return nil, "this car has no tune" end
+		if c:GetAttribute("BaseHorsepower") == nil then return nil, "waiting for the game to set the car up" end
+		local ok, t = pcall(require, m)
+		if not ok or type(t) ~= "table" or type(t.Ratios) ~= "table" then return nil, "couldn't read this car's tune" end
+		return t
+	end
+	local function applyTune(t)
+		apply(t, "Horsepower", tGet, tSet, times(GS.powerOn, GS.power))
+		apply(t, "BrakeForce", tGet, tSet, times(GS.brakesOn, GS.brakes))
+		local quick = GS.fastShift and function(b) return math.min(b, 0.03) end or nil
+		apply(t, "ShiftUpTime", tGet, tSet, quick)
+		apply(t, "ShiftDnTime", tGet, tSet, quick)
+		-- top speed: first gear stays as it is, each gear after it is stretched a bit more, the last one fully
+		local n = #t.Ratios - 2
+		for i = 1, n do
+			local k = GS.topOn and GS.top ^ (n > 1 and (i - 1) / (n - 1) or 1) or 1
+			apply(t.Ratios, i + 2, tGet, tSet, k ~= 1 and function(b) return b / k end or nil)
+		end
+	end
+	local function applyCar(c)
+		apply(c, "TireGripMult", aGet, aSet, times(GS.gripOn, GS.grip))
+		apply(c, "HandbrakeKick", aGet, aSet, GS.slideOn and function() return GS.slide end or nil)
+	end
+	local function putBack(o)
+		local s = stock[o]
+		if not s then return end
+		stock[o] = nil
+		for key, rec in pairs(s) do pcall(function()
+			local cur = rec.get(o, key)
+			if type(cur) == "number" and math.abs(cur - rec.mine) < 1e-6 then rec.set(o, key, rec.base) end
+		end) end
+	end
+	local function leave()
+		if tune then putBack(tune); putBack(tune.Ratios) end
+		if car then putBack(car) end
+		car, tune = nil, nil
+	end
+	local failed = false
+	GF.applyCar = function()
+		local me = E.me()
+		local c = me and me.car
+		if c ~= car then leave(); car = c end
+		if not c then why = "get in a car" return end
+		if not tune then tune, why = findTune(c) end
+		if tune then
+			applyTune(tune)
+			applyCar(c)
+			why = nil
+		end
+	end
+	GF.carStatus = function()
+		if why then return why end
+		if not tune then return "get in a car" end
+		if tune.Engine == false then return "electric: power won't change, use Boost" end
+		return ("%s hp"):format(GF.comma(tune.Horsepower or 0))
+	end
+
+	-- the fastest the game says this car should ever go (CarSpeedLimits.ceilingFor)
+	local Limits
+	pcall(function() Limits = require(ReplicatedStorage.CarSpeedLimits) end)
+	GF.speedCeiling = function()
+		if not (car and Limits) then return "-" end
+		local ok, v = pcall(Limits.ceilingFor, car)
+		return ok and type(v) == "number" and E.speedText(v) or "-"
+	end
+
+	local acc = 1
+	root:add(RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		if acc < 0.25 then return end
+		acc = 0
+		local ok, err = pcall(GF.applyCar)
+		if not ok and not failed then failed = true; elog("car error: " .. tostring(err)); notify("Car", tostring(err)) end
+	end))
+
+	-- air drag: the car writes the force on Heartbeat, so it's scaled once, just before the next physics step
+	local wrote
+	root:add(RunService.Stepped:Connect(function()
+		if not (GS.dragOn and car) then wrote = nil return end
+		pcall(function()
+			local f = car.Body["Hinge (Body)"].Drag.T
+			if wrote and f.Force == wrote then return end
+			f.Force = f.Force * GS.drag
+			wrote = f.Force
+		end)
+	end))
+
+	-- boost: pushes every loose part of the car forward together while the key is held, so nothing is pulled apart
+	local parts, partsOf, partsAt = {}, nil, 0
+	E.boost = function(me, dt)
+		if partsOf ~= me.car or os.clock() - partsAt > 3 then
+			parts, partsOf, partsAt = {}, me.car, os.clock()
+			for _, p in ipairs(me.car:GetDescendants()) do
+				if p:IsA("BasePart") and not p.Anchored and p.AssemblyRootPart == p then parts[#parts + 1] = p end
+			end
+		end
+		local dir = me.seat.CFrame.LookVector
+		local room = GS.boostMax / MPH - me.vel:Dot(dir)
+		if room <= 0 then return end
+		local push = dir * math.min(GS.boostPower / MPH * dt, room)
+		for _, p in ipairs(parts) do
+			if p.Parent and not p.Anchored then p.AssemblyLinearVelocity = p.AssemblyLinearVelocity + push end
+		end
+	end
+	root:add(RunService.Heartbeat:Connect(function(dt)
+		if not GS.boost or shown or KEYCAP.active or UIS:GetFocusedTextBox() then return end
+		if not UIS:IsKeyDown(Enum.KeyCode[GS.boostKey] or Enum.KeyCode.LeftAlt) then return end
+		local me = E.me()
+		if me then pcall(E.boost, me, math.min(dt, 0.05)) end
+	end))
+
+	-- drive through traffic: the same thing the game does for a moment after a restart (RaceTrafficGhostController).
+	-- Traffic has no solid parts; hits are found by asking what's at a place, so a hitbox that can't be asked for
+	-- isn't there. A car you're inside of only comes back once you're clear of it.
+	local ghosts = {}
+	local function solid(m)
+		local box = ghosts[m]
+		ghosts[m] = nil
+		if box and box.Parent then box.CanQuery = true end
+		if m.Parent then m:SetAttribute("RaceGhost", nil) end
+	end
+	E.ghosts = function()
+		local folder = Workspace:FindFirstChild("TrafficFolder")
+		if GS.ghost then
+			for _, m in ipairs(folder and folder:GetChildren() or {}) do
+				local box = m:FindFirstChild("CoreHitbox")
+				if box and box:IsA("BasePart") and (box.CanQuery or ghosts[m]) then
+					ghosts[m] = box
+					if box.CanQuery then box.CanQuery = false end
+					if m:GetAttribute("RaceGhost") ~= true then m:SetAttribute("RaceGhost", true) end
+				end
+			end
+		elseif next(ghosts) then
+			local untilT = LocalPlayer:GetAttribute("TrafficGhostUntil")
+			if type(untilT) == "number" and Workspace:GetServerTimeNow() < untilT then return end
+			local me = E.me()
+			for m, box in pairs(ghosts) do
+				if not (me and box.Parent) or (box.Position - me.pos).Magnitude > me.hl + 16 then solid(m) end
+			end
+		end
+		for m in pairs(ghosts) do if not m.Parent then ghosts[m] = nil end end
+	end
+	root:add(RunService.Heartbeat:Connect(function() pcall(E.ghosts) end))
+	root:add(function()
+		leave()
+		for m in pairs(ghosts) do pcall(solid, m) end
+	end)
+end
+
 ------------------------------------------------------------------------------------------------ light, weather, sky
 do
 	GS.fullbright, GS.noFog, GS.timeOn, GS.time, GS.weather, GS.sky = false, false, false, 12, "Game", "Game"
@@ -1911,6 +2102,39 @@ local function buildTraffic(cols)
 	Num(r, 3, false, { "Size (px)", 120, 320, GS.radarSize, "", 0 }, "radarSize")
 end
 
+-- Car: how it drives. A switch with its amount under it, so off always means stock
+local function buildCar(cols)
+	local e = Card(cols[1], "Engine & Gears", 1)
+	Flag(e, 1, true, "More Power", "Multiplies your engine's horsepower", "powerOn")
+	Num(e, 2, false, { "Power (x)", 1, 6, GS.power, "", 1 }, "power")
+	Flag(e, 3, false, "Higher Top Speed", "Longer gears; needs power to pull them", "topOn")
+	Num(e, 4, false, { "Gearing (x)", 1, 3, GS.top, "", 2 }, "top")
+	Flag(e, 5, false, "Less Air Drag", "Air holds you back less at speed", "dragOn")
+	Num(e, 6, false, { "Drag Left (0 = none)", 0, 1, GS.drag, "", 2 }, "drag")
+	Flag(e, 7, false, "Instant Shifts", "No pause between gears", "fastShift")
+	StatusRow(e, 8, false, "Your Car", 0.5, GF.carStatus)
+	StatusRow(e, 9, false, "Game's Limit for It", 1, GF.speedCeiling)
+	SubLabel(e, 10, "The game lists a highest believable speed for every car. Going past it is the easiest thing for the server to notice.")
+
+	local h = Card(cols[2], "Handling", 1)
+	Flag(h, 1, true, "More Grip", "Tyres hold harder in corners and off the line", "gripOn")
+	Num(h, 2, false, { "Grip (x)", 0.5, 3, GS.grip, "", 2 }, "grip")
+	Flag(h, 3, false, "Stronger Brakes", "Stops shorter; works best with more grip", "brakesOn")
+	Num(h, 4, false, { "Brakes (x)", 1, 5, GS.brakes, "", 1 }, "brakes")
+	Flag(h, 5, false, "Sliding Handbrake", "Rear tyres let go when you pull it", "slideOn")
+	Num(h, 6, false, { "Slide", 0.1, 0.9, GS.slide, "", 2 }, "slide")
+
+	local b = Card(cols[2], "Boost", 2)
+	Flag(b, 1, true, "Boost", "Hold the key to be pushed forward; works on electric cars too", "boost")
+	Num(b, 2, false, { "Push (mph per second)", 10, 150, GS.boostPower, "", 0 }, "boostPower")
+	Num(b, 3, false, { "Stops At (mph)", 50, 600, GS.boostMax, "", 0 }, "boostMax")
+	KeyRow(b, 4, false, "Boost Key", "Hold to boost", function() return Enum.KeyCode[GS.boostKey] or Enum.KeyCode.LeftAlt end,
+		function(k) GS.boostKey = k.Name end)
+
+	local t = Card(cols[1], "Traffic", 2)
+	Flag(t, 1, true, "Drive Through Traffic", "Traffic can't hit you; you may not score passes either", "ghost")
+end
+
 -- Police & players
 local function buildPolice(cols)
 	local p = Card(cols[1], "Police", 1)
@@ -2002,6 +2226,7 @@ end
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
 	{ id = "traffic", icon = "gauge", name = "Traffic", desc = "See which path is clear, what you're about to hit, and everything around you.", build = buildTraffic },
+	{ id = "car", icon = "sliders-horizontal", name = "Car", desc = "Power, top speed, grip, brakes, boost, and driving through traffic.", build = buildCar },
 	{ id = "police", icon = "shield", name = "Police", desc = "Patrols and chase cars before you reach them, and the other drivers.", build = buildPolice },
 	{ id = "garage", icon = "activity", name = "Garage", desc = "The best car for your money, acceleration times, your session and rewards.", build = buildGarage },
 	{ id = "view", icon = "monitor", name = "View", desc = "Weather, sky, light, field of view and zoom, on your side only.", build = buildView },
