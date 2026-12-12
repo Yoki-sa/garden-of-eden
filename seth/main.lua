@@ -922,8 +922,10 @@ do
 	end
 	-- traffic near you, with its measured velocity. Models are reused for new cars, so a jump or a new id starts over.
 	local known = setmetatable({}, { __mode = "k" })
-	E.traffic = {}
+	E.traffic, E.trafficAt = {}, -1
+	E.velOf = function(m) return known[m] and known[m].vel end
 	E.readTraffic = function(now)
+		E.trafficAt = now
 		local out = {}
 		local folder = Workspace:FindFirstChild("TrafficFolder")
 		for _, m in ipairs(folder and folder:GetChildren() or {}) do
@@ -1539,7 +1541,9 @@ do
 	GS.powerOn, GS.power, GS.topOn, GS.top, GS.gripOn, GS.grip, GS.brakesOn, GS.brakes = false, 2, false, 1.3, false, 1.5, false, 2
 	GS.dragOn, GS.drag, GS.slideOn, GS.slide, GS.fastShift = false, 0.3, false, 0.5, false
 	GS.boost, GS.boostPower, GS.boostMax, GS.boostKey = false, 40, 250, "LeftAlt"
-	GS.ghost = false
+	GS.ghost, GS.ghostMode = false, "Keep Scoring"
+	GF.GHOST_MODES = { "Keep Scoring", "Everything" }
+	GF.avoided = 0
 	local stock = setmetatable({}, { __mode = "k" })       -- tune / car -> { key -> { base, mine } }
 	-- want(base) returns the number to use, or nil for the game's own
 	local function apply(o, key, get, set, want)
@@ -1682,33 +1686,97 @@ do
 	-- drive through traffic: the same thing the game does for a moment after a restart (RaceTrafficGhostController).
 	-- Traffic has no solid parts; hits are found by asking what's at a place, so a hitbox that can't be asked for
 	-- isn't there. A car you're inside of only comes back once you're clear of it.
-	local ghosts = {}
+	-- Keep Scoring: your car has crash sensors (TrafficCollisionFront / Rear / Left / Right) and, beside them, wider
+	-- near-miss boxes (TrafficHitboxLeft / Right). Traffic stays normal, so passes count as always, and one car is
+	-- switched off only while a crash sensor is about to touch it (LEAD seconds ahead) or is inside it.
+	local LEAD, MARGIN = 0.25, 0.35
+	local SENSORS = { "TrafficCollisionFront", "TrafficCollisionRear", "TrafficCollisionLeft", "TrafficCollisionRight" }
+	local sensors, sensorsOf = {}, nil
+	local function findSensors(c)
+		if sensorsOf == c and #sensors > 0 then return sensors end
+		sensors, sensorsOf = {}, c
+		for _, n in ipairs(SENSORS) do
+			local p = c:FindFirstChild(n, true)
+			if p and p:IsA("BasePart") then sensors[#sensors + 1] = p end
+		end
+		return sensors
+	end
+	-- does `box`, moving at `rel` as seen from the sensor, touch it within `lead` seconds? (a moving point against the
+	-- sensor grown by the box's size, one axis at a time)
+	E.touches = function(sensor, box, rel, lead)
+		local a, b = sensor.CFrame, box.CFrame
+		local d, sa, sb = box.Position - sensor.Position, sensor.Size, box.Size
+		local t0, t1 = 0, lead
+		for i, axis in ipairs({ a.RightVector, a.UpVector, a.LookVector }) do
+			local half = (i == 1 and sa.X or i == 2 and sa.Y or sa.Z) / 2 + MARGIN
+				+ (math.abs(b.RightVector:Dot(axis)) * sb.X + math.abs(b.UpVector:Dot(axis)) * sb.Y + math.abs(b.LookVector:Dot(axis)) * sb.Z) / 2
+			local p, v = d:Dot(axis), rel:Dot(axis)
+			if math.abs(v) < 1e-4 then
+				if math.abs(p) > half then return false end
+			else
+				local x, y = (-half - p) / v, (half - p) / v
+				t0, t1 = math.max(t0, math.min(x, y)), math.min(t1, math.max(x, y))
+				if t0 > t1 then return false end
+			end
+		end
+		return true
+	end
+	local ghosts, inside = {}, {}
+	local function hide(m, box)
+		ghosts[m] = box
+		if box.CanQuery then box.CanQuery = false end
+		if m:GetAttribute("RaceGhost") ~= true then m:SetAttribute("RaceGhost", true) end
+	end
 	local function solid(m)
 		local box = ghosts[m]
-		ghosts[m] = nil
+		ghosts[m], inside[m] = nil, nil
 		if box and box.Parent then box.CanQuery = true end
 		if m.Parent then m:SetAttribute("RaceGhost", nil) end
 	end
 	E.ghosts = function()
 		local folder = Workspace:FindFirstChild("TrafficFolder")
-		if GS.ghost then
+		local untilT = LocalPlayer:GetAttribute("TrafficGhostUntil")
+		local gameGhosts = type(untilT) == "number" and Workspace:GetServerTimeNow() < untilT
+		local me = (GS.ghost or next(ghosts)) and E.me() or nil
+		local marks = GS.ghost and GS.ghostMode == "Keep Scoring" and me and findSensors(me.car) or nil
+		if marks and #marks > 0 then
+			if gameGhosts then return end
+			local now = os.clock()
+			if now - E.trafficAt > 0.02 then E.readTraffic(now) end
 			for _, m in ipairs(folder and folder:GetChildren() or {}) do
 				local box = m:FindFirstChild("CoreHitbox")
 				if box and box:IsA("BasePart") and (box.CanQuery or ghosts[m]) then
-					ghosts[m] = box
-					if box.CanQuery then box.CanQuery = false end
-					if m:GetAttribute("RaceGhost") ~= true then m:SetAttribute("RaceGhost", true) end
+					local hit = false
+					if (box.Position - me.pos).Magnitude < 400 then
+						-- a car that just appeared has no measured speed yet: the game assumes 77 studs a second too
+						local rel = (E.velOf(m) or box.CFrame.LookVector * 77) - me.vel
+						for _, p in ipairs(marks) do
+							if E.touches(p, box, rel, LEAD) then
+								hit = true
+								if not inside[m] and E.touches(p, box, rel, 0) then inside[m] = true; GF.avoided += 1 end
+								break
+							end
+						end
+					end
+					if hit then hide(m, box) elseif ghosts[m] then solid(m) end
 				end
 			end
+		elseif GS.ghost and me then
+			for _, m in ipairs(folder and folder:GetChildren() or {}) do
+				local box = m:FindFirstChild("CoreHitbox")
+				if box and box:IsA("BasePart") and (box.CanQuery or ghosts[m]) then hide(m, box) end
+			end
 		elseif next(ghosts) then
-			local untilT = LocalPlayer:GetAttribute("TrafficGhostUntil")
-			if type(untilT) == "number" and Workspace:GetServerTimeNow() < untilT then return end
-			local me = E.me()
+			if gameGhosts then return end
 			for m, box in pairs(ghosts) do
 				if not (me and box.Parent) or (box.Position - me.pos).Magnitude > me.hl + 16 then solid(m) end
 			end
 		end
-		for m in pairs(ghosts) do if not m.Parent then ghosts[m] = nil end end
+		for m in pairs(ghosts) do if not m.Parent then ghosts[m], inside[m] = nil, nil end end
+	end
+	GF.ghostStatus = function()
+		if GS.ghost and GS.ghostMode == "Keep Scoring" and car and sensorsOf == car and #sensors == 0 then return "no sensors on this car: all traffic off" end
+		return tostring(GF.avoided)
 	end
 	root:add(RunService.Heartbeat:Connect(function() pcall(E.ghosts) end))
 	root:add(function()
@@ -2132,7 +2200,10 @@ local function buildCar(cols)
 		function(k) GS.boostKey = k.Name end)
 
 	local t = Card(cols[1], "Traffic", 2)
-	Flag(t, 1, true, "Drive Through Traffic", "Traffic can't hit you; you may not score passes either", "ghost")
+	Flag(t, 1, true, "Drive Through Traffic", "Traffic can't hit you", "ghost")
+	DropRow(t, 2, false, "Mode", GF.GHOST_MODES, GS.ghostMode, function(v) GS.ghostMode = v end, 160)
+	StatusRow(t, 3, false, "Crashes Avoided", 0.5, GF.ghostStatus)
+	SubLabel(t, 4, "Keep Scoring only lets a car through when you'd hit it, so close passes still count. A car you drive straight through doesn't.")
 end
 
 -- Police & players
