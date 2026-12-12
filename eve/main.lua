@@ -1426,6 +1426,9 @@ local function countActive()
 	return n
 end
 
+-- a block of its own: Luau allows 200 locals per function, and Potassium counts every one of them
+local applyTagParts, clearAll, refreshFolders, scan, setEnabled, triggerTacticalPulse
+do
 local function removeESP(model)
 	local entry = active[model]
 	if not entry then return end
@@ -1566,7 +1569,7 @@ local function createEntry()
 	e.hpBack, e.hpFill = back, fill
 	return e
 end
-local function applyTagParts(e)
+function applyTagParts(e)
 	e.nameLbl.Visible = CFG.ShowNames
 	e.distLbl.Visible = CFG.ShowTeamLabel or CFG.ShowDistance or CFG.ShowWeapon
 	if not CFG.ShowHealth then e.hpBack.Visible = false end
@@ -1603,7 +1606,7 @@ local function addOrUpdateESP(model)
 	if e.lastName ~= displayName then e.lastName = displayName; e.nameLbl.Text = displayName end
 end
 
-local function clearAll()
+function clearAll()
 	for model in pairs(active) do removeESP(model) end
 	table.clear(ignoreSelf)
 end
@@ -1620,7 +1623,7 @@ local function onModelRemoved(model)
 	removeESP(model)
 	ignoreSelf[model] = nil
 end
-local function refreshFolders()
+function refreshFolders()
 	local folder = Workspace:FindFirstChild("characters")
 	if folder and not hookedFolders[folder] then
 		hookedFolders[folder] = true
@@ -1635,7 +1638,7 @@ table.insert(conns, Workspace.ChildAdded:Connect(function(child)
 end))
 table.insert(conns, CollectionService:GetInstanceRemovedSignal(CFG.AliveTag):Connect(onModelRemoved))
 
-local function scan()
+function scan()
 	pcall(regRefresh)
 	local folder = refreshFolders()
 	if folder then for _, m in ipairs(folder:GetChildren()) do addOrUpdateESP(m) end end
@@ -1648,7 +1651,7 @@ table.insert(conns, LP:GetPropertyChangedSignal("Team"):Connect(function()
 	if enabled then scan() end
 end))
 
-local function setEnabled(state)
+function setEnabled(state)
 	pulseToken += 1
 	if enabled == state then return end
 	enabled = state
@@ -1656,7 +1659,7 @@ local function setEnabled(state)
 	syncMasterToggleUI(enabled)
 end
 
-local function triggerTacticalPulse()
+function triggerTacticalPulse()
 	setEnabled(true)
 	local myToken = pulseToken
 	task.delay(CFG.PulseDuration, function()
@@ -1802,6 +1805,7 @@ table.insert(conns, RunService.RenderStepped:Connect(function(dt)
 		notify("ESP error", tostring(err))
 	end
 end))
+end
 
 local origClockTime = Lighting.ClockTime
 local origFogEnd    = Lighting.FogEnd
