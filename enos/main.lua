@@ -2259,6 +2259,159 @@ do
 	end
 end
 
+------------------------------------------------------------------------------------------------ Christmas world: appraisal, Cheer shop, North Star, wishes
+-- The event world ("Workshop", Libraries.Winter):
+--   * Your workshop's gifts fill Santa's sack (Winter "Gifts"). Once Gifts reach the quota's Goal the game offers
+--     Appraise (WinterAppraise): it pays Cheer and raises Niceness. Reaching TagGoal upgrade-tagged gifts first
+--     makes it Perfect, which scores the most.
+--   * The Cheer shop sells Winter.Shop gifts (WinterBuyGift(index)).
+--   * The North Star (item 660, once): stand on the Ice Star, look at the North Star from first person within 9
+--     degrees for 5 s, and the game's own NorthStar script claims it. Enos only sets up the standing and looking.
+--   * Wishes (24 for each Wishing Star found) are all spent in one WinterMakeWishes({ {Kind, Key, Count} }).
+do
+	GS.autoAppraise, GS.appraisePerfect, GS.appraiseWait = false, true, 10
+	GS.autoCheerShop, GS.wishOn, GS.wishFor = false, "Cosmite", ""
+	GF.WISH_FOR = { "Cosmite", "Reincarnites", "An Item" }
+	GF.worldText = "-"
+	local function W(k) return E.getU("Winter", k) end
+	local function quota()
+		local Wl = E.Winter
+		if not (Wl and Wl.Quota) then return nil end
+		local ok, _, q = pcall(Wl.Quota, tonumber(W("Niceness")) or 0)
+		return ok and type(q) == "table" and q or nil
+	end
+	local inWorld = function() return E.Winter and LocalPlayer:GetAttribute("World") == E.Winter.World end
+
+	-- appraisal
+	local fullSince
+	E.appraiseStep = function(now)
+		local q = quota()
+		local gifts, tags = tonumber(W("Gifts")) or 0, tonumber(W("TagGifts")) or 0
+		if not q or q.Goal <= 0 or gifts < q.Goal then fullSince = nil return false end
+		fullSince = fullSince or now
+		local perfect = tags >= q.TagGoal
+		if GS.appraisePerfect and not perfect and now - fullSince < GS.appraiseWait * 60 then
+			GF.worldText = ("sack full, waiting for upgrade tags (%d / %d)"):format(tags, q.TagGoal)
+			return false
+		end
+		if not inWorld() then GF.worldText = "sack full: go to the Christmas world to be appraised" return false end
+		local ok = E.request("WinterAppraise")
+		GF.worldText = ok and (perfect and "appraised (Perfect)" or "appraised") or "the game refused the appraisal"
+		if ok then fullSince = nil end
+		return ok
+	end
+	GF.sackLine = function()
+		local q = quota()
+		if not q then return "-" end
+		return ("%d / %d gifts  ·  %d / %d tags  ·  Niceness %s"):format(math.min(tonumber(W("Gifts")) or 0, q.Goal), q.Goal,
+			tonumber(W("TagGifts")) or 0, q.TagGoal, tostring(W("Niceness") or 0))
+	end
+	GF.appraiseNow = function() GF.queue(function()
+		local q = quota()
+		if not q or (tonumber(W("Gifts")) or 0) < q.Goal then GF.worldText = "the sack isn't full yet" return end
+		GF.worldText = E.request("WinterAppraise") and "appraised" or "the game refused the appraisal"
+	end) end
+
+	-- Cheer shop: each gift you don't have yet, cheapest first
+	E.cheerStep = function()
+		local Wl = E.Winter
+		if not (Wl and Wl.Shop) then return false end
+		local okOpen, open = pcall(Wl.ShopOpen, Workspace:GetServerTimeNow())
+		if okOpen and not open then return false end
+		local cheer = tonumber(W("Currency")) or 0
+		for i, g in ipairs(Wl.Shop) do
+			if not E.getU("Collection", g.Item) and E.owned(g.Item) < 1 and cheer >= g.Price then
+				local ok = E.request("WinterBuyGift", i)
+				GF.worldText = (ok and "bought " or "the shop refused ") .. E.nameOf(g.Item)
+				return ok
+			end
+		end
+		return false
+	end
+	GF.cheerLine = function()
+		local Wl = E.Winter
+		if not (Wl and Wl.Shop) then return "-" end
+		local left = 0
+		for _, g in ipairs(Wl.Shop) do if not E.getU("Collection", g.Item) and E.owned(g.Item) < 1 then left += 1 end end
+		return ("%s Cheer  ·  %d gift%s left to buy"):format(tostring(W("Currency") or 0), left, left == 1 and "" or "s")
+	end
+
+	-- North Star
+	local function pieces()
+		local q = Workspace:FindFirstChild("Christmas World")
+		q = q and q:FindFirstChild("North Star Quest")
+		if not q then return nil end
+		local ice, star = q:FindFirstChild("Ice Star", true), q:FindFirstChild("North Star", true)
+		if ice and ice:IsA("BasePart") and star and star:IsA("BasePart") then return ice, star end
+		return nil
+	end
+	E.hasNorthStar = function() return E.getU("Collection", E.Winter and E.Winter.NorthStar and E.Winter.NorthStar.Item or "660") ~= nil end
+	local gazing = false
+	GF.northStar = function()
+		if gazing then return end
+		if E.hasNorthStar() then GF.worldText = "you already have the North Star" return end
+		local ice, star = pieces()
+		local rootPart, ch = E.root()
+		if not ice then GF.worldText = "go to the Christmas world first (the North Star isn't here)" return end
+		if not rootPart then GF.worldText = "no character" return end
+		gazing = true
+		local cam = Workspace.CurrentCamera
+		local oldType, oldCF = cam.CameraType, cam.CFrame
+		ch:PivotTo(CFrame.new(ice.Position + Vector3.new(0, ice.Size.Y / 2 + 3, 0)))
+		local name, t0 = "enos_star_" .. randomName(), os.clock()
+		GF.worldText = "looking at the North Star..."
+		RunService:BindToRenderStep(name, Enum.RenderPriority.Camera.Value + 1, function()
+			local head = ch:FindFirstChild("Head") or rootPart
+			if not head.Parent or E.hasNorthStar() or os.clock() - t0 > 12 then
+				pcall(function() RunService:UnbindFromRenderStep(name) end)
+				cam.CameraType, cam.CFrame = oldType, oldCF
+				gazing = false
+				GF.worldText = E.hasNorthStar() and "got the North Star" or "no luck: the game didn't accept it (try again at night?)"
+				return
+			end
+			local eye = head.Position + Vector3.new(0, 0.6, 0)
+			cam.CameraType = Enum.CameraType.Scriptable
+			cam.CFrame = CFrame.lookAt(eye, star.Position)
+			cam.Focus = cam.CFrame
+		end)
+	end
+
+	-- wishes
+	E.wishList = function()
+		local n = math.floor(tonumber(W("Wishes")) or 0)
+		if n <= 0 then return nil, "no wishes to make" end
+		if GS.wishOn == "An Item" then
+			local id = E.findItem(GS.wishFor)
+			if not id then return nil, "type the item to wish for" end
+			local m = E.Items.GetItemMap()
+			local okW, can = pcall(E.Winter.Wishable, id, m[id], E.Tiers and E.Tiers[m[id].Tier], false)
+			if okW and not can then return nil, E.nameOf(id) .. " can't be wished for" end
+			return { { "Item", id, n } }, ("%d wish%s for %s"):format(n, n == 1 and "" or "es", E.nameOf(id))
+		end
+		return { { "Currency", GS.wishOn, n } }, ("%d wish%s for %s"):format(n, n == 1 and "" or "es", GS.wishOn)
+	end
+	GF.wishLine = function()
+		local _, text = E.wishList()
+		return text
+	end
+	GF.makeWishes = function() GF.queue(function()
+		local list, text = E.wishList()
+		if not list then GF.worldText = text return end
+		GF.worldText = E.request("WinterMakeWishes", list) == true and ("made " .. text) or "the game refused those wishes"
+	end) end
+
+	table.insert(E.ticks, function(now)
+		if GS.autoAppraise then E.appraiseStep(now) end
+		if GS.autoCheerShop then E.cheerStep() end
+	end)
+	root:add(function()
+		if gazing then
+			local cam = Workspace.CurrentCamera
+			cam.CameraType = Enum.CameraType.Custom
+		end
+	end)
+end
+
 ------------------------------------------------------------------------------------------------ places, codes, your base
 do
 	GF.placeText, GF.codeText = "-", "-"
@@ -2923,6 +3076,24 @@ local function buildEvent(cols)
 	ButtonRow(g, 4, { { "Start", "play", true, function() GF.queue(GF.miniStart) end } })
 	StatusRow(g, 5, false, "Now", 0.5, GF.miniLine)
 	SubLabel(g, 6, "It plays through the game's own controls with a person's reaction times, so the run log is real and the server accepts it.")
+
+	local w = Card(cols[1], "Workshop Appraisal", 5)
+	Flag(w, 1, true, "Auto Appraise", "Have Santa's sack appraised as soon as it's full", "autoAppraise")
+	Flag(w, 2, false, "Wait for Perfect", "Hold off until the upgrade-tag goal is met too", "appraisePerfect")
+	Num(w, 3, false, { "Wait at Most (minutes)", 1, 60, GS.appraiseWait, "", 0 }, "appraiseWait")
+	ButtonRow(w, 4, { { "Appraise Now", "check", true, GF.appraiseNow } })
+	StatusRow(w, 5, false, "Sack", 1, GF.sackLine)
+	StatusRow(w, 6, false, "Last", 0.5, function() return GF.worldText end)
+
+	local c = Card(cols[2], "Cheer, Star & Wishes", 5)
+	Flag(c, 1, true, "Auto Cheer Shop", "Buy each Cheer shop gift you don't have, cheapest first", "autoCheerShop")
+	StatusRow(c, 2, false, "Cheer", 1, GF.cheerLine)
+	ButtonRow(c, 3, { { "Get the North Star", "play", false, function() GF.queue(GF.northStar) end } })
+	DropRow(c, 4, false, "Wish For", GF.WISH_FOR, GS.wishOn, function(v) GS.wishOn = v end, 150)
+	InputRow(c, 5, false, "Item", "Only for An Item", GS.wishFor, "Item name", function(t) GS.wishFor = t end)
+	StatusRow(c, 6, false, "Wishes", 1, GF.wishLine)
+	ButtonRow(c, 7, { { "Make the Wishes", "check", true, GF.makeWishes } })
+	SubLabel(c, 8, "The North Star needs you in the Christmas world; Enos stands you on the Ice Star and looks up for you. Wishes are spent all at once, as the game's own menu does.")
 end
 
 -- Travel: places
@@ -2991,7 +3162,7 @@ local TABS = {
 	{ id = "shop", icon = "tag", name = "Shop", desc = "Buy items and boxes, and see every currency you hold.", build = buildShop },
 	{ id = "items", icon = "square", name = "Items", desc = "Open boxes, craft, salvage, reroll and reignite.", build = buildItems },
 	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily gift, milestones, crates, codes and other claims.", build = buildRewards },
-	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents, ice fishing, minigames, ornaments and the workshop.", build = buildEvent },
+	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents, ice fishing, minigames, ornaments, appraisal, Cheer shop, North Star and wishes.", build = buildEvent },
 	{ id = "travel", icon = "play", name = "Travel", desc = "Teleport to any base or named spot.", build = buildTravel },
 	{ id = "you", icon = "user", name = "You", desc = "Speed, jump, noclip, fly, field of view and zoom.", build = buildYou },
 	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Light, keybinds, HUD, frame rate, server and saved settings.", build = buildMisc },
