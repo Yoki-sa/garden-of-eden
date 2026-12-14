@@ -18,6 +18,7 @@ How it talks to the game:
 
 - Every request the client makes goes through `ReplicatedStorage.Libraries.Communicator`, by name. Each one carries the next number of a random sequence the server checks, and the module drops calls from callers it doesn't trust. Enos asks that same module, from one worker thread of its own, the way the game's buttons do; buttons in the window only queue work for it.
 - "Best" means the game's own `Progression.ProgressionSort` order (tier, then life needed, then rarity), so the auto-pickers choose what the game's menus would list last.
+- Requests are paced so they can't swamp the game: automatic ones go at most once a second and 20 a minute, nothing automatic runs in the first 15 s after loading, and one the game keeps refusing waits longer each time (up to 5 minutes). Button presses aren't held back. Before each call Enos runs the Communicator's own `badCaller` checks; if one would fail, it skips the call, because a failed check knocks the client's request numbers out of step with the server's and the game's own buttons would stop working. Misc › Light › Game Requests shows the count.
 - Money, life and boxes come from the client's copy of your data (`ReplicatedFirst.Client.Libraries.Data`); prices from the game's `Progression` library.
 - Crates spawn on your side and are yours when you touch them; Enos brings each one to you and the game's own touch handler reports it.
 

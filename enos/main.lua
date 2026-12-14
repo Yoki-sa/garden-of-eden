@@ -973,15 +973,54 @@ do
 		if not c then c = E.Comm.listenerFunction(name); channels[name] = c end
 		return c
 	end
+	-- Every call carries the next number of a random sequence the client shares with the server. The Communicator's
+	-- badCaller check, when the function calling it is a C function or the calling thread can't require the module,
+	-- skips a number and kills the call: from then on client and server disagree and every request is refused, the
+	-- game's own buttons included. So Enos runs the same two checks first and refuses its own call instead.
+	local commScript
+	pcall(function() commScript = ReplicatedStorage.Libraries.Communicator end)
+	E.safeToCall = function()
+		local src = debug.info(1, "s")
+		if src == "[C]" or src == "" then return false, "this executor hides the script's source" end
+		if not (commScript and pcall(require, commScript)) then return false, "this thread can't load the game's network module" end
+		return true
+	end
 	-- called on the worker only, and straight from a Lua function, which is what the Communicator checks for
 	E.call = function(name, ...)
 		local c = channel(name)
-		return c:Invoke(...)
+		local r1, r2 = c:Invoke(...)
+		return r1, r2
 	end
+	-- Automatic requests are paced (one a second at most, 20 a minute), a request the game keeps refusing waits
+	-- longer each time (up to 5 minutes), and nothing automatic runs in the first 15 seconds after loading.
+	-- Button presses (jobs) skip the pacing and back-off.
+	local startedAt, lastSent, recent, backoff = os.clock(), -10, {}, {}
+	E.manual = false
+	E.quiet = function() return os.clock() - startedAt < 15 end
+	GF.netText = "-"
 	E.request = function(name, ...)
 		if not E.Comm then return false, "the game's network module wasn't found" end
+		local now = os.clock()
+		if not E.manual then
+			local b = backoff[name]
+			if E.quiet() or (b and now < b.at) or now - lastSent < 1 then return false, "waiting" end
+			while recent[1] and now - recent[1] > 60 do table.remove(recent, 1) end
+			if #recent >= 20 then GF.netText = "paused: 20 automatic requests this minute" return false, "waiting" end
+		end
+		local safe, why = E.safeToCall()
+		if not safe then GF.netText = "requests off: " .. why; elog("request skipped (" .. name .. "): " .. why) return false, why end
+		lastSent = now
+		recent[#recent + 1] = now
 		local ok, a, b = pcall(E.call, name, ...)
 		if not ok then elog(name .. " failed: " .. tostring(a)) end
+		if not E.manual then
+			if ok and a then backoff[name] = nil
+			else
+				local wait = math.min(((backoff[name] and backoff[name].wait) or 2.5) * 2, 300)
+				backoff[name] = { wait = wait, at = now + wait }
+			end
+		end
+		GF.netText = ("%d automatic request%s in the last minute"):format(#recent, #recent == 1 and "" or "s")
 		return ok and a, ok and b or a
 	end
 	GF.queue = function(fn) jobs[#jobs + 1] = fn end
@@ -1023,10 +1062,12 @@ do
 			pcall(E.sample, now)
 			while jobs[1] and alive do
 				local job = table.remove(jobs, 1)
+				E.manual = true
 				local ok, err = pcall(job)
+				E.manual = false
 				if not ok then elog("job failed: " .. tostring(err)) end
 			end
-			for _, t in ipairs(E.ticks) do
+			for _, t in ipairs(E.quiet() and {} or E.ticks) do
 				local ok, err = pcall(t, now)
 				if not ok then elog("auto failed: " .. tostring(err)) end
 			end
@@ -1624,7 +1665,7 @@ do
 				GF.eventText = "storm gifts done, back where you were"
 			end
 		end
-		if GS.autoHandIn and now - lastHandIn > 30 then
+		if GS.autoHandIn and now - lastHandIn > 30 and bit32.band(tonumber(E.getU("Winter", "NotebookFound")) or 0, bit32.bnot(tonumber(E.getU("Winter", "NotebookGiven")) or 0)) ~= 0 then
 			lastHandIn = now
 			local r = E.request("NotebookHandIn")
 			if type(r) == "table" and tonumber(r.Given) and r.Given ~= 0 then GF.eventText = "handed in found presents" end
@@ -2050,8 +2091,20 @@ do
 		local unlocked = tonumber(E.getU("Winter", "Quests")) or 0
 		local claimed = tonumber(E.getU("Winter", "QuestsClaimed")) or 0
 		local got = 0
+		local function done(q)
+			for _, st in ipairs(q.Steps or {}) do
+				if st.Own then
+					if not E.getU("Collection", st.Own) and E.owned(st.Own) < 1 then return false end
+				else
+					local where = W.Tree.Stats and W.Tree.Stats[st.Stat]
+					local have = where and tonumber(E.getU(where[1], where[2])) or 0
+					if have < (st.Need or 0) then return false end
+				end
+			end
+			return true
+		end
 		for i = 1, math.min(unlocked, #W.Tree.Quests) do
-			if not W.QuestClaimed(claimed, i) and E.request("TreeQuestClaim", i) == true then
+			if not W.QuestClaimed(claimed, i) and done(W.Tree.Quests[i]) and E.request("TreeQuestClaim", i) == true then
 				got += 1
 				GF.treeText = "claimed the " .. tostring(W.Tree.Quests[i].Ornament)
 			end
@@ -2218,14 +2271,19 @@ do
 	end
 	local PLAY = { Shuffle = E.playShuffle, Sorting = E.playSorting, Snowball = E.playSnowball }
 
-	local failed, lastPlaying, lastStart = false, false, -100
+	local failed, lastPlaying, lastStart, sawGame = false, false, -100, false
 	root:add(RunService.RenderStepped:Connect(function()
 		if not GS.miniPlay then inst = nil return end
 		local ok, err = pcall(function()
 			local playing = E.Minigame and E.Minigame.IsPlaying and E.Minigame.IsPlaying()
 			if not playing then
-				if lastPlaying then GF.miniRuns += 1; GF.miniText = "run finished" end
-				inst, lastPlaying = nil, false
+				if lastPlaying and sawGame then GF.miniRuns += 1; GF.miniText = "run finished"
+				elseif lastPlaying and GS.miniAgain then
+					GS.miniAgain = false
+					if TOGGLES.miniAgain then TOGGLES.miniAgain.set(false) end
+					GF.miniText = "the game didn't start a run (out of tickets?); Play Again is off"
+				end
+				inst, lastPlaying, sawGame = nil, false, false
 				return
 			end
 			lastPlaying = true
@@ -2233,7 +2291,7 @@ do
 				if os.clock() - instAt < 1 then return end
 				instAt = os.clock()
 				inst = E.findGame()
-				if inst then GF.miniText = "playing " .. tostring(inst.Context.Minigame) end
+				if inst then sawGame = true; GF.miniText = "playing " .. tostring(inst.Context.Minigame) end
 				return
 			end
 			local f = PLAY[inst.Context.Minigame]
@@ -2249,7 +2307,7 @@ do
 		GF.miniText = E.Minigame.Play(GS.miniGame, "Ticketed") and ("starting " .. GS.miniGame) or "the game won't start it right now"
 	end
 	table.insert(E.ticks, function()
-		if GS.miniPlay and GS.miniAgain and E.Minigame and not E.Minigame.IsPlaying() and os.clock() - lastStart > 8 then
+		if GS.miniPlay and GS.miniAgain and E.Minigame and not E.Minigame.IsPlaying() and os.clock() - lastStart > 12 then
 			pcall(GF.miniStart)
 		end
 	end)
@@ -3072,7 +3130,7 @@ local function buildEvent(cols)
 	local g = Card(cols[2], "Minigames", 4)
 	Flag(g, 1, true, "Auto Play", "Plays Shuffle, Sorting and Snowball for you when one is running", "miniPlay")
 	DropRow(g, 2, false, "Game", GF.MINIGAMES, GS.miniGame, function(v) GS.miniGame = v end, 140)
-	Flag(g, 3, false, "Play Again", "Start the next ticketed run when one ends", "miniAgain")
+	Flag(g, 3, false, "Play Again", "Start the next ticketed run when one ends; turns off when the game refuses", "miniAgain")
 	ButtonRow(g, 4, { { "Start", "play", true, function() GF.queue(GF.miniStart) end } })
 	StatusRow(g, 5, false, "Now", 0.5, GF.miniLine)
 	SubLabel(g, 6, "It plays through the game's own controls with a person's reaction times, so the run log is real and the server accepts it.")
@@ -3135,6 +3193,8 @@ local function buildMisc(cols)
 	Flag(l, 2, false, "No Fog", "Clear air", "noFog")
 	Flag(l, 3, false, "Lock Time of Day", "Keep the clock at the time below", "timeOn")
 	Num(l, 4, false, { "Clock Time (0 - 24h)", 0, 24, GS.time, "", 1 }, "time")
+
+	StatusRow(l, 5, false, "Game Requests", 1, function() return GF.netText end)
 
 	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 2)
 	KeyRow(kb, 1, true, "Markers Key", "Turns the markers on and off", function() return CFG.ToggleKey end, E.setToggleKey)
