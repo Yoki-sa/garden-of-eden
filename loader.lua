@@ -40,6 +40,12 @@ local PROJECTS = {
 		gameIds = { 10173311467 },
 		placeIds = { 137228775845999 },
 	},
+	enos = {
+		path = "enos/main.lua",
+		game = "ore tycoon",
+		gameIds = { 7959906233 },
+		placeIds = { 126642046443487 },
+	},
 }
 
 local function forThisGame()
