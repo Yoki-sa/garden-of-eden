@@ -2115,6 +2115,150 @@ do
 	end)
 end
 
+------------------------------------------------------------------------------------------------ Christmas minigames
+-- The workshop's minigames (Snowball, Shuffle, Sorting) report a log of play when they end: picks, sorts, hits,
+-- each with its time. The server replays that log against the round's seed (Libraries.Minigames schedules) and
+-- refuses runs it can't verify, so a made-up log doesn't work. Instead Enos plays: it finds the running game's own
+-- object in memory and calls the same functions its controls call, at times a person could. The log the game
+-- sends is then a real one.
+--   Shuffle   Pick(place) once the pick window opens: the gift ends at Schedule[Round].Ends
+--   Sorting   Send(mat) on a walking, non-decoy toy: Louie is mat -1, Robot mat 1 (the keyboard path)
+--   Snowball  Throw(screen point) at incoming snowballs first, then flying bits, then snowmen; the game picks
+--             the target nearest the point, and its reload time still applies
+do
+	local function gameModule(get)
+		local ok, m = pcall(function() return require(get()) end)
+		return ok and type(m) == "table" and m or nil
+	end
+	local RF = game:GetService("ReplicatedFirst")
+	E.Minigame = gameModule(function() return RF.Client.Libraries.Minigame end)
+	E.MiniLib = gameModule(function() return ReplicatedStorage.Libraries.Minigames end)
+	GS.miniPlay, GS.miniAgain, GS.miniGame = false, false, "Shuffle"
+	GF.MINIGAMES = { "Shuffle", "Sorting", "Snowball" }
+	GF.miniText = "-"
+	GF.miniRuns = 0
+	local MAT = { Louie = -1, Robot = 1 }
+
+	-- the running game's object: a table with Rules and a Context naming the game
+	local inst, instAt = nil, -10
+	E.findGame = function()
+		if not getgc then return nil end
+		local ok, objs = pcall(getgc, true)
+		if not ok or type(objs) ~= "table" then return nil end
+		for _, t in ipairs(objs) do
+			if type(t) == "table" then
+				local ctx = rawget(t, "Context")
+				if type(ctx) == "table" and rawget(t, "Rules") ~= nil and type(rawget(ctx, "Clock")) == "function"
+					and table.find(GF.MINIGAMES, rawget(ctx, "Minigame")) and rawget(t, "Janitor") ~= nil then
+					return t
+				end
+			end
+		end
+		return nil
+	end
+
+	local wait = {}                                         -- per game object: when its next move may come
+	local function human(lo, hi) return lo + math.random() * (hi - lo) end
+	E.playShuffle = function(g, now)
+		if not (g.Running and g:Picking(now)) then return end
+		local w = wait[g]
+		if not w or w.round ~= g.Round then w = { round = g.Round, at = now + human(0.45, 1.1) }; wait[g] = w end
+		if now >= w.at then g:Pick(g.Schedule[g.Round].Ends) end
+	end
+	E.playSorting = function(g, now)
+		if not (g.Running and g:CanGrab(now)) or now - g.LastSort < g.Rules.MinGap then return end
+		local w = wait[g]
+		if w and now < w.at then return end
+		for _, toy in ipairs(g.Live) do
+			local walking = toy.State == "Walking" or (toy.State == "Hopping" and toy.After == "Walking")
+			if walking and not toy.Decoy and MAT[toy.Kind] then
+				g.Hovered = toy
+				g:Send(MAT[toy.Kind])
+				wait[g] = { at = now + human(0.18, 0.32) }
+				return
+			end
+		end
+	end
+	-- the next thing to hit: the snowball that lands first, then the bit that arrives first, then the snowman
+	-- whose throw comes first. Returns a world position and its radius, as the game's own Throw measures them.
+	E.snowTarget = function(g, now)
+		local L = E.MiniLib
+		local best, rank, soon
+		for i = g.Low, #g.Schedule do
+			local s, st = g.Schedule[i], g.States[i]
+			if now < s.At then break end
+			if g:HasThrown(i, now) and not st.BallHitAt then
+				local a, b = L.SnowballBallWindow(s)
+				if a <= now and now <= b and (not rank or rank > 1 or s.Arrive < soon) then best, rank, soon = g:BallAt(i, now), 1, s.Arrive end
+			end
+			for k, bit in pairs(st.Bits or {}) do
+				if not bit.HitAt and bit.Opens <= now and now <= bit.Arrive and (not rank or rank > 2 or (rank == 2 and bit.Arrive < soon)) then
+					best, rank, soon = g:BitAt(i, k, now), 2, bit.Arrive
+				end
+			end
+			if not st.HitAt then
+				local a, b = L.SnowballWindow(s)
+				if a <= now and now <= b and (not rank or (rank == 3 and s.ThrowAt < soon)) then
+					best, rank, soon = (g:Pose(i, now) * CFrame.new(0, g.Height * 0.62, 0)).Position, 3, s.ThrowAt
+				end
+			end
+		end
+		return best, rank
+	end
+	E.playSnowball = function(g, now)
+		if not g.Running or now - g.LastThrow < g.Rules.Reload then return end
+		local w = wait[g]
+		if w and now < w.at then return end
+		local pos = E.snowTarget(g, now)
+		local point = pos and g:Project(pos, 1)
+		if point then
+			g:Throw(point, false)
+			wait[g] = { at = now + human(0.02, 0.12) }
+		end
+	end
+	local PLAY = { Shuffle = E.playShuffle, Sorting = E.playSorting, Snowball = E.playSnowball }
+
+	local failed, lastPlaying, lastStart = false, false, -100
+	root:add(RunService.RenderStepped:Connect(function()
+		if not GS.miniPlay then inst = nil return end
+		local ok, err = pcall(function()
+			local playing = E.Minigame and E.Minigame.IsPlaying and E.Minigame.IsPlaying()
+			if not playing then
+				if lastPlaying then GF.miniRuns += 1; GF.miniText = "run finished" end
+				inst, lastPlaying = nil, false
+				return
+			end
+			lastPlaying = true
+			if not inst or not inst.Janitor then
+				if os.clock() - instAt < 1 then return end
+				instAt = os.clock()
+				inst = E.findGame()
+				if inst then GF.miniText = "playing " .. tostring(inst.Context.Minigame) end
+				return
+			end
+			local f = PLAY[inst.Context.Minigame]
+			if f then f(inst, inst.Context.Clock()) end
+		end)
+		if not ok and not failed then failed = true; elog("minigame error: " .. tostring(err)); notify("Minigames", tostring(err)) end
+	end))
+	-- play again: a new ticketed run once the last one is over (the server refuses when you're out of tickets)
+	GF.miniStart = function()
+		if not (E.Minigame and E.Minigame.Play) then GF.miniText = "the game's minigame module isn't loaded" return end
+		if E.Minigame.IsPlaying() then GF.miniText = "a minigame is already running" return end
+		lastStart = os.clock()
+		GF.miniText = E.Minigame.Play(GS.miniGame, "Ticketed") and ("starting " .. GS.miniGame) or "the game won't start it right now"
+	end
+	table.insert(E.ticks, function()
+		if GS.miniPlay and GS.miniAgain and E.Minigame and not E.Minigame.IsPlaying() and os.clock() - lastStart > 8 then
+			pcall(GF.miniStart)
+		end
+	end)
+	GF.miniLine = function()
+		if not getgc then return "your executor has no getgc" end
+		return ("%s  ·  %d run%s"):format(GF.miniText, GF.miniRuns, GF.miniRuns == 1 and "" or "s")
+	end
+end
+
 ------------------------------------------------------------------------------------------------ places, codes, your base
 do
 	GF.placeText, GF.codeText = "-", "-"
@@ -2771,6 +2915,14 @@ local function buildEvent(cols)
 	ButtonRow(t, 3, { { "Claim Ornaments Now", "check", false, GF.treeNow } })
 	StatusRow(t, 4, false, "Tree", 2, GF.treeLine)
 	StatusRow(t, 5, false, "Last", 0.5, function() return GF.treeText end)
+
+	local g = Card(cols[2], "Minigames", 4)
+	Flag(g, 1, true, "Auto Play", "Plays Shuffle, Sorting and Snowball for you when one is running", "miniPlay")
+	DropRow(g, 2, false, "Game", GF.MINIGAMES, GS.miniGame, function(v) GS.miniGame = v end, 140)
+	Flag(g, 3, false, "Play Again", "Start the next ticketed run when one ends", "miniAgain")
+	ButtonRow(g, 4, { { "Start", "play", true, function() GF.queue(GF.miniStart) end } })
+	StatusRow(g, 5, false, "Now", 0.5, GF.miniLine)
+	SubLabel(g, 6, "It plays through the game's own controls with a person's reaction times, so the run log is real and the server accepts it.")
 end
 
 -- Travel: places
@@ -2839,7 +2991,7 @@ local TABS = {
 	{ id = "shop", icon = "tag", name = "Shop", desc = "Buy items and boxes, and see every currency you hold.", build = buildShop },
 	{ id = "items", icon = "square", name = "Items", desc = "Open boxes, craft, salvage, reroll and reignite.", build = buildItems },
 	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily gift, milestones, crates, codes and other claims.", build = buildRewards },
-	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents, ice fishing, ornaments and the workshop.", build = buildEvent },
+	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents, ice fishing, minigames, ornaments and the workshop.", build = buildEvent },
 	{ id = "travel", icon = "play", name = "Travel", desc = "Teleport to any base or named spot.", build = buildTravel },
 	{ id = "you", icon = "user", name = "You", desc = "Speed, jump, noclip, fly, field of view and zoom.", build = buildYou },
 	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Light, keybinds, HUD, frame rate, server and saved settings.", build = buildMisc },

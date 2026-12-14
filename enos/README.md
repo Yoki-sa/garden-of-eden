@@ -7,7 +7,7 @@ For the ore-factory tycoon (GameId 7959906233): droppers, upgraders and furnaces
 - **Shop** – buy the best item you can afford in any shop (droppers, furnaces, upgraders, machines, Cosmite), or any item by name, in any amount; box shop; every currency you hold.
 - **Items** – open the boxes you own, auto-craft (only new items, or everything), salvage everything (guarded by a switch); reroll hunter (reroll a held item until a named item comes up, within a Reincarnite budget); reignite an item by name, with its cost and odds.
 - **Rewards** – daily gift, milestone auto-claim, crate and lucky block collector, redeem a code; gifting milestones; group, Plus and referral rewards.
-- **Event** – markers through walls (F4) for crates, lost presents and wisps; gift storm collector; auto pick-up and hand-in of lost presents; **ice fishing** (casts, hooks and presses every note on time, sells, buys fishing upgrades and rods); Christmas world portal; collection trophy; tree ornament quests auto-claim; workshop appraisal gift auto-pick.
+- **Event** – markers through walls (F4) for crates, lost presents and wisps; gift storm collector; auto pick-up and hand-in of lost presents; **ice fishing** (casts, hooks and presses every note on time, sells, buys fishing upgrades and rods); Christmas world portal; collection trophy; tree ornament quests auto-claim; workshop appraisal gift auto-pick; **minigames** (Shuffle, Sorting, Snowball) played for you, with optional play-again on tickets.
 - **Travel** – teleport to your base, other players' bases and every named spot on the map.
 - **You** – walk speed, jump power, infinite jump, noclip, fly, field of view, hold-to-zoom (CapsLock).
 - **Misc** – fullbright, no fog, time of day, keybinds (markers F4, menu Right Shift), hide HUD, frame rate cap, rejoin, server hop, save / load / auto-save.
@@ -24,6 +24,8 @@ How it talks to the game:
 Not done:
 
 - Anything that makes ores worth more. Ores are simulated on your side and their upgrades reported to the server (`BulkUpgradeOre2`), so faking those reports would be making money up.
-- Minigame results (`FinishMinigame`): sending a result instead of playing.
+- Made-up minigame results (`FinishMinigame`): the server replays each run's log against its seed and refuses ones it can't verify. Enos plays instead: it finds the running game's object (via `getgc`) and calls the same functions its controls do (`Pick`, `Send`, `Throw`) with a person's reaction times, so the log is real. Maze and Invaders belong to the ended Halloween event; Ingredients and Carving aren't in the Christmas rotation.
+- Faked ore upgrades: `OreSim.Config.ServerAuthority` is true, so the server runs the ores itself and checks the client's touch reports.
+- The obby: the server times it; the client sends no time to change.
 - Cheer and skip-wait, which cost Robux. (The game makes cheer packs free only in its testing universe, 8856380881; your copy is in the public one.)
 - The Halloween event (`Halloween.Ended` is true in this version) and the obby (its time is reported by the client).
