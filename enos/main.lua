@@ -1758,12 +1758,13 @@ do
 
 	-- the game's own WinterFishing listener object. Making a new one with Communicator.listener would wipe the
 	-- game's handlers for it, so the existing object is found in memory instead and Enos's handler joins the game's.
-	local net, netTried = nil, false
+	local net, netTried, probe = nil, -100, nil
 	E.fishNet = function()
-		if net or netTried then return net end
-		netTried = true
+		if net then return net end
+		if os.clock() - netTried < 10 then return nil end
+		netTried = os.clock()
 		if not (getgc and E.Comm) then return nil end
-		local probe = E.Comm.listener("enos_" .. randomName())         -- a name nobody uses, only for its metatable
+		probe = probe or E.Comm.listener("enos_" .. randomName())         -- a name nobody uses, only for its metatable
 		local mt, want = getmetatable(probe), E.sha256("WinterFishing")
 		local ok, objs = pcall(getgc, true)
 		for _, t in ipairs(ok and objs or {}) do
@@ -1801,6 +1802,23 @@ do
 		w = w and w:FindFirstChild("Water")
 		return w and w:IsA("BasePart") and w or nil
 	end
+	-- The ice hole ("Christmas World" > "Ice Fishing") only exists on your side once you're in the fishing area. The
+	-- game gets you there through the Fishing Portal, whose trigger calls shared.WinterFish() (WinterPortal "Fish").
+	local portalTry = -100
+	E.enterFishing = function()
+		if os.clock() - portalTry < 20 then return "waiting for the fishing area to load" end
+		portalTry = os.clock()
+		local xmas = Workspace:FindFirstChild("Christmas World")
+		local portal = xmas and xmas:FindFirstChild("Fishing Portal")
+		local trig = portal and portal:FindFirstChild("FishingTrigger")
+		local _, ch = E.root()
+		if trig and trig:IsA("BasePart") and ch then ch:PivotTo(CFrame.new(trig.Position + Vector3.new(0, 3, 0))) end
+		if type(shared.WinterFish) ~= "function" then return "the game's fishing portal isn't loaded" end
+		local safe, why = E.safeToCall()
+		if not safe then return "requests off: " .. why end
+		shared.WinterFish()
+		return "going through the fishing portal"
+	end
 	E.rod = function()
 		local ch = LocalPlayer.Character
 		for _, t in ipairs(CollectionService:GetTagged(IceFishing and IceFishing.RodTag or "FishingRod")) do
@@ -1832,10 +1850,16 @@ do
 		if not listen() then return getgc and "couldn't find the game's fishing channel" or "your executor has no getgc" end
 		local rootPart, ch = E.root()
 		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
-		local w, rod = water(), E.rod()
-		if not (rootPart and hum and w) then return "go to the Christmas world first" end
-		if not rod then return "you have no fishing rod (the tackle shop by the hole gives one)" end
 		if E.sackFull() then return "paused: Santa's sack is full, appraise it first" end
+		if not (rootPart and hum) then return "no character" end
+		local w, rod = water(), E.rod()
+		if not w then
+			if not (E.Winter and LocalPlayer:GetAttribute("World") == E.Winter.World) then return "go to the Christmas world first" end
+			if not GS.fishGo then return "go through the Fishing Portal (or switch on Go to the Hole)" end
+			if os.clock() - lastMoved < 15 then return "paused while you move around" end
+			return E.enterFishing()
+		end
+		if not rod then return "you have no fishing rod (the tackle shop by the hole gives one)" end
 		local flat = Vector3.new(rootPart.Position.X - w.Position.X, 0, rootPart.Position.Z - w.Position.Z)
 		if flat.Magnitude > IceFishing.Range - 2 then
 			if not GS.fishGo then return "stand by the ice hole (or switch on Go to the Hole)" end
@@ -2487,6 +2511,53 @@ do
 			cam.CameraType = Enum.CameraType.Custom
 		end
 	end)
+end
+
+------------------------------------------------------------------------------------------------ self-check
+-- Everything Enos depends on, tested on load and with the Check Everything button. Each line goes to the session
+-- log too, so a feature that does nothing can be traced to the piece that's missing.
+do
+	GF.checks = {}
+	local function line(name, ok, detail) GF.checks[#GF.checks + 1] = { name = name, ok = ok, detail = detail } end
+	E.selfCheck = function()
+		table.clear(GF.checks)
+		local ready = GF.ready()
+		line("Game libraries", ready == "ready", ready)
+		local safe, why = E.safeToCall()
+		line("Game requests", safe, safe and "can be sent" or why)
+		local okData, loaded = pcall(function() return E.Data and E.Data:IsLoaded() end)
+		line("Your data", okData and loaded == true, okData and loaded and "loaded" or "not loaded yet")
+		line("Your base", E.base() ~= nil, E.base() and E.base().Name or "the game hasn't given you a base")
+		local world = LocalPlayer:GetAttribute("World")
+		line("World", true, world and tostring(world) or "main world")
+		line("Executor", getgc ~= nil and firetouchinterest ~= nil,
+			("getgc %s, firetouchinterest %s"):format(getgc and "yes" or "NO", firetouchinterest and "yes" or "NO"))
+		local net = E.fishNet and E.fishNet()
+		line("Fishing channel", net ~= nil, net and "found" or (getgc and "not found yet (retries every 10 s)" or "needs getgc"))
+		line("Fishing rod", E.rod and E.rod() ~= nil, E.rod and E.rod() and "in your backpack" or "none: the tackle shop by the ice hole gives one")
+		local xmas = Workspace:FindFirstChild("Christmas World")
+		local hole = xmas and xmas:FindFirstChild("Ice Fishing")
+		line("Ice hole", hole ~= nil, hole and "loaded" or (xmas and "not loaded: go through the Fishing Portal" or "the Christmas world isn't loaded"))
+		line("Minigames", E.Minigame ~= nil and E.MiniLib ~= nil, (E.Minigame and E.MiniLib) and "ready" or "the game's minigame modules aren't loaded")
+		local okT, open = pcall(function() return E.Winter.TreeOpen(Workspace:GetServerTimeNow()) end)
+		line("Christmas event", E.Winter ~= nil, E.Winter and (okT and open and "running" or "library loaded, tree closed") or "not loaded")
+		line("Requests sent", true, GF.netText)
+		for _, c in ipairs(GF.checks) do elog(("check  %-16s %s  %s"):format(c.name, c.ok and "ok" or "NO", tostring(c.detail))) end
+		local bad = 0
+		for _, c in ipairs(GF.checks) do if not c.ok then bad += 1 end end
+		GF.checkText = bad == 0 and "everything ready" or (bad .. " thing" .. (bad == 1 and "" or "s") .. " not ready (see below)")
+	end
+	GF.checkText = "running in a few seconds"
+	GF.checkLine = function(i)
+		return function()
+			local c = GF.checks[i]
+			if not c then return "-" end
+			return (c.ok and "" or "NO  ·  ") .. tostring(c.detail)
+		end
+	end
+	GF.checkName = function(i) local c = GF.checks[i]; return c and c.name or "-" end
+	GF.runCheck = function() GF.queue(E.selfCheck) end
+	task.delay(8, GF.runCheck)
 end
 
 ------------------------------------------------------------------------------------------------ places, codes, your base
@@ -3214,6 +3285,15 @@ local function buildMisc(cols)
 	Num(l, 4, false, { "Clock Time (0 - 24h)", 0, 24, GS.time, "", 1 }, "time")
 
 	StatusRow(l, 5, false, "Game Requests", 1, function() return GF.netText end)
+
+	local ck = Card(cols[2], "Check Everything", 3)
+	ButtonRow(ck, 1, { { "Check Everything", "check", true, GF.runCheck } })
+	StatusRow(ck, 2, false, "Result", 0.5, function() return GF.checkText end)
+	for i, name in ipairs({ "Game libraries", "Game requests", "Your data", "Your base", "World", "Executor", "Fishing channel",
+		"Fishing rod", "Ice hole", "Minigames", "Christmas event", "Requests sent" }) do
+		StatusRow(ck, 2 + i, false, name, 1, GF.checkLine(i))
+	end
+	SubLabel(ck, 15, "Runs by itself a few seconds after Enos loads; the results also go to Enos's session log.")
 
 	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 2)
 	KeyRow(kb, 1, true, "Markers Key", "Turns the markers on and off", function() return CFG.ToggleKey end, E.setToggleKey)
