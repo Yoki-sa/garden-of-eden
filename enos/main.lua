@@ -2536,6 +2536,43 @@ do
 	end)
 end
 
+------------------------------------------------------------------------------------------------ click tracer
+-- For the first 40 clicks after loading, the session log gets what was under the mouse: the topmost objects in the
+-- game's screens (PlayerGui) and in Enos's (CoreGui), whether the game said it had handled the click, and whether
+-- a text box had the keyboard. That shows what catches a click meant for one of the game's buttons.
+do
+	local GuiService = game:GetService("GuiService")
+	local traced = 0
+	local function names(list)
+		local out = {}
+		for i = 1, math.min(#list, 5) do
+			local o = list[i]
+			local tag = o:IsA("GuiButton") and " [button]" or (o.Active and " [active]" or "")
+			out[i] = o:GetFullName() .. tag
+		end
+		return #out > 0 and table.concat(out, " | ") or "nothing"
+	end
+	root:add(UIS.InputBegan:Connect(function(i, processed)
+		if traced >= 40 or i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+		traced += 1
+		local x, y = i.Position.X, i.Position.Y
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		local inset = GuiService:GetGuiInset()
+		local function at(container)
+			local ok, list = pcall(function() return container:GetGuiObjectsAtPosition(x, y) end)
+			if ok and #list == 0 then ok, list = pcall(function() return container:GetGuiObjectsAtPosition(x, y + inset.Y) end) end
+			return ok, list
+		end
+		local okP, game_ = at(pg)
+		local okC, mine = at(CoreGui)
+		local box = UIS:GetFocusedTextBox()
+		elog(("click %d at %d,%d  handled=%s  window=%s  textbox=%s  selected=%s"):format(traced, x, y, tostring(processed),
+			shown and "open" or "hidden", box and box:GetFullName() or "none", GuiService.SelectedObject and GuiService.SelectedObject:GetFullName() or "none"))
+		elog("   game ui: " .. (okP and names(game_) or ("error " .. tostring(game_))))
+		elog("   core ui: " .. (okC and names(mine) or ("error " .. tostring(mine))))
+	end))
+end
+
 ------------------------------------------------------------------------------------------------ self-check
 -- Everything Enos depends on, tested on load and with the Check Everything button. Each line goes to the session
 -- log too, so a feature that does nothing can be traced to the piece that's missing.
