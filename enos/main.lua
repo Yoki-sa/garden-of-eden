@@ -870,9 +870,15 @@ do
 	E.Data = gameModule(function() return RF.Client.Libraries.Data end)
 	E.Prog = gameModule(function() return ReplicatedStorage.Libraries.Progression end)
 	E.Gift = gameModule(function() return ReplicatedStorage.Libraries.DailyGift end)
+	E.Items = gameModule(function() return ReplicatedStorage.Libraries.Items end)
+	E.Upgrades = gameModule(function() return ReplicatedStorage.Libraries.Upgrades end)
+	E.Recipes = gameModule(function() return ReplicatedStorage.Libraries.Recipes end)
+	E.Milestones = gameModule(function() return ReplicatedStorage.Libraries.Milestones end)
+	E.Tiers = gameModule(function() return ReplicatedStorage.Libraries.Tiers end)
+	E.Boxes = gameModule(function() return ReplicatedStorage.Libraries.Boxes end)
 	GF.ready = function()
 		local missing = {}
-		for _, k in ipairs({ "Comm", "Data", "Prog", "Gift" }) do if not E[k] then missing[#missing + 1] = k end end
+		for _, k in ipairs({ "Comm", "Data", "Prog", "Gift", "Items", "Upgrades", "Recipes", "Milestones", "Tiers", "Boxes" }) do if not E[k] then missing[#missing + 1] = k end end
 		return #missing == 0 and "ready" or "missing: " .. table.concat(missing, ", ")
 	end
 
@@ -909,6 +915,25 @@ do
 		return ok and v or nil
 	end
 	E.get = get
+	-- the same, for keys that may not exist yet (Get refuses those)
+	E.getU = function(group, key)
+		local ok, v = pcall(function() return E.Data:GetUnsafe(group, key) end)
+		return ok and v or nil
+	end
+	-- a count stored as a number or a WingPoint
+	E.count = function(v)
+		if type(v) == "number" then return v end
+		local l = E.lg(v)
+		return l and l > -math.huge and 10 ^ l or 0
+	end
+	E.owned = function(id) return math.floor(E.count(E.getU("Items", id)) + 0.5) end
+	E.wallet = function(currency) return E.getU("Currencies", currency) end
+	-- can a currency pay `amount` `times` over?
+	E.affords = function(currency, amount, times)
+		local have, cost = E.lg(E.wallet(currency)), E.lg(amount)
+		if not (have and cost) then return false end
+		return cost == -math.huge or have >= cost + math.log10(math.max(times or 1, 1)) - 1e-9
+	end
 	E.money = function() return get("Currencies", "Money") end
 	E.life = function() return tonumber(get("GameStats", "Reincarnation")) or 0 end
 	E.ascension = function() return tonumber(get("GameStats", "Ascension")) or 0 end
@@ -1013,7 +1038,7 @@ end
 
 ------------------------------------------------------------------------------------------------ farming: reincarnate, blueprint, ascend
 do
-	GS.autoRein, GS.minSkips, GS.loadBp, GS.bpSlot, GS.autoAscend = false, 0, true, 1, false
+	GS.autoRein, GS.minSkips, GS.loadBp, GS.bpSlot, GS.autoAscend, GS.bpBuy = false, 0, true, 1, false, true
 	GF.reinText, GF.reinCount = "-", 0
 	local lastTry = -100
 	E.canReincarnate = function()
@@ -1030,6 +1055,7 @@ do
 		GF.reinText = ("%s: life %s to %s"):format(why, E.short(before), E.short(E.life()))
 		if GS.loadBp then
 			task.wait(2)
+			if GS.bpBuy then E.request("PurchaseBlueprintItems", math.floor(GS.bpSlot)) end
 			local got = E.request("LoadBlueprint", math.floor(GS.bpSlot))
 			GF.reinText ..= got and (", blueprint " .. math.floor(GS.bpSlot) .. " loaded") or ", blueprint didn't load"
 		end
@@ -1050,6 +1076,15 @@ do
 	GF.reincarnateNow = function() GF.queue(function()
 		if not E.canReincarnate() then GF.reinText = "not enough money yet" return end
 		E.reincarnate("by hand")
+	end) end
+	GF.buyBlueprintNow = function() GF.queue(function()
+		local got = E.request("PurchaseBlueprintItems", math.floor(GS.bpSlot))
+		GF.reinText = got and ("bought what blueprint " .. math.floor(GS.bpSlot) .. " was missing") or "nothing bought (nothing missing, or not enough money)"
+	end) end
+	GF.withdrawBase = function() GF.queue(function()
+		if type(shared.WithdrawBase) ~= "function" then GF.reinText = "the game's withdraw isn't loaded" return end
+		shared.WithdrawBase()
+		GF.reinText = "base withdrawn to your inventory"
 	end) end
 	GF.loadBlueprintNow = function() GF.queue(function()
 		local got = E.request("LoadBlueprint", math.floor(GS.bpSlot))
@@ -1278,25 +1313,458 @@ do
 	end))
 end
 
------------------------------------------------------------------------------------------------- you: walk speed
+------------------------------------------------------------------------------------------------ upgrade tree
+-- Libraries.Upgrades: id -> { Title, Costs = { { currency, amount } per level }, Dependency = { id, level } }.
+-- Your level of each is Data "Upgrades"[id]. The game's own button buys one level with Upgrades(id).
 do
-	GS.speedOn, GS.speed = false, 32
-	local stock = setmetatable({}, { __mode = "k" })     -- humanoid -> its own walk speed
+	GS.autoUpg, GS.upgMoney, GS.upgRein, GS.upgCosmite, GS.upgOther = false, true, true, false, false
+	GF.upgText = "-"
+	local function allowed(currency)
+		if currency == "Money" then return GS.upgMoney end
+		if currency == "Reincarnites" then return GS.upgRein end
+		if currency == "Cosmite" then return GS.upgCosmite end
+		return GS.upgOther
+	end
+	local function level(id) return math.floor(E.count(E.getU("Upgrades", id))) end
+	-- every upgrade with a level left: its next price, and whether you could buy it now
+	E.upgrades = function()
+		local ok, map = pcall(function() return E.Upgrades.GetMap() end)
+		local out = {}
+		if not ok or type(map) ~= "table" then return out end
+		for id, u in pairs(map) do
+			if type(u) == "table" and type(u.Costs) == "table" then
+				local lvl = level(id)
+				local nextCost = u.Costs[lvl + 1]
+				if type(nextCost) == "table" then
+					local dep = u.Dependency
+					local open = type(dep) ~= "table" or level(dep[1]) >= (tonumber(dep[2]) or 1)
+					local cur, amount = nextCost[1], nextCost[2]
+					out[#out + 1] = { id = id, title = (tostring(u.Title or id):gsub("\n", " ")), currency = cur, amount = amount, open = open,
+						afford = open and E.affords(cur, amount), allowed = allowed(cur), level = lvl, max = #u.Costs }
+				end
+			end
+		end
+		table.sort(out, function(a, b) return (E.lg(a.amount) or 0) < (E.lg(b.amount) or 0) end)
+		return out
+	end
+	local lastBuy = -100
+	E.buyUpgrade = function()
+		for _, u in ipairs(E.upgrades()) do
+			if u.afford and u.allowed then
+				lastBuy = os.clock()
+				local ok = E.request("Upgrades", u.id)
+				GF.upgText = (ok and "bought " or "refused: ") .. u.title .. " " .. (u.level + 1)
+				return ok
+			end
+		end
+		return false
+	end
+	table.insert(E.ticks, function(now)
+		if GS.autoUpg and E.Upgrades and E.base() and now - lastBuy > 1.5 then E.buyUpgrade() end
+	end)
+	GF.buyUpgradesNow = function() GF.queue(function()
+		local n = 0
+		while n < 60 and E.buyUpgrade() do n += 1; task.wait(0.4) end
+		GF.upgText = n == 0 and "nothing you can afford with the currencies allowed" or ("bought %d levels"):format(n)
+	end) end
+	GF.upgLine = function()
+		local can, left = 0, 0
+		for _, u in ipairs(E.upgrades()) do
+			left += 1
+			if u.afford and u.allowed then can += 1 end
+		end
+		return ("%d affordable  ·  %d left"):format(can, left)
+	end
+	GF.nextUpgLine = function()
+		for _, u in ipairs(E.upgrades()) do
+			if u.open and u.allowed and not u.afford then return u.title .. "  ·  " .. E.short(u.amount) .. " " .. tostring(u.currency) end
+		end
+		return "-"
+	end
+end
+
+------------------------------------------------------------------------------------------------ shop
+-- Items.GetItemMap(): id -> { Name, Tier, Cost (WingPoint) }. Tiers 1-4 are the money shop (droppers, furnaces,
+-- upgraders, free machines), 5 the Cosmite shop. BuyItems({ [id] = count }) is what the game's Copy button sends.
+do
+	GF.SHOP = { "Droppers", "Furnaces", "Upgraders", "Machines", "Cosmite Shop" }
+	GS.shopTier, GS.buyQty, GS.buyName = "Droppers", 1, ""
+	GF.shopText = "-"
+	local function tierOf(name) return table.find(GF.SHOP, name) or 1 end
+	local function currencyOf(tier)
+		local t = E.Tiers and E.Tiers[tier]
+		return type(t) == "table" and t.Shop or "Money"
+	end
+	E.shopItems = function(tier)
+		local ok, map = pcall(function() return E.Items.GetItemMap() end)
+		local out = {}
+		if not ok or type(map) ~= "table" then return out end
+		for id, it in pairs(map) do
+			if type(it) == "table" and it.Tier == tier and it.Cost ~= nil and E.lg(it.Cost) then
+				out[#out + 1] = { id = tostring(id), name = tostring(it.Name or id), cost = it.Cost }
+			end
+		end
+		table.sort(out, function(a, b) return E.lg(a.cost) < E.lg(b.cost) end)
+		return out
+	end
+	E.best = function(tier, qty)
+		local best
+		for _, it in ipairs(E.shopItems(tier)) do
+			if E.affords(currencyOf(tier), it.cost, qty) then best = it end
+		end
+		return best
+	end
+	E.find = function(text)
+		text = string.lower((tostring(text):gsub("^%s+", ""):gsub("%s+$", "")))
+		if text == "" then return nil end
+		local part
+		for tier = 1, #GF.SHOP do
+			for _, it in ipairs(E.shopItems(tier)) do
+				local n = string.lower(it.name)
+				if n == text then it.tier = tier; return it end
+				if not part and string.find(n, text, 1, true) then it.tier = tier; part = it end
+			end
+		end
+		return part
+	end
+	E.buy = function(it, qty, tier)
+		qty = math.max(math.floor(qty), 1)
+		if not E.affords(currencyOf(tier), it.cost, qty) then GF.shopText = "not enough " .. currencyOf(tier) .. " for " .. qty .. " " .. it.name return false end
+		local ok = E.request("BuyItems", { [it.id] = qty })
+		GF.shopText = (ok and ("bought %d %s") or ("the shop refused %d %s")):format(qty, it.name)
+		return ok
+	end
+	GF.buyBest = function() GF.queue(function()
+		local tier = tierOf(GS.shopTier)
+		local it = E.best(tier, GS.buyQty)
+		if not it then GF.shopText = "nothing in " .. GS.shopTier .. " you can afford " .. math.floor(GS.buyQty) .. " of" return end
+		E.buy(it, GS.buyQty, tier)
+	end) end
+	GF.buyNamed = function() GF.queue(function()
+		local it = E.find(GS.buyName)
+		if not it then GF.shopText = "no shop item called that" return end
+		E.buy(it, GS.buyQty, it.tier)
+	end) end
+	GF.bestLine = function()
+		local tier = tierOf(GS.shopTier)
+		local it = E.best(tier, GS.buyQty)
+		return it and (it.name .. "  ·  " .. E.short(it.cost)) or "none affordable"
+	end
+	GF.matchLine = function()
+		local it = E.find(GS.buyName)
+		if not it then return GS.buyName == "" and "type a name" or "no match" end
+		return ("%s  ·  %s  ·  own %d"):format(it.name, E.short(it.cost), E.owned(it.id))
+	end
+	GF.walletLine = function(currency) return function() return E.short(E.wallet(currency)) end end
+end
+
+------------------------------------------------------------------------------------------------ box shop
+-- Boxes.GetBoxMap(): box -> { Cost }; PurchaseBox(box) buys one with Cosmite, like the box menu's button.
+do
+	GS.boxPick, GS.boxQty = "", 1
+	GF.boxShopText = "-"
+	GF.BOXES = {}
+	pcall(function()
+		for name, b in pairs(E.Boxes.GetBoxMap()) do
+			if type(b) == "table" and b.Cost then GF.BOXES[#GF.BOXES + 1] = tostring(name) end
+		end
+		table.sort(GF.BOXES)
+	end)
+	if GS.boxPick == "" then GS.boxPick = GF.BOXES[1] or "" end
+	GF.buyBoxes = function() GF.queue(function()
+		if GS.boxPick == "" then GF.boxShopText = "no box picked" return end
+		local n = 0
+		for _ = 1, math.max(math.floor(GS.boxQty), 1) do
+			if not E.request("PurchaseBox", GS.boxPick) then break end
+			n += 1
+			task.wait(0.3)
+		end
+		GF.boxShopText = n == 0 and "the shop refused (not enough Cosmite?)" or ("bought %d %s"):format(n, GS.boxPick)
+	end) end
+	GF.boxCostLine = function()
+		local ok, b = pcall(function() return E.Boxes.GetBoxMap()[GS.boxPick] end)
+		return ok and type(b) == "table" and b.Cost and (E.short(b.Cost) .. " Cosmite") or "-"
+	end
+end
+
+------------------------------------------------------------------------------------------------ crafting, salvage
+-- Libraries.Recipes: item -> { Recipe = { { item, how many } } }. Craft(item, count) is the craft button.
+-- SalvageAll() is the game's salvage-everything: one of each and anything placed is kept.
+do
+	GS.autoCraft, GS.craftNewOnly, GS.salvageArmed = false, true, false
+	GF.craftText, GF.salvageText = "-", "-"
+	E.craftable = function()
+		local out = {}
+		for id, r in pairs(E.Recipes or {}) do
+			if type(r) == "table" and type(r.Recipe) == "table" and #r.Recipe > 0 then
+				local n = math.huge
+				for _, need in ipairs(r.Recipe) do
+					local want = tonumber(need[2]) or 1
+					n = math.min(n, math.floor(E.owned(tostring(need[1])) / math.max(want, 1)))
+				end
+				if n >= 1 and n < math.huge and (not GS.craftNewOnly or E.owned(tostring(id)) == 0) then
+					out[#out + 1] = { id = tostring(id), n = n }
+				end
+			end
+		end
+		table.sort(out, function(a, b) return a.id < b.id end)
+		return out
+	end
+	local function name(id)
+		local ok, map = pcall(function() return E.Items.GetItemMap() end)
+		return ok and type(map) == "table" and map[id] and tostring(map[id].Name) or id
+	end
+	local lastCraft = -100
+	E.craftOne = function()
+		local c = E.craftable()[1]
+		if not c then return false end
+		lastCraft = os.clock()
+		local ok = E.request("Craft", c.id, 1)
+		GF.craftText = (ok and "crafted " or "couldn't craft ") .. name(c.id)
+		return ok
+	end
+	table.insert(E.ticks, function(now)
+		if GS.autoCraft and E.Recipes and E.base() and now - lastCraft > 2 then E.craftOne() end
+	end)
+	GF.craftNow = function() GF.queue(function()
+		local n = 0
+		while n < 50 and E.craftOne() do n += 1; task.wait(0.5) end
+		GF.craftText = n == 0 and "nothing to craft" or ("crafted %d"):format(n)
+	end) end
+	GF.craftLine = function() return tostring(#E.craftable()) end
+	GF.salvageAll = function() GF.queue(function()
+		if not GS.salvageArmed then GF.salvageText = "switch on Allow Salvage first" return end
+		GS.salvageArmed = false
+		if TOGGLES.salvageArmed then TOGGLES.salvageArmed.set(false) end
+		local ok = E.request("SalvageAll")
+		GF.salvageText = ok and "salvaged" or "nothing salvaged"
+	end) end
+end
+
+------------------------------------------------------------------------------------------------ milestones
+-- Libraries.Milestones: id -> { Name, Feats = { { Requirements = { { data group, key, target } } } } }. Your level
+-- is Data "Milestones"[id]; the next feat can be claimed once every requirement is met (the Milestones menu's check).
+do
+	GS.autoMile = false
+	GF.mileText = "-"
+	local function met(v, target)
+		local a, b = E.lg(v), E.lg(target)
+		if a and b then return a >= b - 1e-9 end
+		return v == target
+	end
+	E.claimable = function()
+		local out = {}
+		for id, m in pairs(E.Milestones or {}) do
+			if type(m) == "table" and type(m.Feats) == "table" then
+				local lvl = math.floor(E.count(E.getU("Milestones", id)))
+				local feat = m.Feats[lvl + 1]
+				if type(feat) == "table" and type(feat.Requirements) == "table" and #feat.Requirements > 0 then
+					local ok = true
+					for _, r in ipairs(feat.Requirements) do
+						if not met(E.getU(r[1], r[2]), r[3]) then ok = false; break end
+					end
+					if ok then out[#out + 1] = { id = tostring(id), name = tostring(m.Name or id), level = lvl + 1 } end
+				end
+			end
+		end
+		table.sort(out, function(a, b) return a.id < b.id end)
+		return out
+	end
+	local cool, lastTry = {}, -100
+	E.claimMilestone = function(now)
+		for _, c in ipairs(E.claimable()) do
+			if not cool[c.id] or now - cool[c.id] > 60 then
+				lastTry = now
+				local ok = E.request("ClaimMilestoneStep", c.id)
+				if ok then cool[c.id] = nil else cool[c.id] = now end
+				GF.mileText = (ok and "claimed " or "refused ") .. c.name .. " " .. c.level
+				return ok
+			end
+		end
+		return false
+	end
+	table.insert(E.ticks, function(now)
+		if GS.autoMile and E.Milestones and now - lastTry > 3 then E.claimMilestone(now) end
+	end)
+	GF.claimMilesNow = function() GF.queue(function()
+		local n = 0
+		while n < 40 and E.claimMilestone(os.clock()) do n += 1; task.wait(0.5) end
+		GF.mileText = n == 0 and "nothing ready" or ("claimed %d"):format(n)
+	end) end
+	GF.mileLine = function() return tostring(#E.claimable()) end
+end
+
+------------------------------------------------------------------------------------------------ Christmas: storm gifts, notebook, portal
+do
+	GS.stormGifts, GS.autoHandIn = false, false
+	GF.eventText = "-"
+	-- storm gifts open by themselves once you're within 7 studs (Storm.lua): visit each, then go back
+	E.stormGifts = function()
+		local f = Workspace:FindFirstChild("GiftStorm")
+		return f and f:GetChildren() or {}
+	end
+	local home, visited = nil, setmetatable({}, { __mode = "k" })
+	local lastVisit, lastHandIn = -100, -100
+	table.insert(E.ticks, function(now)
+		local rootPart, ch = E.root()
+		if GS.stormGifts and rootPart and now - lastVisit > 1.2 then
+			local nextGift
+			for _, g in ipairs(E.stormGifts()) do
+				if not visited[g] or now - visited[g] > 8 then nextGift = g; break end
+			end
+			local p = nextGift and E.partOf(nextGift)
+			if p then
+				home = home or rootPart.CFrame
+				visited[nextGift], lastVisit = now, now
+				ch:PivotTo(CFrame.new(p.Position + Vector3.new(0, 3, 0)))
+				GF.eventText = "opening a storm gift"
+			elseif home then
+				ch:PivotTo(home)
+				home = nil
+				GF.eventText = "storm gifts done, back where you were"
+			end
+		end
+		if GS.autoHandIn and now - lastHandIn > 30 then
+			lastHandIn = now
+			local r = E.request("NotebookHandIn")
+			if type(r) == "table" and tonumber(r.Given) and r.Given ~= 0 then GF.eventText = "handed in found presents" end
+		end
+	end)
+	GF.claimTrophy = function() GF.queue(function()
+		local ok = E.request("WinterCollectionClaim")
+		GF.eventText = ok and "collection trophy claimed" or "trophy not ready"
+	end) end
+	GF.handInNow = function() GF.queue(function()
+		local r = E.request("NotebookHandIn")
+		GF.eventText = type(r) == "table" and tonumber(r.Given) and r.Given ~= 0 and "handed in" or "nothing to hand in"
+	end) end
+	GF.portal = function(enter) return function() GF.queue(function()
+		local f = enter and shared.WinterEnter or shared.WinterLeave
+		if type(f) ~= "function" then GF.eventText = "the game's portal isn't loaded" return end
+		f()
+		GF.eventText = enter and "going to the Christmas world" or "going back"
+	end) end end
+	GF.stormLine = function() return tostring(#E.stormGifts()) end
+end
+
+------------------------------------------------------------------------------------------------ places, codes, your base
+do
+	GF.placeText, GF.codeText = "-", "-"
+	GS.place, GS.code = "Your Base", ""
+	-- named spots: the map's markers (Game.Markers, Christmas World.Markers) and every claimed base
+	E.places = function()
+		local out = {}
+		local function add(name, pos) if name and pos then out[#out + 1] = { name = name, pos = pos } end end
+		local base = E.base()
+		local bp = base and base:FindFirstChild("Base")
+		if bp then add("Your Base", bp.Position) end
+		local game_ = Workspace:FindFirstChild("Game")
+		local bases = game_ and game_:FindFirstChild("Bases")
+		for _, b in ipairs(bases and bases:GetChildren() or {}) do
+			local owner, part = b:FindFirstChild("Owner"), b:FindFirstChild("Base")
+			if owner and owner.Value and owner.Value ~= LocalPlayer and part then add(owner.Value.DisplayName .. "'s Base", part.Position) end
+		end
+		local function markers(folder)
+			for _, m in ipairs(folder and folder:GetChildren() or {}) do
+				local pos = m:GetAttribute("Position")
+				if typeof(pos) == "Vector3" then add(tostring(m:GetAttribute("Label") or m.Name), pos) end
+			end
+		end
+		markers(game_ and game_:FindFirstChild("Markers"))
+		local xmas = Workspace:FindFirstChild("Christmas World")
+		markers(xmas and xmas:FindFirstChild("Markers"))
+		return out
+	end
+	GF.PLACES = {}
+	pcall(function() for _, p in ipairs(E.places()) do GF.PLACES[#GF.PLACES + 1] = p.name end end)
+	if #GF.PLACES == 0 then GF.PLACES = { "Your Base" } end
+	GF.goPlace = function() GF.queue(function()
+		local _, ch = E.root()
+		for _, p in ipairs(E.places()) do
+			if p.name == GS.place and ch then
+				ch:PivotTo(CFrame.new(p.pos + Vector3.new(0, 5, 0)))
+				GF.placeText = "went to " .. p.name
+				return
+			end
+		end
+		GF.placeText = GS.place .. " isn't here right now"
+	end) end
+	GF.redeem = function() GF.queue(function()
+		local code = (tostring(GS.code):gsub("^%s+", ""):gsub("%s+$", ""))
+		if code == "" then GF.codeText = "type a code first" return end
+		local r = E.request("RedeemCode", code)
+		GF.codeText = r == true and ("redeemed " .. code) or ("not redeemed (" .. tostring(r) .. ")")
+	end) end
+	GF.oreLine = function()
+		local base = E.base()
+		local ores = base and base:FindFirstChild("Ores")
+		return ores and tostring(#ores:GetChildren()) or "-"
+	end
+end
+
+------------------------------------------------------------------------------------------------ you: speed, jump, noclip, fly
+do
+	GS.speedOn, GS.speed, GS.jumpOn, GS.jump, GS.infJump, GS.noclip, GS.fly, GS.flySpeed = false, 32, false, 75, false, false, false, 60
+	local stock = setmetatable({}, { __mode = "k" })     -- humanoid -> { property -> { base, mine } }
+	local function hold(hum, prop, on, value)
+		local s = stock[hum]
+		local rec = s and s[prop]
+		if on then
+			if not s then s = {}; stock[hum] = s end
+			if not rec or (hum[prop] ~= value and hum[prop] ~= rec.mine) then rec = { base = hum[prop] }; s[prop] = rec end
+			if hum[prop] ~= value then hum[prop] = value end
+			rec.mine = value
+		elseif rec then
+			if hum[prop] == rec.mine then hum[prop] = rec.base end
+			s[prop] = nil
+		end
+	end
+	local collided = setmetatable({}, { __mode = "k" })  -- part -> true while noclip turned it off
 	root:add(RunService.Heartbeat:Connect(function()
 		local ch = LocalPlayer.Character
 		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 		if not hum then return end
-		if GS.speedOn then
-			if stock[hum] == nil or (hum.WalkSpeed ~= GS.speed and hum.WalkSpeed ~= stock[hum].mine) then stock[hum] = { base = hum.WalkSpeed } end
-			if hum.WalkSpeed ~= GS.speed then hum.WalkSpeed = GS.speed end
-			stock[hum].mine = GS.speed
-		elseif stock[hum] then
-			if hum.WalkSpeed == stock[hum].mine then hum.WalkSpeed = stock[hum].base end
-			stock[hum] = nil
+		hold(hum, "WalkSpeed", GS.speedOn and not GS.fly, GS.speed)
+		if GS.jumpOn then pcall(function() hum.UseJumpPower = true end) end
+		hold(hum, "JumpPower", GS.jumpOn, GS.jump)
+		hold(hum, "PlatformStand", GS.fly, true)
+		local rootPart = ch:FindFirstChild("HumanoidRootPart")
+		if GS.fly and rootPart then
+			local cam = Workspace.CurrentCamera
+			local dir = Vector3.zero
+			if not UIS:GetFocusedTextBox() then
+				local look, right = cam.CFrame.LookVector, cam.CFrame.RightVector
+				if UIS:IsKeyDown(Enum.KeyCode.W) then dir += look end
+				if UIS:IsKeyDown(Enum.KeyCode.S) then dir -= look end
+				if UIS:IsKeyDown(Enum.KeyCode.D) then dir += right end
+				if UIS:IsKeyDown(Enum.KeyCode.A) then dir -= right end
+				if UIS:IsKeyDown(Enum.KeyCode.Space) then dir += Vector3.new(0, 1, 0) end
+				if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then dir -= Vector3.new(0, 1, 0) end
+			end
+			rootPart.AssemblyLinearVelocity = dir.Magnitude > 0 and dir.Unit * GS.flySpeed or Vector3.zero
 		end
 	end))
+	-- noclip: the body's parts stop colliding while it's on, and get their own setting back after
+	root:add(RunService.Stepped:Connect(function()
+		local ch = LocalPlayer.Character
+		if GS.noclip and ch then
+			for _, p in ipairs(ch:GetDescendants()) do
+				if p:IsA("BasePart") and p.CanCollide then collided[p] = true; p.CanCollide = false end
+			end
+		elseif next(collided) then
+			for p in pairs(collided) do pcall(function() p.CanCollide = true end) end
+			table.clear(collided)
+		end
+	end))
+	root:add(UIS.JumpRequest:Connect(function()
+		if not GS.infJump then return end
+		local ch = LocalPlayer.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+	end))
 	root:add(function()
-		for hum, s in pairs(stock) do pcall(function() if hum.WalkSpeed == s.mine then hum.WalkSpeed = s.base end end) end
+		for hum, s in pairs(stock) do for prop, rec in pairs(s) do pcall(function() if hum[prop] == rec.mine then hum[prop] = rec.base end end) end end
+		for p in pairs(collided) do pcall(function() p.CanCollide = true end) end
 	end)
 end
 
@@ -1632,7 +2100,7 @@ end
 
 -- rows that only store a value
 local function Flag(card, order, first, label, desc, key)
-	return ToggleRow(card, order, first, label, desc, GS[key], function(v) GS[key] = v end)
+	return ToggleRow(card, order, first, label, desc, GS[key], function(v) GS[key] = v end, key)
 end
 local function Num(card, order, first, def, key)
 	return SliderRow(card, order, first, def, GS[key], function(v) GS[key] = v end)
@@ -1645,7 +2113,8 @@ local function buildFarm(cols)
 	StatusRow(s, 2, false, "Money", 1, GF.moneyLine)
 	StatusRow(s, 3, false, "Reincarnation", 1, GF.priceLine)
 	StatusRow(s, 4, false, "Ascension", 2, GF.ascendLine)
-	StatusRow(s, 5, false, "Game Link", 5, GF.ready)
+	StatusRow(s, 5, false, "Ores on Your Base", 1, GF.oreLine)
+	StatusRow(s, 6, false, "Game Link", 5, GF.ready)
 
 	local r = Card(cols[1], "Auto Reincarnate", 2)
 	Flag(r, 1, true, "Auto Reincarnate", "As soon as you can afford it", "autoRein")
@@ -1657,61 +2126,153 @@ local function buildFarm(cols)
 
 	local b = Card(cols[2], "Rebuild After", 1)
 	Flag(b, 1, true, "Load a Blueprint", "Rebuild your base right after reincarnating", "loadBp")
-	Num(b, 2, false, { "Blueprint Slot", 1, 10, GS.bpSlot, "", 0 }, "bpSlot")
-	ButtonRow(b, 3, { { "Load It Now", "undo-2", false, GF.loadBlueprintNow } })
-	SubLabel(b, 4, "Save your layout in the game's Blueprints menu first. Items you don't own any more are swapped or left out, as the game does.")
+	Flag(b, 2, false, "Buy What's Missing", "Buy the blueprint's missing shop items first", "bpBuy")
+	Num(b, 3, false, { "Blueprint Slot", 1, 10, GS.bpSlot, "", 0 }, "bpSlot")
+	ButtonRow(b, 4, { { "Load It", "undo-2", true, GF.loadBlueprintNow }, { "Buy Missing", "tag", false, GF.buyBlueprintNow } })
+	ButtonRow(b, 5, { { "Withdraw Whole Base", "log-out", false, GF.withdrawBase } })
+	SubLabel(b, 6, "Save your layout in the game's Blueprints menu first. Withdraw puts every placed item back in your inventory.")
 
 	local a = Card(cols[2], "Ascend", 2)
 	Flag(a, 1, true, "Auto Ascend", "Ascend once you have enough lives", "autoAscend")
 	SubLabel(a, 2, "Ascending resets your lives and puts some items into escrow, like the game's own button.")
 end
 
--- Rewards: gift, boxes, crates
+-- Upgrades: the upgrade tree
+local function buildUpgrades(cols)
+	local u = Card(cols[1], "Upgrade Tree", 1)
+	Flag(u, 1, true, "Auto Buy Upgrades", "Cheapest first, with the currencies switched on below", "autoUpg")
+	ButtonRow(u, 2, { { "Buy Everything I Can", "check", true, GF.buyUpgradesNow } })
+	StatusRow(u, 3, false, "Upgrades", 1, GF.upgLine)
+	StatusRow(u, 4, false, "Next Out of Reach", 2, GF.nextUpgLine)
+	StatusRow(u, 5, false, "Last", 0.5, function() return GF.upgText end)
+
+	local c = Card(cols[2], "Spend", 1)
+	Flag(c, 1, true, "Money", "Upgrades paid in money", "upgMoney")
+	Flag(c, 2, false, "Reincarnites", "Upgrades paid in reincarnites", "upgRein")
+	Flag(c, 3, false, "Cosmite", "Upgrades paid in Cosmite (also buys boxes)", "upgCosmite")
+	Flag(c, 4, false, "Everything Else", "Event currencies and the rest", "upgOther")
+	SubLabel(c, 5, "Each upgrade only becomes buyable once the one it hangs off in the tree is, the same as in the game.")
+end
+
+-- Shop: items and boxes
+local function buildShop(cols)
+	local s = Card(cols[1], "Item Shop", 1)
+	DropRow(s, 1, true, "Shop", GF.SHOP, GS.shopTier, function(v) GS.shopTier = v end, 160)
+	Num(s, 2, false, { "How Many", 1, 100, GS.buyQty, "", 0 }, "buyQty")
+	StatusRow(s, 3, false, "Best You Can Afford", 0.5, GF.bestLine)
+	ButtonRow(s, 4, { { "Buy the Best", "tag", true, GF.buyBest } })
+	InputRow(s, 5, false, "Buy by Name", "Any shop item, whole or part of its name", GS.buyName, "Item name", function(t) GS.buyName = t end)
+	StatusRow(s, 6, false, "Found", 0.5, GF.matchLine)
+	ButtonRow(s, 7, { { "Buy It", "tag", false, GF.buyNamed } })
+	StatusRow(s, 8, false, "Last", 0.5, function() return GF.shopText end)
+
+	local w = Card(cols[2], "Wallet", 1)
+	local order = 1
+	for _, c in ipairs({ "Money", "Cosmite", "Reincarnites", "Rocoin", "Ice Chips", "Candy", "Lucky Clover" }) do
+		StatusRow(w, order, order == 1, c, 1, GF.walletLine(c))
+		order += 1
+	end
+
+	local x = Card(cols[2], "Box Shop", 2)
+	DropRow(x, 1, true, "Box", #GF.BOXES > 0 and GF.BOXES or { "-" }, GS.boxPick, function(v) GS.boxPick = v end, 160)
+	StatusRow(x, 2, false, "Price", 1, GF.boxCostLine)
+	Num(x, 3, false, { "How Many", 1, 50, GS.boxQty, "", 0 }, "boxQty")
+	ButtonRow(x, 4, { { "Buy Boxes", "tag", true, GF.buyBoxes } })
+	StatusRow(x, 5, false, "Last", 0.5, function() return GF.boxShopText end)
+end
+
+-- Items: boxes you own, crafting, salvage
+local function buildItems(cols)
+	local x = Card(cols[1], "Boxes", 1)
+	Flag(x, 1, true, "Auto Open", "Open boxes you own, one every few seconds", "autoBoxes")
+	ButtonRow(x, 2, { { "Open All Now", "check", true, GF.openAllNow } })
+	StatusRow(x, 3, false, "Boxes Owned", 2, GF.boxLine)
+	StatusRow(x, 4, false, "Last", 0.5, function() return GF.rewardText end)
+
+	local c = Card(cols[1], "Crafting", 2)
+	Flag(c, 1, true, "Auto Craft", "Craft whatever your materials allow", "autoCraft")
+	Flag(c, 2, false, "Only New Items", "Skip things you already own", "craftNewOnly")
+	ButtonRow(c, 3, { { "Craft All Now", "check", false, GF.craftNow } })
+	StatusRow(c, 4, false, "Craftable", 2, GF.craftLine)
+	StatusRow(c, 5, false, "Last", 0.5, function() return GF.craftText end)
+
+	local s = Card(cols[2], "Salvage", 1)
+	Flag(s, 1, true, "Allow Salvage", "Switch on, then press the button; it switches off again", "salvageArmed")
+	ButtonRow(s, 2, { { "Salvage Everything", "trash-2", false, GF.salvageAll } })
+	StatusRow(s, 3, false, "Last", 0.5, function() return GF.salvageText end)
+	SubLabel(s, 4, "The game's own salvage-all: one of each item and anything placed is kept, and ascension-proof items aren't touched.")
+end
+
+-- Rewards: gift, milestones, crates, codes
 local function buildRewards(cols)
 	local g = Card(cols[1], "Daily Gift", 1)
 	Flag(g, 1, true, "Auto Claim", "Claim it the moment a new day starts", "autoGift")
 	ButtonRow(g, 2, { { "Claim Now", "check", true, GF.claimGiftNow } })
 	StatusRow(g, 3, false, "Today", 2, GF.giftLine)
 
-	local x = Card(cols[1], "Boxes", 2)
-	Flag(x, 1, true, "Auto Open", "Open boxes you own, one every few seconds", "autoBoxes")
-	ButtonRow(x, 2, { { "Open All Now", "check", false, GF.openAllNow } })
-	StatusRow(x, 3, false, "Boxes Owned", 2, GF.boxLine)
-	StatusRow(x, 4, false, "Last", 0.5, function() return GF.rewardText end)
+	local m = Card(cols[1], "Milestones", 2)
+	Flag(m, 1, true, "Auto Claim", "Every milestone step as soon as you reach it", "autoMile")
+	ButtonRow(m, 2, { { "Claim All Now", "check", false, GF.claimMilesNow } })
+	StatusRow(m, 3, false, "Ready", 2, GF.mileLine)
+	StatusRow(m, 4, false, "Last", 0.5, function() return GF.mileText end)
 
 	local c = Card(cols[2], "Crates", 1)
 	Flag(c, 1, true, "Auto Collect", "Every crate and lucky block that drops, wherever it lands", "crates")
 	StatusRow(c, 2, false, "Collected", 1, function() return tostring(GF.crateCount) end)
 	SubLabel(c, 3, "Crates fall on your side and are yours when you touch them; Enos brings each one to you.")
+
+	local k = Card(cols[2], "Codes", 2)
+	InputRow(k, 1, true, "Code", "Type a code from the game's socials", GS.code, "CODE", function(t) GS.code = t end)
+	ButtonRow(k, 2, { { "Redeem", "check", true, GF.redeem } })
+	StatusRow(k, 3, false, "Last", 0.5, function() return GF.codeText end)
+	SubLabel(k, 4, "The game only takes codes once you've liked it (its own Rewards menu checks that too).")
 end
 
--- Christmas: lost items, wisps, markers
+-- Event: Christmas
 local function buildEvent(cols)
 	local m = Card(cols[1], "Markers", 1)
-	ToggleRow(m, 1, true, "Markers", "Labels through walls (" .. CFG.ToggleKey.Name .. ")", GS.markers, function(v) GS.markers = v end, "markers")
+	Flag(m, 1, true, "Markers", "Labels through walls (" .. CFG.ToggleKey.Name .. ")", "markers")
 	Flag(m, 2, false, "Crates", "Crates and lucky blocks", "markCrates")
 	Flag(m, 3, false, "Lost Items", "The notebook's missing presents", "markLost")
 	Flag(m, 4, false, "Wisps", "Notebook wisps", "markWisps")
 
+	local s = Card(cols[1], "Gift Storm", 2)
+	Flag(s, 1, true, "Collect Storm Gifts", "Visit every storm gift, then go back", "stormGifts")
+	StatusRow(s, 2, false, "Gifts Out", 1, GF.stormLine)
+
 	local l = Card(cols[2], "Lost Items", 1)
 	StatusRow(l, 1, true, "In This World", 1, GF.lostLine)
 	Flag(l, 2, false, "Auto Pick Up", "Press Pick Up for you when one is in reach", "autoPickup")
-	ButtonRow(l, 3, { { "Go to Nearest", "play", true, GF.goLost } })
-	StatusRow(l, 4, false, "Last", 0.5, function() return GF.lostText end)
-	SubLabel(l, 5, "Only today's page of the notebook has items out. Going there moves your character.")
+	Flag(l, 3, false, "Auto Hand In", "Give found presents to the notebook", "autoHandIn")
+	ButtonRow(l, 4, { { "Go to Nearest", "play", true, GF.goLost }, { "Hand In", "check", false, GF.handInNow } })
+	StatusRow(l, 5, false, "Last", 0.5, function() return GF.lostText end)
+
+	local p = Card(cols[2], "Christmas World", 2)
+	ButtonRow(p, 1, { { "Go There", "play", true, GF.portal(true) }, { "Come Back", "undo-2", false, GF.portal(false) } })
+	ButtonRow(p, 2, { { "Claim Collection Trophy", "check", false, GF.claimTrophy } })
+	StatusRow(p, 3, false, "Last", 0.5, function() return GF.eventText end)
 end
 
--- You, world, camera
-local function buildView(cols)
-	local y = Card(cols[1], "You", 1)
-	Flag(y, 1, true, "Walk Faster", "Your walking speed", "speedOn")
-	Num(y, 2, false, { "Walk Speed", 16, 100, GS.speed, "", 0 }, "speed")
+-- Travel: places
+local function buildTravel(cols)
+	local t = Card(cols[1], "Teleport", 1)
+	DropRow(t, 1, true, "Place", GF.PLACES, GS.place, function(v) GS.place = v end, 200)
+	ButtonRow(t, 2, { { "Go", "play", true, GF.goPlace } })
+	StatusRow(t, 3, false, "Last", 0.5, function() return GF.placeText end)
+	SubLabel(t, 4, "Your base, other players' bases and every named spot on the map, as they were when Enos started.")
+end
 
-	local l = Card(cols[1], "Light", 2)
-	Flag(l, 1, true, "Fullbright", "Bright everywhere, no shadows", "fullbright")
-	Flag(l, 2, false, "No Fog", "Clear air", "noFog")
-	Flag(l, 3, false, "Lock Time of Day", "Keep the clock at the time below", "timeOn")
-	Num(l, 4, false, { "Clock Time (0 - 24h)", 0, 24, GS.time, "", 1 }, "time")
+-- You: moving and the camera
+local function buildYou(cols)
+	local m = Card(cols[1], "Moving", 1)
+	Flag(m, 1, true, "Walk Faster", "Your walking speed", "speedOn")
+	Num(m, 2, false, { "Walk Speed", 16, 150, GS.speed, "", 0 }, "speed")
+	Flag(m, 3, false, "Jump Higher", "Your jump power", "jumpOn")
+	Num(m, 4, false, { "Jump Power", 50, 250, GS.jump, "", 0 }, "jump")
+	Flag(m, 5, false, "Infinite Jump", "Jump again in mid-air", "infJump")
+	Flag(m, 6, false, "Noclip", "Walk through walls and items", "noclip")
+	Flag(m, 7, false, "Fly", "WASD, Space up, Ctrl down", "fly")
+	Num(m, 8, false, { "Fly Speed", 20, 300, GS.flySpeed, "", 0 }, "flySpeed")
 
 	local fv = Card(cols[2], "Field of View", 1)
 	Flag(fv, 1, true, "Set Field of View", "Keep the camera at the angle below", "fovOn")
@@ -1724,22 +2285,28 @@ local function buildView(cols)
 		function(k) GS.zoomKey = k.Name end)
 end
 
--- Misc: keys, session, server and settings
+-- Misc: light, keys, session, server and settings
 local function buildMisc(cols)
-	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 1)
+	local l = Card(cols[1], "Light", 1)
+	Flag(l, 1, true, "Fullbright", "Bright everywhere, no shadows", "fullbright")
+	Flag(l, 2, false, "No Fog", "Clear air", "noFog")
+	Flag(l, 3, false, "Lock Time of Day", "Keep the clock at the time below", "timeOn")
+	Num(l, 4, false, { "Clock Time (0 - 24h)", 0, 24, GS.time, "", 1 }, "time")
+
+	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 2)
 	KeyRow(kb, 1, true, "Markers Key", "Turns the markers on and off", function() return CFG.ToggleKey end, E.setToggleKey)
 	KeyRow(kb, 2, false, "Menu Key", "Hides and shows this window", function() return CFG.MenuKey end, E.setMenuKey)
 
-	local se = Card(cols[1], "Session", 2)
+	local se = Card(cols[2], "Session", 1)
 	ToggleRow(se, 1, true, "Hide Game HUD", "Hide the game's screens (Enos stays)", GS.hideHud, function(v) GS.hideHud = v; GF.applyMisc() end)
 	ToggleRow(se, 2, false, "Frame Rate Cap", setfpscap and "Cap (or raise) your frame rate to the value below" or "Your executor has no setfpscap", GS.fpsCapOn, function(v) GS.fpsCapOn = v; GF.applyMisc() end)
 	SliderRow(se, 3, false, { "Frame Rate (FPS)", 30, 360, GS.fpsCap, "", 0 }, GS.fpsCap, function(v) GS.fpsCap = v; GF.applyMisc() end)
 	StatusRow(se, 4, false, "Ping", 0.5, function() return math.floor(LocalPlayer:GetNetworkPing() * 1000) .. " ms" end)
 
-	local sv = Card(cols[2], "Server", 1)
+	local sv = Card(cols[2], "Server", 2)
 	ButtonRow(sv, 1, { { "Rejoin", "rotate-ccw", false, GF.rejoin }, { "Server Hop", "server", true, GF.serverHop } })
 
-	local cf = Card(cols[2], "Settings", 2)
+	local cf = Card(cols[2], "Settings", 3)
 	ButtonRow(cf, 1, { { "Save", "save", true, GF.saveConfig }, { "Load", "undo-2", false, function() GF.loadConfig(false) end } })
 	Flag(cf, 2, false, "Auto-save", "Save every change automatically", "autoSave")
 	SubLabel(cf, 3, "Saved settings load automatically every time Enos starts.")
@@ -1748,10 +2315,14 @@ end
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
 	{ id = "farm", icon = "activity", name = "Farm", desc = "Reincarnate on its own, rebuild from a blueprint, and ascend.", build = buildFarm },
-	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily gift, boxes and every crate that drops.", build = buildRewards },
-	{ id = "event", icon = "scan", name = "Event", desc = "Markers, and the notebook's lost presents.", build = buildEvent },
-	{ id = "view", icon = "monitor", name = "View", desc = "Walk speed, light, field of view and zoom.", build = buildView },
-	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, HUD, frame rate, server and saved settings.", build = buildMisc },
+	{ id = "upgrades", icon = "gauge", name = "Upgrades", desc = "Buy the upgrade tree as fast as you can afford it.", build = buildUpgrades },
+	{ id = "shop", icon = "tag", name = "Shop", desc = "Buy items and boxes, and see every currency you hold.", build = buildShop },
+	{ id = "items", icon = "square", name = "Items", desc = "Open boxes, craft, and salvage.", build = buildItems },
+	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily gift, milestones, crates and codes.", build = buildRewards },
+	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents and the portal.", build = buildEvent },
+	{ id = "travel", icon = "play", name = "Travel", desc = "Teleport to any base or named spot.", build = buildTravel },
+	{ id = "you", icon = "user", name = "You", desc = "Speed, jump, noclip, fly, field of view and zoom.", build = buildYou },
+	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Light, keybinds, HUD, frame rate, server and saved settings.", build = buildMisc },
 }
 
 

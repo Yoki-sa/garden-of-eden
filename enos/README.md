@@ -2,11 +2,15 @@
 
 For the ore-factory tycoon (GameId 7959906233): droppers, upgraders and furnaces, with Reincarnate and Ascend. Same UI as the other projects, built from a full dump of the game (`tools/dumper.lua`).
 
-- **Farm** – life, money and money per second, reincarnation price with time until you can afford it; auto reincarnate (optionally waiting until you'd skip some lives), load a blueprint right after, auto ascend.
-- **Rewards** – daily gift (auto or by hand), open the boxes you own, auto-collect every crate and lucky block.
-- **Event** – markers through walls (F4) for crates, the notebook's lost presents and wisps; auto pick-up in reach; go to the nearest lost item.
-- **View** – walk speed, fullbright, no fog, time of day, field of view, hold-to-zoom (CapsLock).
-- **Misc** – keybinds (markers F4, menu Right Shift), hide HUD, frame rate cap, rejoin, server hop, save / load / auto-save.
+- **Farm** – life, money and money per second, reincarnation price and time until you can afford it, ores on your base; auto reincarnate (optionally waiting until you'd skip some lives), then buy the blueprint's missing items and load it; withdraw your whole base; auto ascend.
+- **Upgrades** – auto-buy the upgrade tree cheapest first, choosing which currencies it may spend (money, reincarnites, Cosmite, the rest); buy everything affordable now.
+- **Shop** – buy the best item you can afford in any shop (droppers, furnaces, upgraders, machines, Cosmite), or any item by name, in any amount; box shop; every currency you hold.
+- **Items** – open the boxes you own, auto-craft (only new items, or everything), salvage everything (guarded by a switch).
+- **Rewards** – daily gift, milestone auto-claim, crate and lucky block collector, redeem a code.
+- **Event** – markers through walls (F4) for crates, lost presents and wisps; gift storm collector; auto pick-up and hand-in of lost presents; Christmas world portal; collection trophy.
+- **Travel** – teleport to your base, other players' bases and every named spot on the map.
+- **You** – walk speed, jump power, infinite jump, noclip, fly, field of view, hold-to-zoom (CapsLock).
+- **Misc** – fullbright, no fog, time of day, keybinds (markers F4, menu Right Shift), hide HUD, frame rate cap, rejoin, server hop, save / load / auto-save.
 
 How it talks to the game:
 
@@ -14,4 +18,8 @@ How it talks to the game:
 - Money, life and boxes come from the client's copy of your data (`ReplicatedFirst.Client.Libraries.Data`); prices from the game's `Progression` library.
 - Crates spawn on your side and are yours when you touch them; Enos brings each one to you and the game's own touch handler reports it.
 
-Not done: anything that makes ores, items or money worth more. Ores and payouts are worked out on the server.
+Not done:
+
+- Anything that makes ores worth more. Ores are simulated on your side and their upgrades reported to the server (`BulkUpgradeOre2`), so faking those reports would be making money up.
+- Minigame results (`FinishMinigame`) and ice fishing, which is a rhythm game timed by the server.
+- Cheer and skip-wait, which cost Robux.
