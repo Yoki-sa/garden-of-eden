@@ -292,7 +292,8 @@ new("ImageLabel", { Image = IMG.glow, ImageColor3 = Color3.new(0, 0, 0), ImageTr
 local win = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.night, ClipsDescendants = true, Parent = holder })
 corner(win, 14); stroke(win, C.line2)
 
-local zoom = 0.92
+-- 60% of the screen by default, so the game's own buttons around it stay reachable; the square button makes it big
+local zoom = 0.6
 local function fit()
 	local vp = workspace.CurrentCamera.ViewportSize
 	uiScale.Scale = math.min(vp.X * zoom / W, vp.Y * zoom / H)
@@ -321,7 +322,28 @@ local function winButton(name)
 end
 local bMin, bMax, bClose = winButton("minus"), winButton("square"), winButton("x")
 
--- the window is pinned to the centre of the screen (AnchorPoint 0.5, 0.5); no dragging
+-- drag the window by its title bar; it stays on screen
+do
+	local dragFrom, startPos
+	root:add(bar.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragFrom, startPos = Vector2.new(i.Position.X, i.Position.Y), holder.Position
+		end
+	end))
+	root:add(UIS.InputChanged:Connect(function(i)
+		if not dragFrom then return end
+		if i.UserInputType ~= Enum.UserInputType.MouseMovement and i.UserInputType ~= Enum.UserInputType.Touch then return end
+		local vp = workspace.CurrentCamera.ViewportSize
+		local d = Vector2.new(i.Position.X, i.Position.Y) - dragFrom
+		local halfW, halfH = W * uiScale.Scale / 2, H * uiScale.Scale / 2
+		local x = math.clamp(startPos.X.Offset + d.X, -vp.X / 2 + halfW * 0.2, vp.X / 2 - halfW * 0.2)
+		local y = math.clamp(startPos.Y.Offset + d.Y, -vp.Y / 2 + halfH * 0.1, vp.Y / 2 - halfH * 0.1)
+		holder.Position = UDim2.new(0.5, x, 0.5, y)
+	end))
+	root:add(UIS.InputEnded:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then dragFrom = nil end
+	end))
+end
 
 local body = new("Frame", { Position = UDim2.fromOffset(0, BAR), Size = UDim2.new(1, 0, 1, -BAR), BackgroundTransparency = 1, Parent = win })
 
@@ -351,7 +373,8 @@ local overlay = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTranspare
 -- minimise / maximise / close / toggle key
 local shown = true
 bMax.MouseButton1Click:Connect(function()
-	zoom = (zoom < 0.99) and 1 or 0.92
+	zoom = (zoom < 0.9) and 0.92 or 0.6
+	if zoom > 0.9 then holder.Position = UDim2.fromScale(0.5, 0.5) end
 	local vp = workspace.CurrentCamera.ViewportSize
 	tween(uiScale, 0.45, { Scale = math.min(vp.X * zoom / W, vp.Y * zoom / H) })
 end)
@@ -2533,7 +2556,7 @@ do
 		line("Executor", getgc ~= nil and firetouchinterest ~= nil,
 			("getgc %s, firetouchinterest %s"):format(getgc and "yes" or "NO", firetouchinterest and "yes" or "NO"))
 		local net = E.fishNet and E.fishNet()
-		line("Fishing channel", net ~= nil, net and "found" or (getgc and "not found yet (retries every 10 s)" or "needs getgc"))
+		line("Fishing channel", net ~= nil, net and "found" or (getgc and "appears once you're in the fishing area" or "needs getgc"))
 		line("Fishing rod", E.rod and E.rod() ~= nil, E.rod and E.rod() and "in your backpack" or "none: the tackle shop by the ice hole gives one")
 		local xmas = Workspace:FindFirstChild("Christmas World")
 		local hole = xmas and xmas:FindFirstChild("Ice Fishing")

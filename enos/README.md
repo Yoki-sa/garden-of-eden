@@ -1,6 +1,6 @@
 # Enos
 
-For the ore-factory tycoon (GameId 7959906233): droppers, upgraders and furnaces, with Reincarnate and Ascend. Same UI as the other projects, built from a full dump of the game (`tools/dumper.lua`).
+For the ore-factory tycoon (GameId 7959906233): droppers, upgraders and furnaces, with Reincarnate and Ascend. Same UI as the other projects (here 60% of the screen by default and draggable by its title bar, so the game's own buttons stay reachable; Right Shift hides it, the square button makes it big), built from a full dump of the game (`tools/dumper.lua`).
 
 - **Farm** – life, money and money per second, reincarnation price and time until you can afford it, ores on your base; auto reincarnate (optionally waiting until you'd skip some lives), then buy the blueprint's missing items and load it; withdraw your whole base; auto ascend; auto-keep the best reincarnation card; the four rarest items your next life can give, with odds.
 - **Upgrades** – auto-buy the upgrade tree cheapest first, choosing which currencies it may spend (money, reincarnites, Cosmite, the rest); buy everything affordable now.
