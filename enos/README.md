@@ -7,12 +7,14 @@ For the ore-factory tycoon (GameId 7959906233): droppers, upgraders and furnaces
 - **Shop** – buy the best item you can afford in any shop (droppers, furnaces, upgraders, machines, Cosmite), or any item by name, in any amount; box shop; every currency you hold.
 - **Items** – open the boxes you own, auto-craft (only new items, or everything), salvage everything (guarded by a switch).
 - **Rewards** – daily gift, milestone auto-claim, crate and lucky block collector, redeem a code.
-- **Event** – markers through walls (F4) for crates, lost presents and wisps; gift storm collector; auto pick-up and hand-in of lost presents; Christmas world portal; collection trophy.
+- **Event** – markers through walls (F4) for crates, lost presents and wisps; gift storm collector; auto pick-up and hand-in of lost presents; **ice fishing** (casts, hooks and presses every note on time, sells, buys fishing upgrades and rods); Christmas world portal; collection trophy.
 - **Travel** – teleport to your base, other players' bases and every named spot on the map.
 - **You** – walk speed, jump power, infinite jump, noclip, fly, field of view, hold-to-zoom (CapsLock).
 - **Misc** – fullbright, no fog, time of day, keybinds (markers F4, menu Right Shift), hide HUD, frame rate cap, rejoin, server hop, save / load / auto-save.
 
 How it talks to the game:
+
+- Ice fishing plays the game's own protocol: `WinterFish("Cast")`, the server's `Bite`, `WinterFish("Hook")`, then a `Press` at each note of `IceFishing.Schedule(fight, Seed)`, sent at its real moment with the real time. The game's `WinterFishing` listener object is found in memory (by the SHA-256 name hash the Communicator uses), because making a new one would wipe the game's own handlers.
 
 - Every request the client makes goes through `ReplicatedStorage.Libraries.Communicator`, by name. Each one carries the next number of a random sequence the server checks, and the module drops calls from callers it doesn't trust. Enos asks that same module, from one worker thread of its own, the way the game's buttons do; buttons in the window only queue work for it.
 - Money, life and boxes come from the client's copy of your data (`ReplicatedFirst.Client.Libraries.Data`); prices from the game's `Progression` library.
@@ -21,5 +23,5 @@ How it talks to the game:
 Not done:
 
 - Anything that makes ores worth more. Ores are simulated on your side and their upgrades reported to the server (`BulkUpgradeOre2`), so faking those reports would be making money up.
-- Minigame results (`FinishMinigame`) and ice fishing, which is a rhythm game timed by the server.
+- Minigame results (`FinishMinigame`): sending a result instead of playing.
 - Cheer and skip-wait, which cost Robux.

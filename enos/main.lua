@@ -1647,6 +1647,238 @@ do
 	GF.stormLine = function() return tostring(#E.stormGifts()) end
 end
 
+------------------------------------------------------------------------------------------------ ice fishing
+-- How the game fishes (Christmas World, Fishing.lua + Libraries.IceFishing):
+--   hold a rod (tag FishingRod) within 24 studs of the ice hole; WinterFish("Cast", spot) -> the bobber's position;
+--   the server sends WinterFishing "Bite"; WinterFish("Hook") within 3 s -> { Id, Seed, Start };
+--   IceFishing.Schedule(tier fight, Seed) gives every note's time after Start; WinterFishing:Send("Press", t) for
+--   each note (t = server time since Start); the server answers "Graded" per note and "Result" at the end.
+-- Enos plays it: it presses each note at its real moment, never early and never with a made-up time.
+-- The game's tackle shop asks WinterFish("Sell", "All"), ("Upgrade", id) and ("Rod", n) the same way.
+do
+	local CollectionService = ref(game:GetService("CollectionService"))
+	GS.autoFish, GS.fishGo, GS.fishSell, GS.fishUpg, GS.fishRod = false, true, true, false, false
+	GF.fishText, GF.fishStats = "-", { casts = 0, caught = 0, crit = 0, basic = 0, miss = 0 }
+	local IceFishing
+	pcall(function() IceFishing = require(ReplicatedStorage.Libraries.IceFishing) end)
+	E.IceFishing = IceFishing
+
+	-- SHA-256: the Communicator names each channel by the hash of its name, so this finds the game's own one
+	local K = { 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+		0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+		0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+		0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 }
+	E.sha256 = function(msg)
+		local h = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 }
+		local len = #msg
+		msg = msg .. "\128" .. string.rep("\0", (55 - len) % 64)
+		local bits = len * 8
+		local tail = {}
+		for i = 8, 1, -1 do tail[i] = string.char(bits % 256); bits = bits // 256 end
+		msg ..= table.concat(tail)
+		local w = {}
+		for chunk = 1, #msg, 64 do
+			for i = 0, 15 do
+				local a, b, c, d = string.byte(msg, chunk + i * 4, chunk + i * 4 + 3)
+				w[i] = ((a * 256 + b) * 256 + c) * 256 + d
+			end
+			for i = 16, 63 do
+				local s0 = bit32.bxor(bit32.rrotate(w[i - 15], 7), bit32.rrotate(w[i - 15], 18), bit32.rshift(w[i - 15], 3))
+				local s1 = bit32.bxor(bit32.rrotate(w[i - 2], 17), bit32.rrotate(w[i - 2], 19), bit32.rshift(w[i - 2], 10))
+				w[i] = (w[i - 16] + s0 + w[i - 7] + s1) % 4294967296
+			end
+			local a, b, c, d, e, f, g, hh = h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]
+			for i = 0, 63 do
+				local S1 = bit32.bxor(bit32.rrotate(e, 6), bit32.rrotate(e, 11), bit32.rrotate(e, 25))
+				local ch = bit32.bxor(bit32.band(e, f), bit32.band(bit32.bnot(e), g))
+				local t1 = (hh + S1 + ch + K[i + 1] + w[i]) % 4294967296
+				local S0 = bit32.bxor(bit32.rrotate(a, 2), bit32.rrotate(a, 13), bit32.rrotate(a, 22))
+				local maj = bit32.bxor(bit32.band(a, b), bit32.band(a, c), bit32.band(b, c))
+				local t2 = (S0 + maj) % 4294967296
+				hh, g, f, e, d, c, b, a = g, f, e, (d + t1) % 4294967296, c, b, a, (t1 + t2) % 4294967296
+			end
+			h[1], h[2], h[3], h[4] = (h[1] + a) % 4294967296, (h[2] + b) % 4294967296, (h[3] + c) % 4294967296, (h[4] + d) % 4294967296
+			h[5], h[6], h[7], h[8] = (h[5] + e) % 4294967296, (h[6] + f) % 4294967296, (h[7] + g) % 4294967296, (h[8] + hh) % 4294967296
+		end
+		local out = {}
+		for i = 1, 8 do
+			local v = h[i]
+			out[i] = string.char(v // 16777216 % 256, v // 65536 % 256, v // 256 % 256, v % 256)
+		end
+		return table.concat(out)
+	end
+
+	-- the game's own WinterFishing listener object. Making a new one with Communicator.listener would wipe the
+	-- game's handlers for it, so the existing object is found in memory instead and Enos's handler joins the game's.
+	local net, netTried = nil, false
+	E.fishNet = function()
+		if net or netTried then return net end
+		netTried = true
+		if not (getgc and E.Comm) then return nil end
+		local probe = E.Comm.listener("enos_" .. randomName())         -- a name nobody uses, only for its metatable
+		local mt, want = getmetatable(probe), E.sha256("WinterFishing")
+		local ok, objs = pcall(getgc, true)
+		for _, t in ipairs(ok and objs or {}) do
+			if type(t) == "table" and getmetatable(t) == mt then
+				local id = rawget(t, "ID")
+				if type(id) == "buffer" and buffer.tostring(id) == want then net = t; break end
+			end
+		end
+		return net
+	end
+
+	-- what the server has said since the last cast
+	local heard = { bite = false, result = nil, graded = 0 }
+	local stopListening
+	local function listen()
+		if stopListening then return true end
+		local n = E.fishNet()
+		if not n then return false end
+		stopListening = n:OnReceive(function(kind, a, b)
+			if kind == "Bite" then heard.bite = true
+			elseif kind == "Away" then heard.bite = false; if a == true then heard.result = false end
+			elseif kind == "Graded" then
+				heard.graded += 1
+				local s = GF.fishStats
+				if b == "Critical" then s.crit += 1 elseif b == "Basic" then s.basic += 1 else s.miss += 1 end
+			elseif kind == "Result" and type(a) == "table" then heard.result = a end
+		end)
+		return true
+	end
+	root:add(function() if stopListening then pcall(stopListening) end end)
+
+	local function water()
+		local w = Workspace:FindFirstChild("Christmas World")
+		w = w and w:FindFirstChild("Ice Fishing")
+		w = w and w:FindFirstChild("Water")
+		return w and w:IsA("BasePart") and w or nil
+	end
+	E.rod = function()
+		local ch = LocalPlayer.Character
+		for _, t in ipairs(CollectionService:GetTagged(IceFishing and IceFishing.RodTag or "FishingRod")) do
+			local p = t.Parent
+			if t:IsA("Tool") and p and (p == ch or (p:IsA("Backpack") and p.Parent == LocalPlayer)) then return t end
+		end
+		return nil
+	end
+	local function ask(kind, arg) return E.request("WinterFish", kind, arg) end
+	local function send(...) return net:Send(...) end
+
+	-- one whole catch; returns a word for the status line
+	E.fishOnce = function()
+		if not IceFishing then return "the game's fishing library isn't loaded" end
+		if not listen() then return getgc and "couldn't find the game's fishing channel" or "your executor has no getgc" end
+		local rootPart, ch = E.root()
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		local w, rod = water(), E.rod()
+		if not (rootPart and hum and w) then return "go to the Christmas world first" end
+		if not rod then return "you have no fishing rod (the tackle shop by the hole gives one)" end
+		local flat = Vector3.new(rootPart.Position.X - w.Position.X, 0, rootPart.Position.Z - w.Position.Z)
+		if flat.Magnitude > IceFishing.Range - 2 then
+			if not GS.fishGo then return "stand by the ice hole (or switch on Go to the Hole)" end
+			local side = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
+			local edge = math.min(w.Size.X, w.Size.Z) / 2 + 6
+			ch:PivotTo(CFrame.lookAt(w.Position + side * edge + Vector3.new(0, w.Size.Y / 2 + 3, 0), w.Position))
+			task.wait(0.5)
+		end
+		if rod.Parent ~= ch then hum:EquipTool(rod); task.wait(0.4) end
+		-- cast at the middle of the hole
+		heard.bite, heard.result, heard.graded = false, nil, 0
+		local spot = w.CFrame:PointToWorldSpace(IceFishing.Settle(Vector3.zero, w.Size))
+		local bobber = ask("Cast", spot)
+		if typeof(bobber) ~= "Vector3" then return "the cast was refused" end
+		GF.fishStats.casts += 1
+		-- wait for a bite (the game waits 4 - 9 s), then hook straight away
+		local t0 = os.clock()
+		while not heard.bite do
+			if not GS.autoFish and not E.fishing then send("Cancel") return "stopped" end
+			if os.clock() - t0 > 25 then send("Cancel") return "no bite, cast again" end
+			task.wait()
+		end
+		task.wait(0.12)
+		local fight = ask("Hook")
+		if type(fight) ~= "table" then return "the hook missed, cast again" end
+		local info = IceFishing.ById[fight.Id]
+		if not (info and type(fight.Seed) == "number" and type(fight.Start) == "number") then send("Release") return "odd fight, let go" end
+		local notes = IceFishing.Schedule(IceFishing.Tiers[info.Tier].Fight, fight.Seed)
+		-- press each note when it reaches the mark
+		for _, at in ipairs(notes) do
+			while Workspace:GetServerTimeNow() - fight.Start < at do
+				if heard.result ~= nil then break end
+				task.wait()
+			end
+			if heard.result ~= nil then break end
+			send("Press", Workspace:GetServerTimeNow() - fight.Start)
+		end
+		local t1 = os.clock()
+		while heard.result == nil and os.clock() - t1 < 4 do task.wait() end
+		local r = heard.result
+		if r == nil then send("Release") return "no result, let go" end
+		if type(r) == "table" and r.Landed ~= false then GF.fishStats.caught += 1 end
+		local name = info.Fish and info.Fish.Name or tostring(fight.Id)
+		if GS.fishSell then task.wait(0.3); ask("Sell", "All") end
+		return (type(r) == "table" and r.Landed == false and "it got away: " or "caught ") .. name
+	end
+
+	-- the tackle shop: rods and upgrades, paid in Ice Chips
+	E.fishShop = function()
+		if not IceFishing then return end
+		local function level(id) return math.floor(E.count(E.getU("Winter", "FishUp" .. id))) end
+		if GS.fishUpg then
+			for _, u in ipairs(IceFishing.Upgrades) do
+				local cost = IceFishing.Cost(u.Id, level(u.Id))
+				if cost and E.affords("Ice Chips", cost) then
+					if ask("Upgrade", u.Id) then GF.fishText = "bought " .. u.Name end
+					return
+				end
+			end
+		end
+		if GS.fishRod then
+			local owned = math.floor(E.count(E.getU("Winter", "FishRods")))
+			for i = #IceFishing.Rods, 2, -1 do
+				local r = IceFishing.Rods[i]
+				if not IceFishing.Owns(math.max(owned, 1), i) and E.affords("Ice Chips", r.Cost) then
+					if ask("Rod", i) then GF.fishText = "bought the " .. r.Name end
+					return
+				end
+			end
+		end
+	end
+
+	local alive = true
+	task.spawn(function()
+		while alive do
+			if GS.autoFish then
+				local ok, res = pcall(E.fishOnce)
+				GF.fishText = ok and res or ("fishing error: " .. tostring(res))
+				if not ok then elog("fishing failed: " .. tostring(res)) end
+				pcall(E.fishShop)
+				task.wait(ok and 0.8 or 3)
+			else
+				task.wait(0.5)
+			end
+		end
+	end)
+	root:add(function() alive = false end)
+	GF.sellFishNow = function() GF.queue(function()
+		local ok = E.request("WinterFish", "Sell", "All")
+		GF.fishText = ok and "sold every fish" or "nothing to sell"
+	end) end
+	GF.fishLine = function()
+		local s = GF.fishStats
+		return ("%d caught of %d  ·  %d perfect, %d ok, %d missed"):format(s.caught, s.casts, s.crit, s.basic, s.miss)
+	end
+	GF.rodLine = function()
+		if not IceFishing then return "-" end
+		local r = IceFishing.Rods[math.floor(E.count(E.getU("Winter", "FishRod")))] or IceFishing.Rods[1]
+		return r.Name .. "  ·  " .. E.short(E.wallet("Ice Chips")) .. " Ice Chips"
+	end
+end
+
 ------------------------------------------------------------------------------------------------ places, codes, your base
 do
 	GF.placeText, GF.codeText = "-", "-"
@@ -2247,6 +2479,20 @@ local function buildEvent(cols)
 	ButtonRow(l, 4, { { "Go to Nearest", "play", true, GF.goLost }, { "Hand In", "check", false, GF.handInNow } })
 	StatusRow(l, 5, false, "Last", 0.5, function() return GF.lostText end)
 
+	local f = Card(cols[1], "Ice Fishing", 3)
+	Flag(f, 1, true, "Auto Fish", "Cast, hook and play every note on time, again and again", "autoFish")
+	Flag(f, 2, false, "Go to the Hole", "Step next to the ice hole when you're too far", "fishGo")
+	Flag(f, 3, false, "Sell After Each Catch", "Sell all fish for Ice Chips", "fishSell")
+	StatusRow(f, 4, false, "Catches", 0.5, GF.fishLine)
+	StatusRow(f, 5, false, "Now", 0.3, function() return GF.fishText end)
+
+	local tk = Card(cols[2], "Tackle Shop", 3)
+	Flag(tk, 1, true, "Auto Upgrades", "Buy fishing upgrades with Ice Chips", "fishUpg")
+	Flag(tk, 2, false, "Auto Better Rod", "Buy the best rod you can afford", "fishRod")
+	ButtonRow(tk, 3, { { "Sell All Fish", "tag", false, GF.sellFishNow } })
+	StatusRow(tk, 4, false, "Rod", 1, GF.rodLine)
+	SubLabel(tk, 5, "Go through the Christmas world portal first. You need the rod the tackle shop gives you.")
+
 	local p = Card(cols[2], "Christmas World", 2)
 	ButtonRow(p, 1, { { "Go There", "play", true, GF.portal(true) }, { "Come Back", "undo-2", false, GF.portal(false) } })
 	ButtonRow(p, 2, { { "Claim Collection Trophy", "check", false, GF.claimTrophy } })
@@ -2319,7 +2565,7 @@ local TABS = {
 	{ id = "shop", icon = "tag", name = "Shop", desc = "Buy items and boxes, and see every currency you hold.", build = buildShop },
 	{ id = "items", icon = "square", name = "Items", desc = "Open boxes, craft, and salvage.", build = buildItems },
 	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily gift, milestones, crates and codes.", build = buildRewards },
-	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents and the portal.", build = buildEvent },
+	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents, ice fishing and the portal.", build = buildEvent },
 	{ id = "travel", icon = "play", name = "Travel", desc = "Teleport to any base or named spot.", build = buildTravel },
 	{ id = "you", icon = "user", name = "You", desc = "Speed, jump, noclip, fly, field of view and zoom.", build = buildYou },
 	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Light, keybinds, HUD, frame rate, server and saved settings.", build = buildMisc },
