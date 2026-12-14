@@ -1879,6 +1879,242 @@ do
 	end
 end
 
+------------------------------------------------------------------------------------------------ choices, reroll, reignition, more claims
+-- More of the game's own requests, each with the arguments its own menu sends:
+--   ClaimItem(id)          keep one of the cards offered after reincarnating (Data "Choices": id -> ...)
+--   RerollItem(id)         spend Reincarnites to turn a held item into a few options (Data "Reroll"), then
+--   ClaimRerollItem(id)    keep one, or RerollAgain() for new options; Progression.CalculateRerollCost prices it
+--   Reignite(id)           put a reignitable item back into the reincarnation pool for some lives
+--   TreeQuestClaim(i)      a Christmas tree ornament (Winter.Tree.Quests); claimed ones are bits of QuestsClaimed
+--   WinterPick(id)         keep a gift the workshop appraisal offers (Winter "Offer", "Picks")
+--   ClaimMilestone(n)      a gifting milestone, once GameStats.RobuxGifted reaches n
+--   RedeemCommunity(), ClaimPlus(), ClaimReferral()   the Rewards menu's group, Plus and referral rewards
+-- "Best" is the game's own order (Progression.ProgressionSort: tier, then life needed, then rarity): the last one.
+do
+	local function gameModule(get)
+		local ok, m = pcall(function() return require(get()) end)
+		return ok and type(m) == "table" and m or nil
+	end
+	E.Winter = gameModule(function() return ReplicatedStorage.Libraries.Winter end)
+	E.Products = gameModule(function() return ReplicatedStorage.Libraries.Products end)
+	local function map()
+		local ok, m = pcall(function() return E.Items.GetItemMap() end)
+		return ok and type(m) == "table" and m or {}
+	end
+	E.group = function(name)
+		local ok, g = pcall(function() return E.Data:GetGroup(name) end)
+		return ok and type(g) == "table" and g or {}
+	end
+	E.nameOf = function(id)
+		local it = map()[id]
+		return it and tostring(it.Name or id) or tostring(id)
+	end
+	-- the ids of a Data group that are real items, best last
+	E.itemsIn = function(group)
+		local m, out = map(), {}
+		for id in pairs(group) do if m[id] then out[#out + 1] = id end end
+		pcall(table.sort, out, E.Prog.ProgressionSort)
+		return out
+	end
+	-- an item by its name, whole or part, from `ids` (or every item)
+	E.findItem = function(text, ids)
+		text = string.lower((tostring(text):gsub("^%s+", ""):gsub("%s+$", "")))
+		if text == "" then return nil end
+		local m, part = map(), nil
+		local function try(id)
+			local it = m[id]
+			local n = it and string.lower(tostring(it.Name or ""))
+			if not n then return nil end
+			if n == text then return id end
+			if not part and string.find(n, text, 1, true) then part = id end
+		end
+		if ids then for _, id in ipairs(ids) do local hit = try(id); if hit then return hit end end
+		else for id in pairs(m) do local hit = try(id); if hit then return hit end end end
+		return part
+	end
+
+	-- reincarnation choices
+	GS.autoChoice = false
+	GF.choiceText = "-"
+	local lastChoice = -10
+	E.claimChoice = function()
+		local ids = E.itemsIn(E.group("Choices"))
+		local best = ids[#ids]
+		if not best then return false end
+		local ok = E.request("ClaimItem", best)
+		GF.choiceText = (ok and "kept " or "the game refused ") .. E.nameOf(best)
+		return ok
+	end
+	GF.choiceLine = function()
+		local ids = E.itemsIn(E.group("Choices"))
+		if #ids == 0 then return "none offered" end
+		local names = {}
+		for i = #ids, 1, -1 do names[#names + 1] = E.nameOf(ids[i]) end
+		return table.concat(names, ", ")
+	end
+	GF.claimChoiceNow = function() GF.queue(function() if not E.claimChoice() then GF.choiceText = "nothing offered right now" end end) end
+	-- the rarest things your next reincarnation can give (Progression.GetItemPool, with reignited items)
+	GF.oddsLine = function(n)
+		return function()
+			local ok, pool = pcall(E.Prog.GetItemPool, LocalPlayer, nil, nil, nil, true)
+			if not ok or type(pool) ~= "table" or type(pool.ItemRarities) ~= "table" or not pool.Total or pool.Total <= 0 then return "-" end
+			local list = {}
+			for id, w in pairs(pool.ItemRarities) do if w > 0 then list[#list + 1] = { id, w } end end
+			table.sort(list, function(a, b) return a[2] < b[2] end)
+			local e = list[n]
+			return e and ("%s  ·  1 in %s"):format(E.nameOf(e[1]), E.short(pool.Total / e[2])) or "-"
+		end
+	end
+
+	-- reroll hunter
+	GS.rerollOn, GS.rerollFrom, GS.rerollWant, GS.rerollBudget = false, "", "", 500
+	GF.rerollText = "-"
+	local spent, tries = 0, 0
+	local function stop(why)
+		GS.rerollOn = false
+		if TOGGLES.rerollOn then TOGGLES.rerollOn.set(false) end
+		GF.rerollText = why
+	end
+	E.rerollStep = function()
+		local offered = E.itemsIn(E.group("Reroll"))
+		if #offered > 0 then
+			local want = GS.rerollWant ~= "" and E.findItem(GS.rerollWant, offered)
+			if GS.rerollWant == "" then want = offered[#offered] end
+			if want then
+				local ok = E.request("ClaimRerollItem", want)
+				stop(ok and ("got %s after %d rolls, %d Reincarnites"):format(E.nameOf(want), tries, spent) or "the game refused the claim")
+				return
+			end
+			local src = E.get("RerollSource", "Item")
+			local cur, cost = E.Prog.CalculateRerollCost(src)
+			if not cost then stop("this item can't be rerolled again") return end
+			if spent + cost > GS.rerollBudget then stop(("budget used (%d rolls); the options stay open in the game's Reroll menu"):format(tries)) return end
+			if not E.affords(cur, cost) then stop("out of " .. tostring(cur)) return end
+			if E.request("RerollAgain") then spent += cost; tries += 1; GF.rerollText = ("roll %d, %d spent"):format(tries, spent) end
+			return
+		end
+		local src = E.findItem(GS.rerollFrom)
+		if not src then stop("type the item to reroll") return end
+		local cur, cost = E.Prog.CalculateRerollCost(src)
+		if not cost then stop(E.nameOf(src) .. " can't be rerolled") return end
+		if E.owned(src) < 1 then stop("you don't hold a " .. E.nameOf(src)) return end
+		local okGate, gate = pcall(E.Prog.RerollGateMet, LocalPlayer, src)
+		if okGate and gate == false then stop("you haven't reached the life this item needs") return end
+		if spent + cost > GS.rerollBudget then stop(("budget used (%d rolls)"):format(tries)) return end
+		if not E.affords(cur, cost) then stop("out of " .. tostring(cur)) return end
+		if E.request("RerollItem", src) then spent += cost; tries += 1; GF.rerollText = ("roll %d, %d spent"):format(tries, spent) end
+	end
+	GF.rerollStart = function(v)
+		GS.rerollOn = v
+		if v then spent, tries = 0, 0; GF.rerollText = "starting" end
+	end
+	GF.rerollCostLine = function()
+		local src = E.findItem(GS.rerollFrom)
+		if not src then return GS.rerollFrom == "" and "type an item" or "no such item" end
+		local ok, cur, cost = pcall(E.Prog.CalculateRerollCost, src)
+		if not ok or not cost then return E.nameOf(src) .. "  ·  can't be rerolled" end
+		return ("%s  ·  %d %s a roll  ·  hold %d"):format(E.nameOf(src), cost, tostring(cur), E.owned(src))
+	end
+
+	-- reignition
+	GS.reigName = ""
+	GF.reigText = "-"
+	local function reignitable()
+		local ok, ids = pcall(E.Prog.GetReignitableItems)
+		return ok and type(ids) == "table" and ids or {}
+	end
+	GF.reigLine = function()
+		local id = E.findItem(GS.reigName, reignitable())
+		if not id then return GS.reigName == "" and "type a reignitable item" or "not reignitable" end
+		local _, cost = E.Prog.CalculateReignitionCost(id, LocalPlayer)
+		local okL, lives = pcall(E.Prog.GetReignitedLives, LocalPlayer, id)
+		local okO, odds = pcall(E.Prog.CalculateReignitedOdds, LocalPlayer, id)
+		return ("%s  ·  %s Reincarnites  ·  %d lives left  ·  1 in %s"):format(E.nameOf(id), tostring(cost), okL and lives or 0, okO and E.short(odds) or "?")
+	end
+	GF.reignite = function() GF.queue(function()
+		local id = E.findItem(GS.reigName, reignitable())
+		if not id then GF.reigText = "no reignitable item called that" return end
+		local ok = E.request("Reignite", id)
+		GF.reigText = ok and ("reignited " .. E.nameOf(id)) or "the game refused (slots, Reincarnites or not unlocked yet)"
+	end) end
+
+	-- Christmas tree ornaments, workshop gifts
+	GS.autoTree, GS.autoPick = false, false
+	GF.treeText = "-"
+	local lastTree = -100
+	E.treeStep = function()
+		local W = E.Winter
+		if not (W and W.Tree and W.Tree.Quests) then return 0 end
+		local okOpen, open = pcall(W.TreeOpen, Workspace:GetServerTimeNow())
+		if okOpen and not open then GF.treeText = "the tree isn't open" return 0 end
+		local unlocked = tonumber(E.getU("Winter", "Quests")) or 0
+		local claimed = tonumber(E.getU("Winter", "QuestsClaimed")) or 0
+		local got = 0
+		for i = 1, math.min(unlocked, #W.Tree.Quests) do
+			if not W.QuestClaimed(claimed, i) and E.request("TreeQuestClaim", i) == true then
+				got += 1
+				GF.treeText = "claimed the " .. tostring(W.Tree.Quests[i].Ornament)
+			end
+		end
+		return got
+	end
+	GF.treeNow = function() GF.queue(function() if E.treeStep() == 0 and GF.treeText == "-" then GF.treeText = "nothing ready" end end) end
+	GF.treeLine = function()
+		local W = E.Winter
+		if not (W and W.Tree) then return "-" end
+		local claimed, n = tonumber(E.getU("Winter", "QuestsClaimed")) or 0, 0
+		for i = 1, #W.Tree.Quests do if W.QuestClaimed(claimed, i) then n += 1 end end
+		return ("%d of %d ornaments"):format(n, #W.Tree.Quests)
+	end
+	E.pickStep = function()
+		local picks = tonumber(E.getU("Winter", "Picks")) or 0
+		local offer = tostring(E.getU("Winter", "Offer") or "")
+		if picks <= 0 or offer == "" then return false end
+		local set = {}
+		for _, id in ipairs(string.split(offer, ",")) do set[id] = true end
+		local ids = E.itemsIn(set)
+		local best = ids[#ids]
+		if not best then return false end
+		local ok = E.request("WinterPick", best)
+		GF.treeText = (ok and "workshop gift: kept " or "workshop gift refused: ") .. E.nameOf(best)
+		return ok
+	end
+
+	-- gifting milestones, group / Plus / referral rewards
+	GS.autoGiftMile = false
+	GF.claimText = "-"
+	E.giftMileStep = function()
+		local list = E.Products and E.Products.Products and E.Products.Products.GiftMilestones
+		if type(list) ~= "table" then return 0 end
+		local gifted, got = tonumber(E.getU("GameStats", "RobuxGifted")) or 0, 0
+		for n in pairs(list) do
+			if gifted >= n and not E.getU("GiftClaims", tostring(n)) and E.request("ClaimMilestone", n) then got += 1 end
+		end
+		if got > 0 then GF.claimText = "claimed " .. got .. " gifting milestone" .. (got == 1 and "" or "s") end
+		return got
+	end
+	GF.claimExtras = function() GF.queue(function()
+		local done = {}
+		for _, pair in ipairs({ { "RedeemCommunity", "group" }, { "ClaimPlus", "Plus" }, { "ClaimReferral", "referral" } }) do
+			local ok, r = pcall(E.call, pair[1])
+			if ok and r then done[#done + 1] = pair[2] end
+		end
+		local g = E.giftMileStep()
+		GF.claimText = (#done > 0 and ("claimed: " .. table.concat(done, ", ")) or "nothing to claim") .. (g > 0 and (" + " .. g .. " gifting") or "")
+	end) end
+
+	table.insert(E.ticks, function(now)
+		if GS.autoChoice and now - lastChoice > 3 then lastChoice = now; E.claimChoice() end
+		if GS.rerollOn then E.rerollStep() end
+		if GS.autoPick then E.pickStep() end
+		if (GS.autoTree or GS.autoGiftMile) and now - lastTree > 60 then
+			lastTree = now
+			if GS.autoTree then E.treeStep() end
+			if GS.autoGiftMile then E.giftMileStep() end
+		end
+	end)
+end
+
 ------------------------------------------------------------------------------------------------ places, codes, your base
 do
 	GF.placeText, GF.codeText = "-", "-"
@@ -2367,6 +2603,16 @@ local function buildFarm(cols)
 	local a = Card(cols[2], "Ascend", 2)
 	Flag(a, 1, true, "Auto Ascend", "Ascend once you have enough lives", "autoAscend")
 	SubLabel(a, 2, "Ascending resets your lives and puts some items into escrow, like the game's own button.")
+
+	local c = Card(cols[1], "Reincarnation Choices", 3)
+	Flag(c, 1, true, "Auto Keep the Best", "Take the best card offered after reincarnating", "autoChoice")
+	StatusRow(c, 2, false, "Offered", 1, GF.choiceLine)
+	ButtonRow(c, 3, { { "Keep the Best Now", "check", false, GF.claimChoiceNow } })
+	StatusRow(c, 4, false, "Last", 0.5, function() return GF.choiceText end)
+
+	local o = Card(cols[2], "Next Life's Rarest", 3)
+	for i = 1, 4 do StatusRow(o, i, i == 1, "#" .. i, 3, GF.oddsLine(i)) end
+	SubLabel(o, 5, "Your own reincarnation pool, reignited items included, rarest first.")
 end
 
 -- Upgrades: the upgrade tree
@@ -2433,6 +2679,21 @@ local function buildItems(cols)
 	ButtonRow(s, 2, { { "Salvage Everything", "trash-2", false, GF.salvageAll } })
 	StatusRow(s, 3, false, "Last", 0.5, function() return GF.salvageText end)
 	SubLabel(s, 4, "The game's own salvage-all: one of each item and anything placed is kept, and ascension-proof items aren't touched.")
+
+	local r = Card(cols[1], "Reroll Hunter", 3)
+	InputRow(r, 1, true, "Reroll", "The held item to spend", GS.rerollFrom, "Item name", function(t) GS.rerollFrom = t end)
+	InputRow(r, 2, false, "Until I Get", "Empty: keep the best of the first roll", GS.rerollWant, "Item name", function(t) GS.rerollWant = t end)
+	Num(r, 3, false, { "Spend at Most (Reincarnites)", 0, 20000, GS.rerollBudget, "", 0 }, "rerollBudget")
+	ToggleRow(r, 4, false, "Reroll", "Rolls once a second until it hits or the budget is used", GS.rerollOn, GF.rerollStart, "rerollOn")
+	StatusRow(r, 5, false, "Cost", 1, GF.rerollCostLine)
+	StatusRow(r, 6, false, "Now", 0.5, function() return GF.rerollText end)
+
+	local g = Card(cols[2], "Reignite", 2)
+	InputRow(g, 1, true, "Item", "A reignitable item, whole or part of its name", GS.reigName, "Item name", function(t) GS.reigName = t end)
+	StatusRow(g, 2, false, "Cost & Odds", 1, GF.reigLine)
+	ButtonRow(g, 3, { { "Reignite", "check", true, GF.reignite } })
+	StatusRow(g, 4, false, "Last", 0.5, function() return GF.reigText end)
+	SubLabel(g, 5, "Puts the item back in your reincarnation pool for some lives. Uses a reignition slot from the upgrade tree.")
 end
 
 -- Rewards: gift, milestones, crates, codes
@@ -2458,6 +2719,12 @@ local function buildRewards(cols)
 	ButtonRow(k, 2, { { "Redeem", "check", true, GF.redeem } })
 	StatusRow(k, 3, false, "Last", 0.5, function() return GF.codeText end)
 	SubLabel(k, 4, "The game only takes codes once you've liked it (its own Rewards menu checks that too).")
+
+	local x = Card(cols[1], "More Rewards", 3)
+	Flag(x, 1, true, "Auto Gifting Milestones", "Claim each gifting milestone you've reached", "autoGiftMile")
+	ButtonRow(x, 2, { { "Claim Group, Plus & Referral", "check", false, GF.claimExtras } })
+	StatusRow(x, 3, false, "Last", 0.5, function() return GF.claimText end)
+	SubLabel(x, 4, "The server checks each one (group membership, Plus, referrals); anything you don't qualify for is just refused.")
 end
 
 -- Event: Christmas
@@ -2497,6 +2764,13 @@ local function buildEvent(cols)
 	ButtonRow(p, 1, { { "Go There", "play", true, GF.portal(true) }, { "Come Back", "undo-2", false, GF.portal(false) } })
 	ButtonRow(p, 2, { { "Claim Collection Trophy", "check", false, GF.claimTrophy } })
 	StatusRow(p, 3, false, "Last", 0.5, function() return GF.eventText end)
+
+	local t = Card(cols[1], "Tree & Workshop", 4)
+	Flag(t, 1, true, "Auto Claim Ornaments", "Claim each tree quest once it's done", "autoTree")
+	Flag(t, 2, false, "Auto Pick Workshop Gift", "Keep the best gift an appraisal offers", "autoPick")
+	ButtonRow(t, 3, { { "Claim Ornaments Now", "check", false, GF.treeNow } })
+	StatusRow(t, 4, false, "Tree", 2, GF.treeLine)
+	StatusRow(t, 5, false, "Last", 0.5, function() return GF.treeText end)
 end
 
 -- Travel: places
@@ -2560,12 +2834,12 @@ end
 
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
-	{ id = "farm", icon = "activity", name = "Farm", desc = "Reincarnate on its own, rebuild from a blueprint, and ascend.", build = buildFarm },
+	{ id = "farm", icon = "activity", name = "Farm", desc = "Reincarnate on its own, keep the best card, rebuild from a blueprint, and ascend.", build = buildFarm },
 	{ id = "upgrades", icon = "gauge", name = "Upgrades", desc = "Buy the upgrade tree as fast as you can afford it.", build = buildUpgrades },
 	{ id = "shop", icon = "tag", name = "Shop", desc = "Buy items and boxes, and see every currency you hold.", build = buildShop },
-	{ id = "items", icon = "square", name = "Items", desc = "Open boxes, craft, and salvage.", build = buildItems },
-	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily gift, milestones, crates and codes.", build = buildRewards },
-	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents, ice fishing and the portal.", build = buildEvent },
+	{ id = "items", icon = "square", name = "Items", desc = "Open boxes, craft, salvage, reroll and reignite.", build = buildItems },
+	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily gift, milestones, crates, codes and other claims.", build = buildRewards },
+	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents, ice fishing, ornaments and the workshop.", build = buildEvent },
 	{ id = "travel", icon = "play", name = "Travel", desc = "Teleport to any base or named spot.", build = buildTravel },
 	{ id = "you", icon = "user", name = "You", desc = "Speed, jump, noclip, fly, field of view and zoom.", build = buildYou },
 	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Light, keybinds, HUD, frame rate, server and saved settings.", build = buildMisc },
