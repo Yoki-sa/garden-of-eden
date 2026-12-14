@@ -996,12 +996,15 @@ do
 	-- Button presses (jobs) skip the pacing and back-off.
 	local startedAt, lastSent, recent, backoff = os.clock(), -10, {}, {}
 	E.manual = false
+	-- requests that are a timed exchange with the server keep their own pace (fishing: cast, hook, sell)
+	local TIMED = { WinterFish = true }
 	E.quiet = function() return os.clock() - startedAt < 15 end
 	GF.netText = "-"
 	E.request = function(name, ...)
 		if not E.Comm then return false, "the game's network module wasn't found" end
 		local now = os.clock()
-		if not E.manual then
+		local paced = not (E.manual or TIMED[name])
+		if paced then
 			local b = backoff[name]
 			if E.quiet() or (b and now < b.at) or now - lastSent < 1 then return false, "waiting" end
 			while recent[1] and now - recent[1] > 60 do table.remove(recent, 1) end
@@ -1013,7 +1016,7 @@ do
 		recent[#recent + 1] = now
 		local ok, a, b = pcall(E.call, name, ...)
 		if not ok then elog(name .. " failed: " .. tostring(a)) end
-		if not E.manual then
+		if paced then
 			if ok and a then backoff[name] = nil
 			else
 				local wait = math.min(((backoff[name] and backoff[name].wait) or 2.5) * 2, 300)
@@ -1807,6 +1810,20 @@ do
 		return nil
 	end
 	local function ask(kind, arg) return E.request("WinterFish", kind, arg) end
+	-- Auto Fish steps aside: while Santa's sack is full (so the appraisal, yours or Enos's, isn't made in the middle
+	-- of a fishing session), and while you're walking around (it only takes you to the hole after 15 s standing still)
+	local lastMoved = -100
+	root:add(RunService.Heartbeat:Connect(function()
+		local ch = LocalPlayer.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hum and hum.MoveDirection.Magnitude > 0.1 then lastMoved = os.clock() end
+	end))
+	E.sackFull = function()
+		local Wl = E.Winter
+		if not (Wl and Wl.Quota) then return false end
+		local ok, _, q = pcall(Wl.Quota, tonumber(E.getU("Winter", "Niceness")) or 0)
+		return ok and type(q) == "table" and q.Goal > 0 and (tonumber(E.getU("Winter", "Gifts")) or 0) >= q.Goal
+	end
 	local function send(...) return net:Send(...) end
 
 	-- one whole catch; returns a word for the status line
@@ -1818,9 +1835,11 @@ do
 		local w, rod = water(), E.rod()
 		if not (rootPart and hum and w) then return "go to the Christmas world first" end
 		if not rod then return "you have no fishing rod (the tackle shop by the hole gives one)" end
+		if E.sackFull() then return "paused: Santa's sack is full, appraise it first" end
 		local flat = Vector3.new(rootPart.Position.X - w.Position.X, 0, rootPart.Position.Z - w.Position.Z)
 		if flat.Magnitude > IceFishing.Range - 2 then
 			if not GS.fishGo then return "stand by the ice hole (or switch on Go to the Hole)" end
+			if os.clock() - lastMoved < 15 then return "paused while you move around" end
 			local side = flat.Magnitude > 0.1 and flat.Unit or Vector3.new(1, 0, 0)
 			local edge = math.min(w.Size.X, w.Size.Z) / 2 + 6
 			ch:PivotTo(CFrame.lookAt(w.Position + side * edge + Vector3.new(0, w.Size.Y / 2 + 3, 0), w.Position))
@@ -3103,7 +3122,7 @@ local function buildEvent(cols)
 
 	local f = Card(cols[1], "Ice Fishing", 3)
 	Flag(f, 1, true, "Auto Fish", "Cast, hook and play every note on time, again and again", "autoFish")
-	Flag(f, 2, false, "Go to the Hole", "Step next to the ice hole when you're too far", "fishGo")
+	Flag(f, 2, false, "Go to the Hole", "Go back to the hole once you've stood still for 15 s", "fishGo")
 	Flag(f, 3, false, "Sell After Each Catch", "Sell all fish for Ice Chips", "fishSell")
 	StatusRow(f, 4, false, "Catches", 0.5, GF.fishLine)
 	StatusRow(f, 5, false, "Now", 0.3, function() return GF.fishText end)
