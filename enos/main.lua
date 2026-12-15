@@ -2619,6 +2619,24 @@ do
 	end
 	GF.checkName = function(i) local c = GF.checks[i]; return c and c.name or "-" end
 	GF.runCheck = function() GF.queue(E.selfCheck) end
+	-- Test Connection: one read-only request (GetStatValue, as the game's Stats library sends at load). Requests from
+	-- Enos and from the game share one numbering sequence, so if this one is answered the server is accepting
+	-- requests from this client, the game's own included; if it isn't, the connection itself is the problem.
+	GF.connText = "not tested"
+	GF.testConnection = function() GF.queue(function()
+		GF.connText = "testing..."
+		local t0 = os.clock()
+		local ok, r = E.request("GetStatValue")
+		local ms = math.floor((os.clock() - t0) * 1000 + 0.5)
+		local n = 0
+		if type(r) == "table" then for _ in pairs(r) do n += 1 end end
+		if ok and type(r) == "table" then
+			GF.connText = ("answered in %d ms (%d stats): the server accepts requests from you"):format(ms, n)
+		else
+			GF.connText = ("NO answer after %d ms (%s): the server isn't accepting requests from you"):format(ms, tostring(r))
+		end
+		elog("connection test: " .. GF.connText)
+	end) end
 	task.delay(8, GF.runCheck)
 end
 
@@ -3349,13 +3367,14 @@ local function buildMisc(cols)
 	StatusRow(l, 5, false, "Game Requests", 1, function() return GF.netText end)
 
 	local ck = Card(cols[2], "Check Everything", 3)
-	ButtonRow(ck, 1, { { "Check Everything", "check", true, GF.runCheck } })
+	ButtonRow(ck, 1, { { "Check Everything", "check", true, GF.runCheck }, { "Test Connection", "activity", false, GF.testConnection } })
 	StatusRow(ck, 2, false, "Result", 0.5, function() return GF.checkText end)
 	for i, name in ipairs({ "Game libraries", "Game requests", "Your data", "Your base", "World", "Executor", "Fishing channel",
 		"Fishing rod", "Ice hole", "Minigames", "Christmas event", "Requests sent" }) do
 		StatusRow(ck, 2 + i, false, name, 1, GF.checkLine(i))
 	end
-	SubLabel(ck, 15, "Runs by itself a few seconds after Enos loads; the results also go to Enos's session log.")
+	StatusRow(ck, 15, false, "Connection", 0.5, function() return GF.connText end)
+	SubLabel(ck, 16, "Check Everything runs by itself a few seconds after Enos loads. Test Connection sends one read-only request. Results also go to Enos's session log.")
 
 	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 2)
 	KeyRow(kb, 1, true, "Markers Key", "Turns the markers on and off", function() return CFG.ToggleKey end, E.setToggleKey)
