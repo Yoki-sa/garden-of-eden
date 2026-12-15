@@ -1181,6 +1181,7 @@ do
 		return not b or os.clock() >= b.at
 	end
 	E.request = function(name, ...)
+		if E.runBlocks and E.runBlocks(name) then return nil end            -- not during a challenge
 		local key = keyOf(name, (...))
 		local paced = not (E.manual or OWN_PACE[name])
 		if paced then
@@ -1212,6 +1213,7 @@ do
 	end
 	-- the next step of something already started (load the blueprint just bought...): never held back
 	E.must = function(name, ...)
+		if E.runBlocks and E.runBlocks(name) then return nil end
 		local was = E.manual
 		E.manual = true
 		local a, b = E.request(name, ...)
@@ -1401,6 +1403,7 @@ do
 		return true, tonumber(r.FailureCount) or 0, tonumber(r.Total)
 	end
 	E.buildStep = function(now)
+		if build and E.challenge and E.challenge() then build = nil end   -- blueprints are off in a challenge
 		if not build or now < build.at or LocalPlayer:GetAttribute("World") ~= nil then return end
 		local slot = build.list[build.i]
 		if not slot then build = nil return end
@@ -1443,7 +1446,7 @@ do
 	table.insert(E.ticks, function(now)
 		if not (E.Data and E.Prog and E.base()) then return end
 		E.lifeCheck()
-		if GS.autoRein and not E.baseBusy and now - lastTry > 4 then
+		if GS.autoRein and not E.baseBusy and now - lastTry > 4 and not (E.inRun and E.inRun()) then
 			-- reincarnating clears your base: never on its own without a saved layout to rebuild from
 			if GS.loadBp and not (GS.buildAuto or GS.buildTune) and E.BaseSave and not E.blueprintNeeds(math.floor(GS.bpSlot)) then
 				GF.planText = ("save your base to blueprint slot %d first"):format(math.floor(GS.bpSlot))
@@ -1721,7 +1724,7 @@ do
 	GS.autoUpg, GS.upgMoney, GS.upgRein, GS.upgCosmite, GS.upgOther = false, true, true, false, false
 	GF.upgText = "-"
 	local function allowed(currency)
-		if currency == "Money" then return GS.upgMoney end
+		if currency == "Money" then return GS.upgMoney and not (E.inRun and E.inRun()) end      -- a run needs every cent for its base
 		if currency == "Reincarnites" then return GS.upgRein end
 		if currency == "Cosmite" then return GS.upgCosmite end
 		return GS.upgOther
@@ -2927,7 +2930,7 @@ do
 	local alive = true
 	task.spawn(function()
 		while alive do
-			if GS.placer and E.Net.ok and not E.quiet() then
+			if GS.placer and E.Net.ok and not E.quiet() and not (E.challenge and E.challenge()) then
 				local ok, text, pause = pcall(E.placeRound)
 				E.placing = false
 				if not ok then elog("placer: " .. tostring(text)); text, pause = "error: " .. tostring(text), 3 end
@@ -4253,7 +4256,7 @@ E.planner = function(X)
 						end
 					end
 				elseif e.Kind == Bake.EVENT_PROCESS then
-					res.sold, res.t = e.Item, e.T
+					res.sold, res.t, res.endX = e.Item, e.T, st.X
 					return res
 				else
 					res.why, res.x, res.z = "ores fall off", st.X, st.Z
@@ -4342,7 +4345,7 @@ E.planner = function(X)
 	end
 	local function available(id)                                -- how many you have or could buy with a third of the budget
 		local own, c = X.owned(id), buyable(id)
-		if c and X.budget > -INF then own += math.min(math.floor(10 ^ math.min(X.budget - math.log10(3) - c, 3)), 200) end
+		if c and X.budget > -INF then own += math.min(math.floor(10 ^ math.min(X.budget - math.log10(X.onOne or 3) - c, 3)), 200) end
 		return own
 	end
 	local function dims(id, r)
@@ -4776,7 +4779,8 @@ E.planner = function(X)
 				end
 				local res = all(build(list), list, X.sizes, #list, 60)
 				if res then
-					return { id = id, r = t.r, x = x, w = w, d = d, t = math.max(res.t - (P.idle or 0) - (riser and riser.t or 0), 0.05), parts = res.parts, hit = (res.hits[at] or 0) > 0, hits = res.hits[at] or 0, high = riser and true or nil }
+					return { id = id, r = t.r, x = x, w = w, d = d, t = math.max(res.t - (P.idle or 0) - (riser and riser.t or 0), 0.05), parts = res.parts, hit = (res.hits[at] or 0) > 0, hits = res.hits[at] or 0, high = riser and true or nil,
+						shove = P.belt and math.abs(res.endX or 0) > 0.3 or nil }           -- it leaves ores off to one side
 				end
 			end
 		end
@@ -4892,7 +4896,7 @@ E.planner = function(X)
 		for id, it in pairs(map) do
 			local l = Lanes[tonumber(id) or 0]
 			if it.Type == "Conveyor" and l and #l == 20 and l[1] == 1 and it.Size and next(tags(id)) == nil and not it.World
-				and cells(it.Size.X) == 6 and cells(it.Size.Z) <= 12 and available(id) >= 8 then belts[#belts + 1] = id end
+				and cells(it.Size.X) == 6 and cells(it.Size.Z) <= 12 and available(id) >= (X.minBelts or 8) then belts[#belts + 1] = id end
 		end
 		table.sort(belts, function(a, b)
 			local x, y = tonumber(map[a].Speed) or 0, tonumber(map[b].Speed) or 0
@@ -5030,11 +5034,16 @@ E.planner = function(X)
 				else
 					local k = FX.kind(id)
 					local u = { id = id, f = f, n = n, rules = {}, order = k.order, harm = k.harm, cure = k.cure, d = f.d }
-					for p in pairs(f.parts) do u.rules[#u.rules + 1] = FX.rules(id)[p] or FX.rules(id)[1] end
+					local shared = {}                                          -- beams with one tag share its limit: that's one rule, touched more often
+					for p in pairs(f.parts) do
+						local r = FX.rules(id)[p] or FX.rules(id)[1]
+						if r and not shared[r.tag] then shared[r.tag] = true; u.rules[#u.rules + 1] = r end
+					end
 					u.zones = {}
 					for p in pairs(f.parts) do u.zones[#u.zones + 1] = p end
 					table.sort(u.zones)
 					u.per = math.max(math.floor(f.hits / #u.zones + 0.01), 1)      -- touches of each zone in one pass
+					u.touch = math.max(math.floor(f.hits / math.max(#u.rules, 1) + 0.01), 1)      -- touches of each tag in one pass
 					local gain, lower = 0, false
 					for _, r in ipairs(u.rules) do
 						if r.cash then u.cash = true elseif r.times then gain += r.v; lower = lower or r.v < -1e-9 else gain += 1e-6; u.adds = true end
@@ -5093,7 +5102,7 @@ E.planner = function(X)
 	local function gainOf(u, k)
 		if u.dup then return u.dup end
 		local g = 0
-		for _, r in ipairs(u.free or {}) do if r.times then g += r.v * math.min(r.limit, k * (u.per or 1)) end end
+		for _, r in ipairs(u.free or {}) do if r.times then g += r.v * math.min(r.limit, k * (u.touch or 1)) end end
 		return g
 	end
 	-- best droppers first, until the base would be full
@@ -5155,7 +5164,7 @@ E.planner = function(X)
 			end
 			for _, l in ipairs({ D.loop, D.once }) do for _, u in ipairs(l) do
 				local k = l == D.loop and D.laps or u.row or 1
-				for _, r in ipairs(u.free) do if not r.times then v = lgAdd(v, r.v + math.log10(math.max(math.min(r.limit, k * (u.per or 1)), 1))) end end
+				for _, r in ipairs(u.free) do if not r.times then v = lgAdd(v, r.v + math.log10(math.max(math.min(r.limit, k * (u.touch or 1)), 1))) end end
 				v += gainOf(u, k)
 			end end
 			return v + furn.v + dup, t + extra
@@ -5461,6 +5470,7 @@ E.planner = function(X)
 	-- laying it out ------------------------------------------------------------------------------------------------
 	local fullLen, halfX, halfZ = math.floor(X.plateZ / 6) * 6, math.floor(X.plateX / 6) * 3, math.floor(X.plateZ / 6) * 3
 	local lift = risers[1]
+	local care = 0                                              -- about items that push ores aside: 0 none, 1 narrow items before them, 2 nothing narrow after them either
 	-- A block is one run of items in lanes side by side: up, round two corners, down, round, up... `seq` is the run:
 	-- { f = fit, state, role, exit = colour whose sender stands beside it }.
 	local function lanesOf(seq, maxLen, colour, foldFirst)
@@ -5485,6 +5495,7 @@ E.planner = function(X)
 				e.ex = f.x + side * (f.w / 2 + s.w / 2)
 				lo, hi = math.min(lo, e.ex - s.w / 2), math.max(hi, e.ex + s.w / 2)
 			end
+			if care >= 2 and f.shove and not (e.role == "link" or e.role == "loop" or e.role == "exit" or e.role == "furnace" or e.role == "feed") then off = true end
 			if l.way == -1 then lo, hi = -hi, -lo end
 			l.lo, l.hi = math.min(l.lo, lo), math.max(l.hi, hi)
 			return true
@@ -5694,7 +5705,9 @@ E.planner = function(X)
 		local function linkColour() if #spare > needed then return colour() end return nil end
 		local function fits(from, out)                             -- with a riser wherever the line has to climb
 			local high, list = false, from
-			if foldFirst then                                        -- narrow ones before the first corner
+			local shoved = foldFirst
+			if care >= 1 then for _, u in ipairs(from) do if u.f.shove then shoved = true end end end
+			if shoved then                                           -- narrow ones before the first corner, or anything that pushes ores aside
 				list = {}
 				for _, u in ipairs(from) do if not u.order and not wide(u.f) then list[#list + 1] = u end end
 				for _, u in ipairs(from) do if u.order or wide(u.f) then list[#list + 1] = u end end
@@ -5917,6 +5930,8 @@ E.planner = function(X)
 		if r.by then return nil, r.by, r.why end
 		-- blame whatever the ore stopped nearest to
 		local near
+		for _, e in ipairs(list) do if e.role == "upgrade" and e.w < 6 and r.why == "ores fall off" and r.x
+			and math.abs(e.x - r.x) < 4.6 and math.abs(e.z - r.z) < e.d / 2 + 1 then return nil, e.id, r.why end end        -- slipped past a narrow one
 		for _, e in ipairs(list) do if (e.role == "upgrade" or e.role == "corner") and r.x then
 			local dist = math.max(math.abs(e.x - r.x) - e.w / 2, 0) + math.max(math.abs(e.z - r.z) - e.d / 2, 0)
 			if not near or dist < near[2] then near = { e.role == "corner" and "corner" or e.id, dist } end
@@ -5924,7 +5939,8 @@ E.planner = function(X)
 		return nil, near and near[1], r.why
 	end
 	-- links between strips through teleporters, or lanes folded round corners: whichever earns more, then is smaller
-	local function attempt(B, maxLen, light, tight)
+	local attempt
+	local function attemptWith(B, maxLen, light, tight)
 		light = light and 2
 		local l1, r1, w1 = one(B, maxLen, light, false, tight)
 		if not l1 and not tight and w1 == "it doesn't fit" then l1, r1, w1 = one(B, maxLen, light, false, true) end
@@ -5937,6 +5953,18 @@ E.planner = function(X)
 		if l2 then return l2, r2 end
 		if not l1 and r1 == "corner" and r2 ~= "corner" then return l2, r2, w2 end
 		return l1, r1, w1
+	end
+	attempt = function(B, maxLen, light, tight)
+		care = 0
+		local l, r, w = attemptWith(B, maxLen, light, tight)
+		if l or w ~= "ores fall off" then return l, r, w end
+		for c = 1, 2 do
+			care = c
+			local l2, r2 = attemptWith(B, maxLen, light, tight)
+			if l2 then r2.care = c return l2, r2 end
+		end
+		care = 0
+		return l, r, w
 	end
 	local function affordable(D, used) local c = cost(D, used) return c == -INF or c <= X.budget + 1e-9 end
 	local function finish(try)
@@ -6053,6 +6081,8 @@ E.planner = function(X)
 			P.list = start
 			return false
 		end
+		care = P.result.care or 0                                    -- packed the way it was laid out
+		local mine = care
 		-- Effects work over time, so how long the lines are changes what ores earn: the best-paying cut of them comes first
 		if D.play then
 			local looked, cuts, top = {}, { { P.list, P.result, P.result.area } }, P.result.income
@@ -6086,10 +6116,10 @@ E.planner = function(X)
 		-- packing can wait until the design is wanted (X.lazy)
 		P.polish = function()
 			P.polish = nil
+			care = mine
 			if (X.effort or 4000) > 0 then squeeze(X.effort or 4000, 110) end
 			count()
 		end
-		if not X.lazy then P.polish() end
 		for _, u in ipairs(ups) do if not inIt[u.id] then
 			leave(u.id, u.harm and "costs more than it gives, even with a cure" or u.order and "its effect doesn't pay here" or u.cash and "another cash-limit upgrader does it faster" or "no room, or not worth its time")
 		end end
@@ -6097,10 +6127,30 @@ E.planner = function(X)
 		for _, u in ipairs(dups) do if not inIt[u.id] then leave(u.id, "no room left for it") end end
 		return true
 	end
+	-- one idea, laid out and put right until every ore gets to the furnace
+	local function settleIdea(most)
 	local cut = {}                                              -- taken out for room, not for fault
-	for try = 1, 90 do
+	for try = 1, most do
 		local D = best.D
 		local list, blame, why = attempt(best, nil, true)
+		-- belts and teleporters cost money too: all of it has to be payable (X.purse: log10 of what there is)
+		if list and X.purse then
+			local need, c = {}, -INF
+			for _, e in ipairs(list) do need[e.id] = (need[e.id] or 0) + 1 end
+			for id, n in pairs(need) do
+				local short = n - X.owned(id)
+				if short > 0 then c = buyable(id) and lgAdd(c, buyable(id) + math.log10(short)) or INF end
+			end
+			if c > X.purse then
+				list, blame, why = nil, nil, "not enough money for all of it"
+				if D.slots > 2 then
+					D.slots = math.max(D.slots - (D.slots > 12 and 4 or 2), 2)
+					best.s, best.used = sum(D)
+					P.lastWhy = why
+					if #best.used > 0 then continue end
+				end
+			end
+		end
 		if list then
 			P.list, P.result = list, blame
 			-- whatever was taken out only for room gets another go, best first: the gaps may have the space now
@@ -6117,7 +6167,7 @@ E.planner = function(X)
 				end
 			end
 			local ok, r = finish(try)
-			if ok then return P end
+			if ok then return true end
 			P.list, blame, why = nil, r.by, r.why
 		end
 		P.lastWhy = why
@@ -6141,11 +6191,29 @@ E.planner = function(X)
 		else break end
 		best.s, best.used = sum(D)
 		if #best.used == 0 then
-			-- what's left can't keep an ore alive: on to the next idea
-			table.remove(ideas, 1)
-			if not ideas[1] then break end
-			best, cut = ideas[1], {}
+			break                                                     -- what's left can't keep an ore alive: on to the next idea
 		end
+	end
+	return false
+	end
+	-- The best idea on paper isn't always the best on the ground: while the next one promises clearly more than what's been
+	-- laid out so far, it gets its turn as well.
+	local winner, baseLeft = nil, P.left
+	for n = 1, math.min(#ideas, 16) do
+		best = ideas[n]
+		if winner and (n > 5 or best.s <= winner.result.income + 0.05) then break end
+		P.left, leftSeen = table.clone(baseLeft), {}
+		for _, l in ipairs(baseLeft) do leftSeen[l.id] = true end
+		P.list, P.result, P.polish = nil, nil, nil
+		if settleIdea(winner and 14 or 90) and (not winner or P.result.income > winner.result.income + TINY) then
+			winner = { best = best, list = P.list, result = P.result, tries = P.tries, design = P.design, furnace = P.furnace, cost = P.cost, plate = P.plate, polish = P.polish, left = P.left }
+		end
+	end
+	if winner then
+		best = winner.best
+		for _, k in ipairs({ "list", "result", "tries", "design", "furnace", "cost", "plate", "polish", "left" }) do P[k] = winner[k] end
+		if not X.lazy then P.polish() end
+		return P
 	end
 	P.list = nil
 	P.why = "couldn't find a layout that works" .. (P.lastWhy and (": " .. P.lastWhy) or "")
@@ -6180,6 +6248,7 @@ do
 		get("Winter", function() return RL.Winter end)
 		get("Halloween", function() return RL.Halloween end)
 		get("IceFishing", function() return RL.IceFishing end)
+		get("Challenges", function() return RL.Challenges end)
 	end
 	local function plate()
 		local base = E.base()
@@ -6187,6 +6256,19 @@ do
 		return p and p:IsA("BasePart") and p or nil
 	end
 	local function main() return LocalPlayer:GetAttribute("World") == nil end
+	-- The challenge you're in: its name and its rules (Libraries.Challenges), or nil. Placing an item of a tier it doesn't
+	-- allow would cancel it, so nothing here ever does.
+	E.challenge = function()
+		local name = E.getU("Challenges", "Active")
+		if type(name) ~= "string" or name == "" then return nil end
+		return name, lib.Challenges and lib.Challenges.Data and lib.Challenges.Data[name] or nil
+	end
+	local function forbidden(it)
+		local name, rules = E.challenge()
+		if not name or not it then return false end
+		local tiers = rules and rules.AllowedTiers or { true, true, true, true }
+		return not tiers[it.Tier]
+	end
 	local function stat(name, default)
 		-- the game's lookup waits for ever on a stat it doesn't have
 		if not (lib.Known and lib.Known[name] ~= nil) then return default end
@@ -6339,8 +6421,12 @@ do
 			furnaceBuff = math.max(E.lg(stat("ProcessorBuff", 1)) or 0, 0) }
 		X.owned = function(id)
 			local n = owned[id]
-			if not n then n = E.owned(id); owned[id] = n end
+			if not n then n = forbidden(map[id]) and 0 or E.owned(id); owned[id] = n end
 			return n
+		end
+		if E.inRun and E.inRun() then                                -- a run is against the clock: all the money works
+			X.budget, X.purse, X.minBelts = money + math.log10(0.97), money + math.log10(0.99), 2
+			X.onOne = E.runPace.onOne                                  -- how much of it may go on one kind of item: 1 / this
 		end
 		-- bonuses that go by what you've done, worked out the way the game's own descriptions do
 		X.scaling = function(name, a)
@@ -6613,6 +6699,15 @@ do
 		local safe, why = E.safeToCall()
 		if not safe then GF.builderText = "requests off: " .. why return false end
 		if E.baseBusy then GF.builderText = "your base is being rebuilt already" return false end
+		do
+			local map = E.Items.GetItemMap()
+			for _, e in ipairs(list) do
+				if forbidden(map[e.id] or map[tonumber(e.id)]) then
+					GF.builderText = ("not during the challenge: %s isn't allowed and would cancel it"):format(E.nameOf(e.id))
+					return false
+				end
+			end
+		end
 		E.baseBusy = true
 		local ok, res = pcall(function()
 			local t0 = os.clock()
@@ -6711,18 +6806,19 @@ do
 	end
 	local tuned                                                  -- the last small change, until it's proved itself
 	local function auto() return GS.buildAuto or GS.buildTune end
+	local function running() return E.inRun ~= nil and E.inRun() end
 
 	-- Reincarnating and ascending: the farming part says when either happens, however it happened (Enos, the game's own
 	-- menu, or by itself). Everything remembered about the old life goes, and a base for the new one is considered.
 	local newLife = { till = -1e4, at = 0 }
-	E.builderLeads = function() return auto() end                -- true: the builder rebuilds, and the blueprint is only a spare
+	E.builderLeads = function() return auto() or running() end                -- true: the builder rebuilds, and the blueprint is only a spare
 	table.insert(E.onNewLife, function(what)
 		watching, tuned, seen, lastLook = nil, nil, nil, -100
 		resetOres()
 		E.forgetTuning()
 		design = nil
 		GF.gainText = "-"
-		if not (auto() or GS.buildRebirth) then return end
+		if running() or not (auto() or GS.buildRebirth) then return end
 		newLife.till, newLife.at, newLife.what = os.clock() + 300, os.clock() + 0.7, what
 		E.wantBuild = true
 		newLife.spare = false
@@ -6807,6 +6903,7 @@ do
 	end
 	local function jumpEta() return jump and E.eta and E.eta({ Mantissa = 10 ^ (jump.cost % 1), Exponent = math.floor(jump.cost) }) or nil end
 	E.tuneStep = function(now)
+		if running() then return end
 		if not GS.buildTune then GF.tuneText = "off" return end
 		if now < tuneAt or E.baseBusy or watching or E.wantBuild or not main() or not E.base() then return end
 		if leavingSoon() then GF.tuneText = "waiting: about to reincarnate" tuneAt = now + 5 return end
@@ -6894,6 +6991,7 @@ do
 			GF.oreText = share and ("%d%% of the last %d lost%s"):format(math.floor(share * 100 + 0.5), n, why and share >= 0.005 and ", most to " .. string.lower(why) or "") or ("counting: %d so far"):format(n or 0)
 			if not E.baseBusy and main() and putRight() then return end
 		end
+		if running() then watching = nil return end                  -- the run has its own pace (below)
 		if watching and now >= watching.from then
 			if E.life() ~= watching.life then watching = nil return end           -- a new life: nothing to compare with
 			local r = rateLg()
@@ -6947,12 +7045,219 @@ do
 		end
 		do GF.builderText = "your base is already close to the best I can design" end
 	end
+	-- The Overlord challenge: from the starting money to 1e39 with shop items only, against the clock. Starting sends
+	-- SetChallenge("Overlord"), stopping SetChallenge(""); reincarnating at the price wins it. The game keeps your money
+	-- and items meanwhile. Enos plays it with its own pace: short looks, no measuring, all the money at work.
+	GS.runPlay, GS.runAgain = true, false
+	GF.runText, GF.runBest, GF.runBoard = "-", "-", "-"
+	local RUN_FILE = CACHE .. "/enos/runbase.json"
+	local run = { inIt = false, next = 0, built = -1e4, think = -1, builds = 0, steps = 0, armed = -100 }
+	E.run = run
+	E.inRun = function() return E.challenge() == "Overlord" end
+	-- how the pace was chosen: whole runs played in a pretend shop with different numbers (see the tests)
+	E.runPace = { gain = 1.5, wait = 4, payback = 45, onOne = 1.3, think = 0.4, steps = 3 }
+	local function clockText(s)
+		if not s then return "-" end
+		s = math.floor(s)
+		return s >= 3600 and ("%d:%02d:%02d"):format(s // 3600, s % 3600 // 60, s % 60) or ("%d:%02d"):format(s // 60, s % 60)
+	end
+	local stamp, stampAt
+	E.runTime = function()                                       -- the game's own timer, which it sends now and then
+		local t = tonumber(E.getU("GameStats", "ReincarnationTime"))
+		if not t then return nil end
+		if t ~= stamp then stamp, stampAt = t, os.clock() end
+		return t + os.clock() - stampAt
+	end
+	local function readRunBase()
+		local ok, list = pcall(function() return isfile(RUN_FILE) and HttpService:JSONDecode(readfile(RUN_FILE)) end)
+		return ok and type(list) == "table" and #list > 0 and list or nil
+	end
+	local function fresh()
+		run.next, run.built, run.think, run.builds, run.steps, run.sig = 0, -1e4, -1, 0, 0, nil
+		watching, tuned, design = nil, nil, nil
+		if E.stopBuild then E.stopBuild() end
+		resetOres()
+		E.forgetTuning()
+	end
+	E.startRun = function()
+		if E.inRun() then GF.runText = "already running" return false end
+		if E.challenge() then GF.runText = "you're in another challenge" return false end
+		if not main() then GF.runText = "go back to your main base first" return false end
+		local safe, why = E.safeToCall()
+		if not safe then GF.runText = "requests off: " .. why return false end
+		local base = E.readBase()
+		if #base > 0 then
+			pcall(function() folders(); writefile(RUN_FILE, HttpService:JSONEncode(base)) end)
+			run.base = base
+		end
+		E.Net.send("SetChallenge", "Overlord")
+		local t0 = os.clock()
+		while not E.inRun() and os.clock() - t0 < 10 do task.wait(0.1) end
+		if not E.inRun() then GF.runText = "the game didn't start it" return false end
+		return true
+	end
+	E.stopRun = function()
+		if not E.inRun() then GF.runText = "not in the challenge" return false end
+		run.stopped = true
+		E.Net.send("SetChallenge", "")
+		return true
+	end
+	-- both reset things, so both want a second press
+	local function twice(what, text, f)
+		return function()
+			if run.armed ~= what or os.clock() - (run.armedAt or -100) > 6 then
+				run.armed, run.armedAt = what, os.clock()
+				GF.runText = text
+				return
+			end
+			run.armed = nil
+			GF.queue(f)
+		end
+	end
+	GF.startRun = twice("start", "press Start again: your money and shop items are reset for the run", function() E.startRun() end)
+	GF.stopRun = twice("stop", "press Stop again: the run's progress is lost", function() E.stopRun() end)
+	GF.runBoardNow = function() GF.queue(function()
+		GF.runBoard = "asking..."
+		local list = E.request("GetChallengeBoard", "Overlord", "All")
+		if type(list) ~= "table" then GF.runBoard = "the game didn't answer" return end
+		local mine
+		for i, v in ipairs(list) do if type(v) == "table" and v[1] == LocalPlayer.UserId then mine = i break end end
+		local first = type(list[1]) == "table" and tonumber(list[1][2])
+		GF.runBoard = (first and "fastest " .. clockText(first / 100) or "nobody yet") .. "  ·  you " .. (mine and "#" .. mine or ("not in the top %d"):format(#list))
+	end) end
+
+	-- money in seconds' worth, in log10s
+	local function secondsFor(money, rate) return rate == -math.huge and math.huge or 10 ^ math.min(money - rate, 300) end
+	E.runStep = function(now)
+		local active = E.inRun()
+		-- a timer that jumps back is a new run, even when the end of the last one went by unseen
+		local clock = active and tonumber(E.getU("GameStats", "ReincarnationTime")) or nil
+		local again = active and run.inIt and clock and run.clock and clock < run.clock - 5
+		run.clock = clock
+		if active ~= run.inIt or again then
+			run.inIt = active
+			fresh()
+			if active then
+				GS.baseIsOurs = true                                     -- what's built from here on is Enos's; your own base is remembered above
+				run.from = now
+				run.stopped = false
+				elog("overlord: started")
+			else
+				local best = E.getU("ChallengeRecords", "Overlord")
+				elog(("overlord: over after %s, %d builds, %d small steps"):format(clockText(run.last), run.builds, run.steps))
+				GF.runText = run.won and ("won in " .. clockText(run.last)) or "stopped"
+				GS.baseIsOurs = false
+				local won = run.won
+				run.won = nil
+				run.after = { at = now + 3, again = won and GS.runAgain and not run.stopped }
+			end
+		end
+		do
+			local r = E.getU("ChallengeRecords", "Overlord")
+			GF.runBest = type(r) == "table" and tonumber(r.Best) and clockText(tonumber(r.Best)) or "-"
+		end
+		if not active then
+			-- afterwards: another go, or your own base back
+			local a = run.after
+			if a and now >= a.at and main() and not E.baseBusy then
+				run.after = nil
+				if a.again then E.startRun() return end
+				if auto() then E.wantBuild = true
+				elseif #E.readBase() == 0 then
+					local list = run.base or readRunBase()
+					if list then E.wantBuild = nil; E.putBack("your base from before the challenge is back", list); GS.baseIsOurs = false
+					elseif GS.loadBp then E.startBuild() end
+				end
+			end
+			return
+		end
+		run.last = E.runTime() or now - (run.from or now)
+		local money, price = E.lg(E.money()) or -math.huge, E.lg(E.price()) or 39
+		if not GS.runPlay then GF.runText = ("%s  ·  yours to play"):format(clockText(run.last)) return end
+		if not main() then GF.runText = "paused: go back to your main base" return end
+		if E.baseBusy or not E.base() then return end
+		if money >= price then
+			GF.runText = "reincarnating: that wins it"
+			run.won = true
+			run.last = E.runTime() or run.last
+			if not E.reincarnate("Overlord") then run.won = nil end
+			return
+		end
+		if now < run.next then return end
+		run.next = now + E.runPace.wait
+		local list = E.readBase()
+		local pace, X, J = E.runPace, nil, nil
+		-- think when there's a quarter more money than last time, or when the base is empty
+		local earning = #list > 0 and run.now and run.now.income > -math.huge and run.sig ~= nil
+		if earning and money < run.think + E.runPace.think then return end
+		run.think = money
+		X = E.builderInput()
+		if not X then run.think = -1 return end
+		local sum = #list
+		for _, e in ipairs(list) do sum += e.x * 7 + e.z * 13 + e.r + (tonumber(e.id) or 0) * 0.37 end
+		if run.sig ~= sum then
+			run.sig = sum
+			run.now = atSpeed(SLOW, function() return E.planner(setmetatable({ judgeOnly = true, safe = 1, again = false }, { __index = X })).judge(list) end)
+		end
+		J = run.now
+		local left = secondsFor(price, J.income)
+		GF.runText = ("%s  ·  %s  ·  %d builds, %d small steps"):format(clockText(run.last), perSecond(J.income), run.builds, run.steps)
+		-- a whole new base: worth it when what it adds soon makes up for what it costs to change over
+		local d = E.designBase(true, #list == 0 and FAST or SLOW)
+		if d then
+			local gain = 10 ^ math.min(d.P.result.income - J.income, 6)
+			local pause = 4 + math.min(d.P.result.time, 60)              -- seconds without income
+			local since = math.max(now - run.built, 10)
+			local remain = left + 0
+			local after = pause + secondsFor(price, d.P.result.income)
+			if #list == 0 or J.income == -math.huge or (gain >= pace.gain and (gain - 1) * since >= pause and after < remain * 0.97) then
+				d.P.polish = nil                                             -- how tight it packs doesn't matter here
+				if E.buildDesign() then
+					watching = nil
+					run.built, run.builds, run.sig = os.clock(), run.builds + 1, nil
+					run.next = os.clock() + math.min(pause, 15)
+				end
+				return
+			end
+		end
+		-- otherwise small steps that pay for themselves quickly
+		if #list == 0 then return end
+		X = E.builderInput()
+		if not X then return end
+		local doing, full, spent = 0, X.budget, -math.huge
+		local was = list
+		atSpeed(SLOW, function()
+			local P = E.planner(setmetatable({ judgeOnly = true }, { __index = X }))
+			run.rng = run.rng or Random.new()
+			for _ = 1, pace.steps do
+				local m = P.tune(list, { horizon = pace.payback, bad = badMoves, random = run.rng, tries = 60 })
+				if not m then break end
+				list, doing = m.list, doing + 1
+				if m.cost > -math.huge then
+					spent = math.max(spent, m.cost) + math.log10(1 + 10 ^ (math.min(spent, m.cost) - math.max(spent, m.cost)))
+					if spent >= full then break end
+					X.budget = full + math.log10(math.max(1 - 10 ^ (spent - full), 1e-9))
+				end
+			end
+		end)
+		if doing > 0 and E.inRun() and not E.baseBusy then
+			local ok, refused = swap(list, "", true)
+			if ok and refused > 0 then swap(was, "", true) elseif ok then run.steps += doing end
+			run.sig, run.think = nil, -1
+		end
+	end
+
+	-- what the challenge doesn't allow, or what would only cost the run time: turned down before it's sent
+	local BLOCKED = { LoadBlueprint = true, PurchaseBlueprintItems = true, Unbox = true, PurchaseBox = true, Craft = true, Ascend = true }
+	E.runBlocks = function(name) return (BLOCKED[name] or string.find(name, "^Salvage") ~= nil) and E.challenge() ~= nil end
+
 	task.spawn(function()
 		while alive do
 			task.wait(1)
 			if not E.quiet() then
 				local ok, err = pcall(E.builderStep, os.clock())
 				if ok then ok, err = pcall(E.tuneStep, os.clock()) end
+				if ok then ok, err = pcall(E.runStep, os.clock()) end
 				if not ok then elog("builder: " .. tostring(err)); GF.builderText = "error: " .. tostring(err); task.wait(10) end
 			end
 		end
@@ -7960,6 +8265,35 @@ local function buildBuilder(cols)
 	TextBlock(w, 1, 1, function() return GF.designText end)
 end
 
+-- Overlord: the challenge
+local function buildOverlord(cols)
+	local r = Card(cols[1], "The Run", 1)
+	StatusRow(r, 1, true, "Now", 0.5, function() return GF.runText end)
+	StatusRow(r, 2, false, "Money", 1, GF.moneyLine)
+	StatusRow(r, 3, false, "Time Left", 1, function()
+		if not (E.inRun and E.inRun()) then return "-" end
+		local eta = E.eta(E.price())
+		return eta and eta < 86400 and "about " .. E.duration(eta) .. " at this rate" or "measuring"
+	end)
+	StatusRow(r, 4, false, "Your Best", 2, function() return GF.runBest end)
+	ButtonRow(r, 5, { { "Start", "play", true, GF.startRun }, { "Stop", "square", false, GF.stopRun } })
+	SubLabel(r, 6, "Shop items only, from the starting money to $1e39. Starting resets your money and shop items for the run; the game's own Challenges menu does the same. Your base is remembered and put back afterwards.")
+
+	local o = Card(cols[1], "Options", 2)
+	Flag(o, 1, true, "Play It for Me", "Builds, rebuilds and reincarnates by itself while the challenge is on, also when you started it in the game's menu", "runPlay")
+	Flag(o, 2, false, "Run Again After a Win", "Start the next run by itself, to beat your time", "runAgain")
+	SubLabel(o, 3, "During a run Enos leaves blueprints, boxes, crafting, salvage, the placer, money upgrades and ascending alone, and never places an item that would cancel it.")
+
+	local b = Card(cols[2], "Leaderboard", 1)
+	StatusRow(b, 1, true, "All Time", 1, function() return GF.runBoard end)
+	ButtonRow(b, 2, { { "Look It Up", "gauge", false, GF.runBoardNow } })
+
+	local d = Card(cols[2], "The Base It's Building", 2)
+	StatusRow(d, 1, true, "Builder", 0.5, function() return GF.builderText end)
+	StatusRow(d, 2, false, "Real Ores Lost", 1, function() return GF.oreText end)
+	TextBlock(d, 3, 1, function() return E.inRun and E.inRun() and GF.designText or "Nothing yet: no run is on." end)
+end
+
 -- Travel: places
 local function buildTravel(cols)
 	local t = Card(cols[1], "Teleport", 1)
@@ -8041,6 +8375,7 @@ local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
 	{ id = "farm", icon = "activity", name = "Farm", desc = "Automate everything, or just reincarnating, rebuilding and ascending.", build = buildFarm },
 	{ id = "builder", icon = "sliders-horizontal", name = "Builder", desc = "Works out the best base from everything you own, and builds it.", build = buildBuilder },
+	{ id = "overlord", icon = "activity", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
 	{ id = "upgrades", icon = "gauge", name = "Upgrades", desc = "Buy the upgrade tree as fast as you can afford it.", build = buildUpgrades },
 	{ id = "shop", icon = "tag", name = "Shop", desc = "Buy items and boxes, and see every currency you hold.", build = buildShop },
 	{ id = "items", icon = "square", name = "Items", desc = "Boxes, gift items, crafting, salvage, buttons, reroll and reignite.", build = buildItems },
