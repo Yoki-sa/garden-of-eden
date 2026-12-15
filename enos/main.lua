@@ -992,29 +992,164 @@ end
 -- The game's Communicator only works for callers it trusts and for calls made in order, so every request goes
 -- through one worker thread started now. Buttons in the window only put a job on its list.
 do
-	local channels, jobs = {}, {}
-	local function channel(name)
-		local c = channels[name]
-		if not c then c = E.Comm.listenerFunction(name); channels[name] = c end
-		return c
+	local jobs = {}
+	-- How requests are sent. The game's Communicator runs a check (badCaller) on whoever calls its functions: it loads
+	-- the module again with the game's own require and looks at the calling function's source. From an executor thread
+	-- that check fails, and when it fails it skips a number of the request sequence the client shares with the server
+	-- and silently kills the call. From then on every request carries a wrong number, the game's own buttons
+	-- (Appraise...) included, and the server ignores them or moves you to another server. So Enos never calls the
+	-- Communicator's functions. E.Net reads the pieces they use (the two request counters and the two remotes, as
+	-- captured values of its functions; nothing is called or changed) and sends the same packet they would: the
+	-- channel's SHA-256 id and the counter's next number, then the arguments.
+	-- SHA-256: the Communicator names each channel by the hash of its name ("$" .. name for functions)
+	local K = { 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+		0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+		0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+		0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 }
+	E.sha256 = function(msg)
+		local h = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 }
+		local len = #msg
+		msg = msg .. "\128" .. string.rep("\0", (55 - len) % 64)
+		local bits = len * 8
+		local tail = {}
+		for i = 8, 1, -1 do tail[i] = string.char(bits % 256); bits = bits // 256 end
+		msg ..= table.concat(tail)
+		local w = {}
+		for chunk = 1, #msg, 64 do
+			for i = 0, 15 do
+				local a, b, c, d = string.byte(msg, chunk + i * 4, chunk + i * 4 + 3)
+				w[i] = ((a * 256 + b) * 256 + c) * 256 + d
+			end
+			for i = 16, 63 do
+				local s0 = bit32.bxor(bit32.rrotate(w[i - 15], 7), bit32.rrotate(w[i - 15], 18), bit32.rshift(w[i - 15], 3))
+				local s1 = bit32.bxor(bit32.rrotate(w[i - 2], 17), bit32.rrotate(w[i - 2], 19), bit32.rshift(w[i - 2], 10))
+				w[i] = (w[i - 16] + s0 + w[i - 7] + s1) % 4294967296
+			end
+			local a, b, c, d, e, f, g, hh = h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]
+			for i = 0, 63 do
+				local S1 = bit32.bxor(bit32.rrotate(e, 6), bit32.rrotate(e, 11), bit32.rrotate(e, 25))
+				local ch = bit32.bxor(bit32.band(e, f), bit32.band(bit32.bnot(e), g))
+				local t1 = (hh + S1 + ch + K[i + 1] + w[i]) % 4294967296
+				local S0 = bit32.bxor(bit32.rrotate(a, 2), bit32.rrotate(a, 13), bit32.rrotate(a, 22))
+				local maj = bit32.bxor(bit32.band(a, b), bit32.band(a, c), bit32.band(b, c))
+				local t2 = (S0 + maj) % 4294967296
+				hh, g, f, e, d, c, b, a = g, f, e, (d + t1) % 4294967296, c, b, a, (t1 + t2) % 4294967296
+			end
+			h[1], h[2], h[3], h[4] = (h[1] + a) % 4294967296, (h[2] + b) % 4294967296, (h[3] + c) % 4294967296, (h[4] + d) % 4294967296
+			h[5], h[6], h[7], h[8] = (h[5] + e) % 4294967296, (h[6] + f) % 4294967296, (h[7] + g) % 4294967296, (h[8] + hh) % 4294967296
+		end
+		local out = {}
+		for i = 1, 8 do
+			local v = h[i]
+			out[i] = string.char(v // 16777216 % 256, v // 65536 % 256, v // 256 % 256, v % 256)
+		end
+		return table.concat(out)
 	end
-	-- Every call carries the next number of a random sequence the client shares with the server. The Communicator's
-	-- badCaller check, when the function calling it is a C function or the calling thread can't require the module,
-	-- skips a number and kills the call: from then on client and server disagree and every request is refused, the
-	-- game's own buttons included. So Enos runs the same two checks first and refuses its own call instead.
+	E.Net = (function()
+		local N = { ok = false, why = "the game's network module wasn't found" }
+		local Comm = E.Comm
+		if type(Comm) ~= "table" then return N end
+		if not (debug and debug.getupvalues) then N.why = "this executor has no debug.getupvalues" return N end
+		local function ups(f)
+			if type(f) ~= "function" then return {} end
+			local ok, t = pcall(debug.getupvalues, f)
+			return ok and type(t) == "table" and t or {}
+		end
+		local function find(list, test)
+			for _, v in pairs(list) do if test(v) then return v end end
+			return nil
+		end
+		local Fn = find(ups(rawget(Comm, "listenerFunction")), function(v) return type(v) == "table" and type(rawget(v, "Invoke")) == "function" end)
+		local lu = ups(rawget(Comm, "listener"))
+		local Ev = find(lu, function(v) return type(v) == "table" and type(rawget(v, "Send")) == "function" end)
+		local reg = find(lu, function(v)
+			if type(v) ~= "table" or v == Ev then return false end
+			for k, x in pairs(v) do return type(k) == "string" and #k == 32 and type(x) == "table" end
+			return false
+		end)
+		if not (Fn and Ev and reg) then N.why = "the network module's parts weren't found" return N end
+		local iu, su = ups(Fn.Invoke), ups(Ev.Send)
+		local iRng = find(iu, function(v) return typeof(v) == "Random" end)
+		local iRemote = find(iu, function(v) return typeof(v) == "Instance" and v:IsA("RemoteFunction") end)
+		local sRng = find(su, function(v) return typeof(v) == "Random" end)
+		local sRemote = find(su, function(v) return typeof(v) == "Instance" and v:IsA("RemoteEvent") end)
+		if not (iRng and iRemote and sRng and sRemote) then N.why = "the request counters weren't found" return N end
+		local ids = {}
+		local function id(name)
+			local v = ids[name]
+			if not v then v = E.sha256(name); ids[name] = v end
+			return v
+		end
+		if not reg[id("ReplicateData")] then N.why = "channel names don't match the game's (hash check)" return N end
+		local function packet(name, rng)
+			local buf = buffer.create(33)
+			buffer.writestring(buf, 0, id(name))
+			buffer.writeu8(buf, 32, rng:NextInteger(0, 255))
+			return buf
+		end
+		N.invoke = function(name, ...) return iRemote:InvokeServer(packet("$" .. name, iRng), ...) end
+		N.send = function(name, ...) sRemote:FireServer(packet(name, sRng), ...) end
+		-- does the game have a listener for this channel yet?
+		N.has = function(name) return type(reg[id(name)]) == "table" end
+		-- add a handler next to the game's own (kept until unlisten; re-add after the game re-makes the channel)
+		N.listen = function(name, fn)
+			local list = reg[id(name)]
+			if type(list) ~= "table" then return false end
+			if not table.find(list, fn) then table.insert(list, fn) end
+			return true
+		end
+		N.unlisten = function(name, fn)
+			local list = reg[id(name)]
+			local i = type(list) == "table" and table.find(list, fn)
+			if i then table.remove(list, i) end
+		end
+		N.ok, N.why = true, "ready"
+		return N
+	end)()
+	if not E.Net.ok then elog("requests off: " .. E.Net.why) end
+	-- Game code that Enos runs on its own threads (the minigame start) still sends through the Communicator's check.
+	-- That works only if the game's require works from an executor thread, which is tried here once (a harmless load
+	-- of an already loaded module). Unknown counts as no.
 	local commScript
 	pcall(function() commScript = ReplicatedStorage.Libraries.Communicator end)
+	E.threadCanRequire = (function()
+		local okEnv, env = pcall(function() return getrenv and getrenv() end)
+		local req = okEnv and type(env) == "table" and rawget(env, "require")
+		if type(req) ~= "function" or not commScript then return nil end
+		return (pcall(req, commScript))
+	end)()
+	elog("game code from Enos's threads can send: " .. tostring(E.threadCanRequire))
 	E.safeToCall = function()
-		local src = debug.info(1, "s")
-		if src == "[C]" or src == "" then return false, "this executor hides the script's source" end
-		if not (commScript and pcall(require, commScript)) then return false, "this thread can't load the game's network module" end
+		if not E.Net.ok then return false, E.Net.why end
 		return true
 	end
-	-- called on the worker only, and straight from a Lua function, which is what the Communicator checks for
+	-- called on the worker only
 	E.call = function(name, ...)
-		local c = channel(name)
-		local r1, r2 = c:Invoke(...)
+		local r1, r2 = E.Net.invoke(name, ...)
 		return r1, r2
+	end
+	-- ids of everything on your base (or your event-world plot), as the game's Withdraw button collects them
+	E.baseItemIds = function()
+		local folder
+		local okW, plot = pcall(function()
+			local W = require(game:GetService("ReplicatedFirst").Client.Libraries.Worlds)
+			return W.Current() and W.CurrentPlot() or nil
+		end)
+		if okW and plot then folder = plot:FindFirstChild("Items")
+		else
+			local b = E.base()
+			folder = b and b:FindFirstChild("Items")
+		end
+		local out = {}
+		for _, c in ipairs(folder and folder:GetChildren() or {}) do
+			local v = c:GetAttribute("Id")
+			if v ~= nil then out[#out + 1] = v end
+		end
+		return out
 	end
 	-- Automatic requests are paced (one a second at most, 20 a minute), a request the game keeps refusing waits
 	-- longer each time (up to 5 minutes), and nothing automatic runs in the first 15 seconds after loading.
@@ -1151,9 +1286,12 @@ do
 		GF.reinText = got and ("bought what blueprint " .. math.floor(GS.bpSlot) .. " was missing") or "nothing bought (nothing missing, or not enough money)"
 	end) end
 	GF.withdrawBase = function() GF.queue(function()
-		if type(shared.WithdrawBase) ~= "function" then GF.reinText = "the game's withdraw isn't loaded" return end
-		shared.WithdrawBase()
-		GF.reinText = "base withdrawn to your inventory"
+		local ids = E.baseItemIds()
+		if #ids == 0 then GF.reinText = "nothing on your base to withdraw" return end
+		local safe, why = E.safeToCall()
+		if not safe then GF.reinText = "requests off: " .. why return end
+		E.Net.send("WithdrawItem", ids)
+		GF.reinText = ("%d item%s withdrawn to your inventory"):format(#ids, #ids == 1 and "" or "s")
 	end) end
 	GF.loadBlueprintNow = function() GF.queue(function()
 		local got = E.request("LoadBlueprint", math.floor(GS.bpSlot))
@@ -1708,9 +1846,9 @@ do
 		GF.eventText = type(r) == "table" and tonumber(r.Given) and r.Given ~= 0 and "handed in" or "nothing to hand in"
 	end) end
 	GF.portal = function(enter) return function() GF.queue(function()
-		local f = enter and shared.WinterEnter or shared.WinterLeave
-		if type(f) ~= "function" then GF.eventText = "the game's portal isn't loaded" return end
-		f()
+		local safe, why = E.safeToCall()
+		if not safe then GF.eventText = "requests off: " .. why return end
+		E.Net.send("WinterPortal", enter and "Enter" or "Leave")      -- what the game's portal buttons send
 		GF.eventText = enter and "going to the Christmas world" or "going back"
 	end) end end
 	GF.stormLine = function() return tostring(#E.stormGifts()) end
@@ -1732,94 +1870,22 @@ do
 	pcall(function() IceFishing = require(ReplicatedStorage.Libraries.IceFishing) end)
 	E.IceFishing = IceFishing
 
-	-- SHA-256: the Communicator names each channel by the hash of its name, so this finds the game's own one
-	local K = { 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-		0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-		0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-		0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 }
-	E.sha256 = function(msg)
-		local h = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 }
-		local len = #msg
-		msg = msg .. "\128" .. string.rep("\0", (55 - len) % 64)
-		local bits = len * 8
-		local tail = {}
-		for i = 8, 1, -1 do tail[i] = string.char(bits % 256); bits = bits // 256 end
-		msg ..= table.concat(tail)
-		local w = {}
-		for chunk = 1, #msg, 64 do
-			for i = 0, 15 do
-				local a, b, c, d = string.byte(msg, chunk + i * 4, chunk + i * 4 + 3)
-				w[i] = ((a * 256 + b) * 256 + c) * 256 + d
-			end
-			for i = 16, 63 do
-				local s0 = bit32.bxor(bit32.rrotate(w[i - 15], 7), bit32.rrotate(w[i - 15], 18), bit32.rshift(w[i - 15], 3))
-				local s1 = bit32.bxor(bit32.rrotate(w[i - 2], 17), bit32.rrotate(w[i - 2], 19), bit32.rshift(w[i - 2], 10))
-				w[i] = (w[i - 16] + s0 + w[i - 7] + s1) % 4294967296
-			end
-			local a, b, c, d, e, f, g, hh = h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8]
-			for i = 0, 63 do
-				local S1 = bit32.bxor(bit32.rrotate(e, 6), bit32.rrotate(e, 11), bit32.rrotate(e, 25))
-				local ch = bit32.bxor(bit32.band(e, f), bit32.band(bit32.bnot(e), g))
-				local t1 = (hh + S1 + ch + K[i + 1] + w[i]) % 4294967296
-				local S0 = bit32.bxor(bit32.rrotate(a, 2), bit32.rrotate(a, 13), bit32.rrotate(a, 22))
-				local maj = bit32.bxor(bit32.band(a, b), bit32.band(a, c), bit32.band(b, c))
-				local t2 = (S0 + maj) % 4294967296
-				hh, g, f, e, d, c, b, a = g, f, e, (d + t1) % 4294967296, c, b, a, (t1 + t2) % 4294967296
-			end
-			h[1], h[2], h[3], h[4] = (h[1] + a) % 4294967296, (h[2] + b) % 4294967296, (h[3] + c) % 4294967296, (h[4] + d) % 4294967296
-			h[5], h[6], h[7], h[8] = (h[5] + e) % 4294967296, (h[6] + f) % 4294967296, (h[7] + g) % 4294967296, (h[8] + hh) % 4294967296
-		end
-		local out = {}
-		for i = 1, 8 do
-			local v = h[i]
-			out[i] = string.char(v // 16777216 % 256, v // 65536 % 256, v // 256 % 256, v % 256)
-		end
-		return table.concat(out)
-	end
-
-	-- the game's own WinterFishing listener object. Making a new one with Communicator.listener would wipe the
-	-- game's handlers for it, so the existing object is found in memory instead and Enos's handler joins the game's.
-	local net, netTried, probe = nil, -100, nil
-	E.fishNet = function()
-		if net then return net end
-		if os.clock() - netTried < 10 then return nil end
-		netTried = os.clock()
-		if not (getgc and E.Comm) then return nil end
-		probe = probe or E.Comm.listener("enos_" .. randomName())         -- a name nobody uses, only for its metatable
-		local mt, want = getmetatable(probe), E.sha256("WinterFishing")
-		local ok, objs = pcall(getgc, true)
-		for _, t in ipairs(ok and objs or {}) do
-			if type(t) == "table" and getmetatable(t) == mt then
-				local id = rawget(t, "ID")
-				if type(id) == "buffer" and buffer.tostring(id) == want then net = t; break end
-			end
-		end
-		return net
-	end
-
-	-- what the server has said since the last cast
+	-- What the server says during a catch comes on the WinterFishing channel. Enos's handler joins the game's own
+	-- handlers for it (nothing of the game's is replaced). The channel exists once the game's fishing script has
+	-- started, in the fishing area, and the game re-making it drops Enos's handler, so it's re-added before every cast.
 	local heard = { bite = false, result = nil, graded = 0 }
-	local stopListening
-	local function listen()
-		if stopListening then return true end
-		local n = E.fishNet()
-		if not n then return false end
-		stopListening = n:OnReceive(function(kind, a, b)
-			if kind == "Bite" then heard.bite = true
-			elseif kind == "Away" then heard.bite = false; if a == true then heard.result = false end
-			elseif kind == "Graded" then
-				heard.graded += 1
-				local s = GF.fishStats
-				if b == "Critical" then s.crit += 1 elseif b == "Basic" then s.basic += 1 else s.miss += 1 end
-			elseif kind == "Result" and type(a) == "table" then heard.result = a end
-		end)
-		return true
+	local function onFish(kind, a, b)
+		if kind == "Bite" then heard.bite = true
+		elseif kind == "Away" then heard.bite = false; if a == true then heard.result = false end
+		elseif kind == "Graded" then
+			heard.graded += 1
+			local s = GF.fishStats
+			if b == "Critical" then s.crit += 1 elseif b == "Basic" then s.basic += 1 else s.miss += 1 end
+		elseif kind == "Result" and type(a) == "table" then heard.result = a end
 	end
-	root:add(function() if stopListening then pcall(stopListening) end end)
+	E.fishNet = function() return E.Net.ok and E.Net.has("WinterFishing") end
+	local function listen() return E.Net.ok and E.Net.listen("WinterFishing", onFish) end
+	root:add(function() pcall(E.Net.unlisten, "WinterFishing", onFish) end)
 
 	local function water()
 		local w = Workspace:FindFirstChild("Christmas World")
@@ -1828,7 +1894,7 @@ do
 		return w and w:IsA("BasePart") and w or nil
 	end
 	-- The ice hole ("Christmas World" > "Ice Fishing") only exists on your side once you're in the fishing area. The
-	-- game gets you there through the Fishing Portal, whose trigger calls shared.WinterFish() (WinterPortal "Fish").
+	-- game gets you there through the Fishing Portal, whose trigger sends WinterPortal "Fish".
 	local portalTry = -100
 	E.enterFishing = function()
 		if os.clock() - portalTry < 20 then return "waiting for the fishing area to load" end
@@ -1838,10 +1904,9 @@ do
 		local trig = portal and portal:FindFirstChild("FishingTrigger")
 		local _, ch = E.root()
 		if trig and trig:IsA("BasePart") and ch then ch:PivotTo(CFrame.new(trig.Position + Vector3.new(0, 3, 0))) end
-		if type(shared.WinterFish) ~= "function" then return "the game's fishing portal isn't loaded" end
 		local safe, why = E.safeToCall()
 		if not safe then return "requests off: " .. why end
-		shared.WinterFish()
+		E.Net.send("WinterPortal", "Fish")
 		return "going through the fishing portal"
 	end
 	E.rod = function()
@@ -1867,12 +1932,12 @@ do
 		local ok, _, q = pcall(Wl.Quota, tonumber(E.getU("Winter", "Niceness")) or 0)
 		return ok and type(q) == "table" and q.Goal > 0 and (tonumber(E.getU("Winter", "Gifts")) or 0) >= q.Goal
 	end
-	local function send(...) return net:Send(...) end
+	local function send(...) return E.Net.send("WinterFishing", ...) end
 
 	-- one whole catch; returns a word for the status line
 	E.fishOnce = function()
 		if not IceFishing then return "the game's fishing library isn't loaded" end
-		if not listen() then return getgc and "couldn't find the game's fishing channel" or "your executor has no getgc" end
+		if not listen() then return E.Net.ok and "the fishing channel appears once you're in the fishing area" or ("requests off: " .. E.Net.why) end
 		local rootPart, ch = E.root()
 		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
 		if E.sackFull() then return "paused: Santa's sack is full, appraise it first" end
@@ -2371,11 +2436,14 @@ do
 	GF.miniStart = function()
 		if not (E.Minigame and E.Minigame.Play) then GF.miniText = "the game's minigame module isn't loaded" return end
 		if E.Minigame.IsPlaying() then GF.miniText = "a minigame is already running" return end
+		-- Play runs the game's own start code on this thread, and its requests go through the Communicator's caller
+		-- check. Only when that check would pass here (see E.threadCanRequire); otherwise you start it, Enos plays.
+		if E.threadCanRequire ~= true then GF.miniText = "start the minigame yourself: Enos plays it once it's running" return end
 		lastStart = os.clock()
 		GF.miniText = E.Minigame.Play(GS.miniGame, "Ticketed") and ("starting " .. GS.miniGame) or "the game won't start it right now"
 	end
 	table.insert(E.ticks, function()
-		if GS.miniPlay and GS.miniAgain and E.Minigame and not E.Minigame.IsPlaying() and os.clock() - lastStart > 12 then
+		if GS.miniPlay and GS.miniAgain and E.threadCanRequire == true and E.Minigame and not E.Minigame.IsPlaying() and os.clock() - lastStart > 12 then
 			pcall(GF.miniStart)
 		end
 	end)
@@ -2586,7 +2654,9 @@ do
 		local ready = GF.ready()
 		line("Game libraries", ready == "ready", ready)
 		local safe, why = E.safeToCall()
-		line("Game requests", safe, safe and "can be sent" or why)
+		line("Game requests", safe, safe and "sent directly (the game's caller check is never run)" or why)
+		line("Game code from Enos", E.threadCanRequire == true, E.threadCanRequire and "can send (minigame start works)"
+			or "can't send from Enos's threads: start minigames yourself, Enos still plays them")
 		local okData, loaded = pcall(function() return E.Data and E.Data:IsLoaded() end)
 		line("Your data", okData and loaded == true, okData and loaded and "loaded" or "not loaded yet")
 		line("Your base", E.base() ~= nil, E.base() and E.base().Name or "the game hasn't given you a base")
@@ -2595,7 +2665,7 @@ do
 		line("Executor", getgc ~= nil and firetouchinterest ~= nil,
 			("getgc %s, firetouchinterest %s"):format(getgc and "yes" or "NO", firetouchinterest and "yes" or "NO"))
 		local net = E.fishNet and E.fishNet()
-		line("Fishing channel", net ~= nil, net and "found" or (getgc and "appears once you're in the fishing area" or "needs getgc"))
+		line("Fishing channel", net == true, net and "found" or (E.Net.ok and "appears once you're in the fishing area" or E.Net.why))
 		line("Fishing rod", E.rod and E.rod() ~= nil, E.rod and E.rod() and "in your backpack" or "none: the tackle shop by the ice hole gives one")
 		local xmas = Workspace:FindFirstChild("Christmas World")
 		local hole = xmas and xmas:FindFirstChild("Ice Fishing")
@@ -3369,12 +3439,12 @@ local function buildMisc(cols)
 	local ck = Card(cols[2], "Check Everything", 3)
 	ButtonRow(ck, 1, { { "Check Everything", "check", true, GF.runCheck }, { "Test Connection", "activity", false, GF.testConnection } })
 	StatusRow(ck, 2, false, "Result", 0.5, function() return GF.checkText end)
-	for i, name in ipairs({ "Game libraries", "Game requests", "Your data", "Your base", "World", "Executor", "Fishing channel",
-		"Fishing rod", "Ice hole", "Minigames", "Christmas event", "Requests sent" }) do
+	for i, name in ipairs({ "Game libraries", "Game requests", "Game code", "Your data", "Your base", "World", "Executor",
+		"Fishing channel", "Fishing rod", "Ice hole", "Minigames", "Christmas event", "Requests sent" }) do
 		StatusRow(ck, 2 + i, false, name, 1, GF.checkLine(i))
 	end
-	StatusRow(ck, 15, false, "Connection", 0.5, function() return GF.connText end)
-	SubLabel(ck, 16, "Check Everything runs by itself a few seconds after Enos loads. Test Connection sends one read-only request. Results also go to Enos's session log.")
+	StatusRow(ck, 16, false, "Connection", 0.5, function() return GF.connText end)
+	SubLabel(ck, 17,"Check Everything runs by itself a few seconds after Enos loads. Test Connection sends one read-only request. Results also go to Enos's session log.")
 
 	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 2)
 	KeyRow(kb, 1, true, "Markers Key", "Turns the markers on and off", function() return CFG.ToggleKey end, E.setToggleKey)
