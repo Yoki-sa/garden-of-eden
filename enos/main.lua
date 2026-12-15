@@ -529,6 +529,12 @@ local function Toggle(parent, on, onChange)
 	return self
 end
 
+-- a typed whole number of 1 or more ("2500", "2,500"), or nil
+local function typedNumber(t)
+	local n = tonumber((string.gsub(tostring(t), "[,%s]", "")))
+	if not n or n ~= n or n < 1 or n > 1e9 then return nil end
+	return math.floor(n + 0.5)
+end
 local function Slider(parent, def, value, onChange, maid)
 	local self = {}
 	local mn, mx, suffix = def[2], def[3], def[5]
@@ -538,6 +544,14 @@ local function Slider(parent, def, value, onChange, maid)
 	text({ Text = def[1], FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 10), Size = UDim2.new(1, -80, 0, 16), Parent = row })
 	local out = text({ Text = string.format(fmt, value) .. suffix, TextSize = 13, TextColor3 = C.g3, AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, 0, 0, 10), Size = UDim2.fromOffset(80, 16), TextXAlignment = Enum.TextXAlignment.Right, Parent = row })
+	-- def.onType: the number is a box you can click and type any whole number into, past the slider's ends too
+	if def.onType then
+		out:Destroy()
+		out = new("TextBox", { Text = string.format(fmt, value) .. suffix, TextSize = 13, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 5),
+			Size = UDim2.fromOffset(84, 25), BackgroundTransparency = 0, BackgroundColor3 = C.field, ClearTextOnFocus = false, ZIndex = 3,
+			TextXAlignment = Enum.TextXAlignment.Center, Parent = row })
+		corner(out, 7); stroke(out, C.line2)
+	end
 	local rng = new("TextButton", { Position = UDim2.fromOffset(0, 26), Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, Parent = row })
 	local track = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, 8),
 		BackgroundColor3 = Color3.fromRGB(27, 27, 27), Parent = rng })
@@ -570,7 +584,8 @@ local function Slider(parent, def, value, onChange, maid)
 	new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, 20), Size = UDim2.fromOffset(7, 7), Rotation = 45,
 		BackgroundColor3 = C.bubble, Parent = bubble })
 
-	local pn = new("NumberValue", { Value = (value - mn) / (mx - mn) })
+	local function place(v) return math.clamp((v - mn) / (mx - mn), 0, 1) end
+	local pn = new("NumberValue", { Value = place(value) })
 	maid:add(pn)
 	local function render()
 		local v = pn.Value
@@ -589,7 +604,7 @@ local function Slider(parent, def, value, onChange, maid)
 	local active
 	local function to(v, t)
 		if active then active:Cancel() end
-		local target = (v - mn) / (mx - mn)
+		local target = place(v)
 		if t and t > 0 then active = tween(pn, t, { Value = target }) else pn.Value = target end
 		show(v)
 	end
@@ -634,6 +649,17 @@ local function Slider(parent, def, value, onChange, maid)
 		if dragging then shineGrad.Offset = Vector2.new(((os.clock() % 1) * 2) - 1, 0) end
 	end))
 	function self.set(v) last = v; to(v, 0.5) end
+	if def.onType then
+		out.FocusLost:Connect(function()
+			local n = typedNumber(out.Text)
+			if n and n ~= current then
+				self.set(n)
+				def.onType(n)
+			else
+				out.Text = string.format(fmt, current) .. suffix      -- not a number, or the same one: put it back
+			end
+		end)
+	end
 	return self
 end
 
@@ -3214,8 +3240,8 @@ do
 		local ores = base and base:FindFirstChild("Ores")
 		return ores and #ores:GetChildren() or nil
 	end
-	E.setOreLimit = function(n)
-		n = math.clamp(math.floor(n / R.Increase + 0.5) * R.Increase, R.Min, R.Max)
+	E.setOreLimit = function(n, exact)
+		n = exact and math.max(math.floor(n + 0.5), 1) or math.clamp(math.floor(n / R.Increase + 0.5) * R.Increase, R.Min, R.Max)
 		if n == E.oreLimit() then return true, n end
 		local ok, why = E.request("ClientSettings", "OreLimit", n)
 		return ok and true or false, ok and n or why
@@ -3223,8 +3249,15 @@ do
 	GF.setOreNow = function() GF.queue(function()
 		GS.oreAuto = false                                    -- your own number: automatic would move it again
 		if TOGGLES.oreAuto then TOGGLES.oreAuto.set(false) end
-		local ok, n = E.setOreLimit(GS.oreLimit)
-		GF.oreText = ok and ("set to %d"):format(n) or "the game refused it"
+		local want = math.max(math.floor(GS.oreLimit + 0.5), 1)
+		GF.oreText = ("asking for %d..."):format(want)
+		local ok = E.setOreLimit(want, true)
+		-- what counts is what the server saved, so wait for that and show it
+		local t0 = os.clock()
+		while ok and E.oreLimit() ~= want and os.clock() - t0 < 3 do task.wait(0.1) end
+		local got = E.oreLimit()
+		if got == want then GF.oreText = ("set to %d"):format(want)
+		else GF.oreText = ("the game %s %d, it's %d"):format(ok and "didn't keep" or "refused", want, got) end
 	end) end
 
 	local frames, focused = 0, true
@@ -3988,9 +4021,9 @@ local function buildFarm(cols)
 	Num(ol, 2, false, { "Keep FPS Above", 15, 120, GS.oreFps, "", 0 }, "oreFps")
 	StatusRow(ol, 3, false, "Ores", 0.5, GF.oreLine)
 	StatusRow(ol, 4, false, "Now", 0.5, function() return GF.oreText end)
-	Num(ol, 5, false, { "Or Pick a Limit", GF.ORE.Min, GF.ORE.Max, GS.oreLimit, "", 0 }, "oreLimit")
+	Num(ol, 5, false, { "Or Pick a Limit (or type it)", 100, 1000, GS.oreLimit, "", 0, onType = function() GF.setOreNow() end }, "oreLimit")
 	ButtonRow(ol, 6, { { "Set This Limit", "check", true, GF.setOreNow } })
-	SubLabel(ol, 7, "The game's own setting for your main base, up to " .. GF.ORE.Max .. ". A higher limit only earns more if your base is hitting it, and more ores mean more lag.")
+	SubLabel(ol, 7, "The game's own setting for your main base. Its menu stops at " .. GF.ORE.Max .. "; you can type more, but the server decides if it counts. A higher limit only earns more if your base is hitting it, and more ores mean more lag.")
 
 	local o = Card(cols[2], "Next Life's Rarest", 3)
 	for i = 1, 4 do StatusRow(o, i, i == 1, "#" .. i, 3, GF.oddsLine(i)) end
