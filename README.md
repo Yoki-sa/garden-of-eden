@@ -19,7 +19,7 @@ The loader checks which game you're in (`game.GameId`, falling back to `game.Pla
 | [`abel`](abel/) | driving game (GameId 10768476566, PlaceId 120511086614436) | Car power / grip / brakes / drift / drag / downforce / nitrous / damage on your live car, player-car ESP and far-player markers, player stats / spectate / teleport, place and waypoint teleports, time / weather / traffic / drive-through traffic / lighting, FOV and zoom, HUD hide, FPS cap |
 | [`cain`](cain/) | NATO vs PACT shooter (GameId 4750561026) | Player / vehicle / ammo ESP, radar, aim assist with real bullet drop, lead marker, recoil, hitmarker, clear vision, see-through leaves, weather, zoom |
 | [`seth`](seth/) | Ghost Driver (GameId 10173311467) | Traffic guide (best path, hit boxes, crash warning), radar, police and driver markers, car finder, timers, weather, zoom, car power / grip / brakes / boost, drive through traffic |
-| [`enos`](enos/) | Ore tycoon (GameId 7959906233) | One-switch autopilot, smart-timed auto reincarnate with staged blueprint rebuilds, auto ascend, upgrade tree auto-buyer, item and box shop, crafting, salvage, daily gift, milestones, crates, codes, event tools, teleports, speed / jump / noclip / fly, light, zoom |
+| [`enos`](enos/) | Ore tycoon (GameId 7959906233) | Base builder that designs and places the best base from your items, one-switch autopilot, smart-timed auto reincarnate with staged blueprint rebuilds, auto ascend, upgrade tree auto-buyer, item and box shop, crafting, salvage, daily gift, milestones, crates, codes, event tools, teleports, speed / jump / noclip / fly, light, zoom |
 
 ## Layout
 
