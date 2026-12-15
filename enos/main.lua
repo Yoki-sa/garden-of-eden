@@ -2256,6 +2256,32 @@ do
 		end
 		return #out > 0 and table.concat(out, ", ") or "none"
 	end
+	-- every fish you've ever caught (Data Winter.FishCaught: id -> how many), as the tackle shop's Index counts them
+	GF.caughtLine = function()
+		if not IceFishing then return "-" end
+		local c = counts("FishCaught")
+		return ("%s  ·  %d of %d kinds"):format(IceFishing.Commas(IceFishing.Total(c)), IceFishing.Unique(c), #IceFishing.Fish)
+	end
+	GF.caughtList = function()
+		if not IceFishing then return "The game's fishing library isn't loaded." end
+		local c, list, lines = counts("FishCaught"), table.clone(IceFishing.Fish), {}
+		table.sort(list, function(a, b)
+			local x, y = IceFishing.Tiers[a.Tier].Order, IceFishing.Tiers[b.Tier].Order
+			if x ~= y then return x > y end
+			if a.Weight ~= b.Weight then return a.Weight < b.Weight end
+			return a.Name < b.Name
+		end)
+		local tier
+		for _, f in ipairs(list) do
+			if f.Tier ~= tier then
+				tier = f.Tier
+				lines[#lines + 1] = (#lines > 0 and "\n" or "") .. ('<font color="#%s"><b>%s</b></font>'):format(IceFishing.Tiers[tier].Color:ToHex(), tier)
+			end
+			local n = c[f.Id] or 0
+			lines[#lines + 1] = ("%s  ·  %s"):format(f.Name, n > 0 and ("<b>%s</b>"):format(IceFishing.Commas(n)) or "not yet")
+		end
+		return table.concat(lines, "\n")
+	end
 	GF.baitPlan = function()
 		if not IceFishing then return "-" end
 		if not GS.autoBait then return "off" end
@@ -4420,8 +4446,9 @@ local function buildEvent(cols)
 	Flag(f, 4, false, "Auto Bait", "Once every upgrade is bought: turn rare fish into bait. Always uses your best bait", "autoBait")
 	StatusRow(f, 5, false, "Bait Held", 1, GF.baitLine)
 	StatusRow(f, 6, false, "Rare Fish", 1, GF.baitPlan)
-	StatusRow(f, 7, false, "Catches", 0.5, GF.fishLine)
-	StatusRow(f, 8, false, "Now", 0.3, function() return GF.fishText end)
+	StatusRow(f, 7, false, "This Session", 0.5, GF.fishLine)
+	StatusRow(f, 8, false, "All Time", 1, GF.caughtLine)
+	StatusRow(f, 9, false, "Now", 0.3, function() return GF.fishText end)
 
 	local tk = Card(cols[2], "Tackle Shop", 3)
 	Flag(tk, 1, true, "Auto Upgrades", "Buy fishing upgrades with Ice Chips", "fishUpg")
@@ -4457,6 +4484,9 @@ local function buildEvent(cols)
 	ButtonRow(w, 4, { { "Appraise Now", "check", true, GF.appraiseNow } })
 	StatusRow(w, 5, false, "Sack", 1, GF.sackLine)
 	StatusRow(w, 6, false, "Last", 0.5, function() return GF.worldText end)
+
+	local fc = Card(cols[2], "Fish Caught", 6)
+	TextBlock(fc, 1, 3, GF.caughtList)
 
 	local c = Card(cols[2], "Cheer, Star & Wishes", 5)
 	Flag(c, 1, true, "Auto Cheer Shop", "Buy each Cheer shop gift you don't have, cheapest first", "autoCheerShop")
