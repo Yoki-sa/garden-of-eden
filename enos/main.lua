@@ -3306,6 +3306,144 @@ do
 	end
 end
 
+------------------------------------------------------------------------------------------------ duplicators, stuck ores
+-- The ore limit pauses droppers when it's full; copies made by an item aren't dropped, so they can go past it.
+-- Two item effects copy ores (InspectLibrary.Tags): "Duplicate Ore" (its 5th value is how many times) and "Rollback" (a
+-- chance on each upgrade). They sit in an item's SpecialTags, sometimes inside another effect such as "Chance".
+do
+	local NAMES = { ["Duplicate Ore"] = true, Rollback = true }
+	local function percent(n) return ("%s%%"):format((("%.1f"):format(n * 100):gsub("%.0$", ""))) end
+	local function describe(name, args)
+		if name == "Rollback" then
+			local c = tonumber(type(args) == "table" and args[1] or args)
+			return c and (percent(c) .. " chance on every upgrade") or "a chance on every upgrade"
+		end
+		local n = tonumber(type(args) == "table" and args[5]) or 1
+		return n > 1 and ("%d copies of each ore"):format(n) or "copies each ore"
+	end
+	-- what copying effect is in here, in words, or nil
+	local function look(t, depth)
+		for k, v in pairs(t) do
+			if NAMES[k] and v ~= false then return describe(k, v) end
+		end
+		for _, v in pairs(t) do
+			if type(v) == "table" then
+				if tonumber(v[1]) and NAMES[v[2]] then return percent(v[1]) .. " chance: " .. describe(v[2], v[3]) end    -- { chance, effect, values }
+				if NAMES[v[1]] then return describe(v[1], v[2]) end
+				if depth < 5 then
+					local found = look(v, depth + 1)
+					if found then return found end
+				end
+			end
+		end
+		return nil
+	end
+	local known
+	E.duplicators = function()
+		local okM, map = pcall(function() return E.Items.GetItemMap() end)
+		if not okM or type(map) ~= "table" then return {} end
+		if not known then
+			known = {}
+			for id, it in pairs(map) do
+				local tags = type(it) == "table" and it.SpecialTags
+				local what = type(tags) == "table" and look(tags, 0)
+				if what then known[#known + 1] = { id = tostring(id), it = it, what = what } end
+			end
+		end
+		local placed, folder = {}, E.itemsFolder()
+		for _, m in ipairs(folder and folder:GetChildren() or {}) do placed[m.Name] = (placed[m.Name] or 0) + 1 end
+		local out = {}
+		for _, d in ipairs(known) do
+			local it, own = d.it, E.owned(d.id)
+			local tier = E.Tiers and E.Tiers[it.Tier] or {}
+			-- shiny versions and hidden items only once you have one
+			if own > 0 or not (it.Origin or tier.Hidden) then
+				local e = { id = d.id, name = tostring(it.Name or d.id), what = d.what, own = own, placed = placed[d.id] or 0 }
+				local recipe = E.Recipes and (E.Recipes[d.id] or E.Recipes[tonumber(d.id)])
+				if tier.Shop and it.Cost ~= nil and E.lg(it.Cost) then
+					e.cost, e.can = E.lg(it.Cost), E.affords(tier.Shop, it.Cost)
+					e.how = ("%s %s"):format(E.short(it.Cost), tier.Shop) .. (e.can and ", you can afford it" or "")
+				elseif type(recipe) == "table" and type(recipe.Recipe) == "table" then
+					local need = {}
+					for _, n in ipairs(recipe.Recipe) do need[#need + 1] = ("%s %s"):format(tostring(n[2] or 1), E.nameOf(tostring(n[1]))) end
+					e.how = "craft: " .. table.concat(need, " + ")
+				elseif it.Weight and it.Requirement then
+					e.how = ("%s, from life %s"):format(tostring(tier.Name or "reincarnating"), E.short(it.Requirement))
+				else e.how = tostring(tier.Name or "not sold") end
+				out[#out + 1] = e
+			end
+		end
+		local function rank(e) return e.placed > 0 and 1 or e.own > 0 and 2 or e.can and 3 or e.cost and 4 or 5 end
+		table.sort(out, function(a, b)
+			local x, y = rank(a), rank(b)
+			if x ~= y then return x < y end
+			if a.cost and b.cost and a.cost ~= b.cost then return a.cost < b.cost end
+			return a.name < b.name
+		end)
+		return out
+	end
+	local function safeText(s) return (tostring(s):gsub("[&<>]", { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;" })) end
+	GF.dupList = function()
+		local list = E.duplicators()
+		if #list == 0 then return "None found. The item list may still be loading." end
+		local lines = {}
+		for i, e in ipairs(list) do
+			if i > 25 then lines[#lines + 1] = ("and %d more"):format(#list - 25) break end
+			local have = e.placed > 0 and ("%d on your base"):format(e.placed) or e.own > 0 and ("you own %d, none placed"):format(e.own) or "not owned"
+			lines[#lines + 1] = ("<b>%s</b>  ·  %s\n%s  ·  %s"):format(safeText(e.name), have, safeText(e.what), safeText(e.how))
+		end
+		return table.concat(lines, "\n\n")
+	end
+
+	-- Stuck ores. An ore that hasn't moved 1.5 studs for a while is taken off the base; the game's own ore loop sees it's
+	-- gone, deletes it and tells the server (what its clear-ores button does for all of them). Only while the base is
+	-- nearly full, when the space matters, and the longest stuck first, a few at a time, so the line behind can move
+	-- again by itself. Gates and ore stoppers hold ores on purpose: a base with one is left alone unless you say so.
+	GS.clearStuck, GS.stuckAfter, GS.stuckGates = false, 30, false
+	GF.stuckText, GF.stuckCount = "-", 0
+	local seen, lastLook, lastClear = setmetatable({}, { __mode = "k" }), -100, -100
+	local function holds()
+		local map, folder = E.Items.GetItemMap(), E.itemsFolder()
+		for _, m in ipairs(folder and folder:GetChildren() or {}) do
+			local tags = map[m.Name] and map[m.Name].SpecialTags
+			if type(tags) == "table" and (tags.Gate or tags["Ore Stopper"]) then return true end
+		end
+		return false
+	end
+	E.stuckStep = function(now)
+		if now - lastLook < 1 then return end
+		if now - lastLook > 6 then table.clear(seen) end       -- was off, or the game froze: start the clocks again
+		lastLook = now
+		local base = LocalPlayer:GetAttribute("World") == nil and not E.baseBusy and E.base()
+		local folder = base and base:FindFirstChild("Ores")
+		if not folder then table.clear(seen) GF.stuckText = "paused: not on your main base" return end
+		local list, stuck = folder:GetChildren(), {}
+		for _, o in ipairs(list) do
+			if o:IsA("BasePart") then
+				local s, p = seen[o], o.Position
+				-- the game reuses ore parts, so a new id on the same part is a new ore
+				if not s or s.id ~= o.Name or (p - s.at).Magnitude > 1.5 then seen[o] = { id = o.Name, at = p, since = now }
+				elseif now - s.since >= GS.stuckAfter then stuck[#stuck + 1] = o end
+			end
+		end
+		if #stuck == 0 then GF.stuckText = "none stuck" return end
+		if not GS.stuckGates and holds() then GF.stuckText = ("%d still, left alone: your base has a gate or ore stopper"):format(#stuck) return end
+		if #list < E.oreLimit() * 0.8 then GF.stuckText = ("%d stuck, but there's still room"):format(#stuck) return end
+		if now - lastClear < 2 then return end
+		lastClear = now
+		table.sort(stuck, function(a, b) return seen[a].since < seen[b].since end)
+		for i = 1, math.min(3, #stuck) do
+			seen[stuck[i]] = nil
+			stuck[i].Parent = nil
+			GF.stuckCount += 1
+		end
+		GF.stuckText = ("clearing, %d left"):format(math.max(#stuck - 3, 0))
+	end
+	table.insert(E.ticks, function(now)
+		if GS.clearStuck then E.stuckStep(now) else GF.stuckText = "off" end
+	end)
+end
+
 ------------------------------------------------------------------------------------------------ autopilot
 -- One switch for everything that earns without costing you something you'd miss. Left for you to switch on: ascending
 -- (resets your lives), salvage, rerolls and reigniting, spending Cosmite, wishes, and minigames (they take the screen).
@@ -3313,7 +3451,7 @@ do
 	GS.autopilot, GS.autoSet = false, ""
 	local LIST = { "autoRein", "reinSmart", "loadBp", "bpBuy", "autoChoice", "autoUpg", "upgMoney", "upgRein", "autoGift", "autoBoxes", "crates",
 		"autoMile", "autoCraft", "craftNewOnly", "holdButtons", "openGifts", "placer", "autoGiftMile", "autoExtras", "stormGifts", "autoLost",
-		"autoHandIn", "autoTree", "autoPick", "autoAppraise", "autoCheerShop", "autoFish", "fishGo", "fishSell", "fishUpg", "fishRod", "oreAuto" }
+		"autoHandIn", "autoTree", "autoPick", "autoAppraise", "autoCheerShop", "autoFish", "fishGo", "fishSell", "fishUpg", "fishRod", "oreAuto", "clearStuck" }
 	-- settings saved before a feature existed: with the autopilot on, the new one starts on too
 	GF.newToAutopilot = function(saved)
 		if not GS.autopilot then return end
@@ -3946,6 +4084,19 @@ local function InputRow(card, order, first, label, desc, value, placeholder, onD
 	end)
 	return box
 end
+-- a block of text that grows with what's in it
+local function TextBlock(card, order, every, read)
+	local t = text({ Text = read(), RichText = true, TextSize = 12, TextColor3 = C.g3, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order, Parent = card })
+	new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 10), Parent = t })
+	local acc = 0
+	panelMaid:add(RunService.Heartbeat:Connect(function(dt)
+		acc += dt
+		if acc < every then return end
+		acc = 0
+		t.Text = read()
+	end))
+end
 local function StatusRow(card, order, first, label, every, read)
 	local r = Row(card, 40, order, first)
 	text({ Text = label, TextColor3 = C.g3, Size = UDim2.new(1, -140, 1, 0), Parent = r })
@@ -4025,6 +4176,14 @@ local function buildFarm(cols)
 	ButtonRow(ol, 6, { { "Set This Limit", "check", true, GF.setOreNow } })
 	SubLabel(ol, 7, "The game's own setting for your main base. Its menu stops at " .. GF.ORE.Max .. "; you can type more, but the server decides if it counts. A higher limit only earns more if your base is hitting it, and more ores mean more lag.")
 
+	local st = Card(cols[1], "Stuck Ores", 5)
+	Flag(st, 1, true, "Clear Stuck Ores", "Remove ores that stopped moving while your base is nearly full", "clearStuck")
+	Num(st, 2, false, { "Stuck After (seconds)", 10, 180, GS.stuckAfter, "", 0 }, "stuckAfter")
+	Flag(st, 3, false, "Even With Gates", "Also on a base with a gate or ore stopper", "stuckGates")
+	StatusRow(st, 4, false, "Cleared", 1, function() return tostring(GF.stuckCount) end)
+	StatusRow(st, 5, false, "Now", 0.5, function() return GF.stuckText end)
+	SubLabel(st, 6, "Cleared ores aren't sold. The longest stuck go first, three at a time, so the rest of the line can move again.")
+
 	local o = Card(cols[2], "Next Life's Rarest", 3)
 	for i = 1, 4 do StatusRow(o, i, i == 1, "#" .. i, 3, GF.oddsLine(i)) end
 	SubLabel(o, 5, "Your own reincarnation pool, reignited items included, rarest first.")
@@ -4097,6 +4256,10 @@ local function buildItems(cols)
 	StatusRow(gi, 2, false, "Unopened", 2, GF.giftItemLine)
 	ButtonRow(gi, 3, { { "Open Them Now", "check", false, GF.openGiftsNow } })
 	StatusRow(gi, 4, false, "Last", 0.5, function() return GF.giftItemText end)
+
+	local dp = Card(cols[2], "Duplicators", 4)
+	SubLabel(dp, 1, "Items that copy ores. The ore limit only pauses droppers, so copies can take you past it. Put one last, after your upgraders and right before the furnace.")
+	TextBlock(dp, 2, 3, GF.dupList)
 
 	local bt = Card(cols[2], "Button Items", 3)
 	Flag(bt, 1, true, "Keep Them Charged", "Every button on your base at once, as if you stood on it", "holdButtons")
