@@ -3193,6 +3193,86 @@ do
 	end)
 end
 
+------------------------------------------------------------------------------------------------ ore limit
+-- The most ores your base holds at once is a setting of the game's (Settings > Performance > Ore Limit, 100 to start,
+-- 1000 at most), saved with ClientSettings("OreLimit", n); a nil answer means refused. The server runs the ores, so only
+-- this setting counts, not the number on screen. Event worlds have a limit of their own that it doesn't touch.
+-- Automatic: judged every 15 s on your main base. Full most of that time with frames to spare: raise it by half. Frame
+-- rate under your floor while the base is busy: lower it by a quarter, and don't go back up there for 5 minutes.
+do
+	GS.oreAuto, GS.oreLimit, GS.oreFps = false, 1000, 40
+	GF.oreText = "-"
+	local R = { Min = 10, Max = 1000, Increase = 5, Base = 100 }
+	pcall(function()
+		local r = require(ReplicatedStorage.Libraries.Settings).OreLimit
+		for k in pairs(R) do R[k] = tonumber(r[k]) or R[k] end
+	end)
+	GF.ORE = R
+	E.oreLimit = function() return tonumber(E.getU("Settings", "OreLimit")) or R.Base end
+	E.oreCount = function()
+		local base = E.base()
+		local ores = base and base:FindFirstChild("Ores")
+		return ores and #ores:GetChildren() or nil
+	end
+	E.setOreLimit = function(n)
+		n = math.clamp(math.floor(n / R.Increase + 0.5) * R.Increase, R.Min, R.Max)
+		if n == E.oreLimit() then return true, n end
+		local ok, why = E.request("ClientSettings", "OreLimit", n)
+		return ok and true or false, ok and n or why
+	end
+	GF.setOreNow = function() GF.queue(function()
+		GS.oreAuto = false                                    -- your own number: automatic would move it again
+		if TOGGLES.oreAuto then TOGGLES.oreAuto.set(false) end
+		local ok, n = E.setOreLimit(GS.oreLimit)
+		GF.oreText = ok and ("set to %d"):format(n) or "the game refused it"
+	end) end
+
+	local frames, focused = 0, true
+	root:add(RunService.RenderStepped:Connect(function() frames += 1 end))
+	root:add(UIS.WindowFocused:Connect(function() focused = true end))
+	root:add(UIS.WindowFocusReleased:Connect(function() focused = false end))
+	local from, startFrames, looks, full, busy, away = nil, 0, 0, 0, 0, false
+	local ceiling, ceilingUntil = nil, 0
+	E.oreStep = function(now)
+		local count = LocalPlayer:GetAttribute("World") == nil and not E.baseBusy and E.oreCount()
+		if not count then from = nil GF.oreText = "paused: not on your main base" return end
+		if not from then from, startFrames, looks, full, busy, away = now, frames, 0, 0, 0, false end
+		local limit = E.oreLimit()
+		looks += 1
+		if count >= limit * 0.95 then full += 1 end
+		if count >= limit * 0.5 then busy += 1 end
+		if not focused then away = true end                   -- frame rates in the background don't mean anything
+		local took = now - from
+		if took < 15 then return end
+		local fps = (frames - startFrames) / took
+		from = nil
+		local floor = GS.fpsCapOn and math.min(GS.oreFps, GS.fpsCap * 0.85) or GS.oreFps
+		if ceiling and now > ceilingUntil then ceiling = nil end
+		local want, why
+		if away then GF.oreText = "waiting: the game window isn't in front" return end
+		if fps < floor and busy >= looks * 0.5 and limit > R.Base then
+			want, why = math.max(limit * 0.75, R.Base), ("lowered, %d FPS"):format(fps)
+			ceiling, ceilingUntil = want, now + 300
+		elseif full >= looks * 0.8 and fps >= floor * 1.1 then
+			local top = math.min(R.Max, ceiling or R.Max)
+			if limit < top then want, why = math.min(limit * 1.5, top), ("raised, your base was full (%d FPS)"):format(fps)
+			else GF.oreText = limit >= R.Max and "at the game's maximum" or ("held at %d to keep your frame rate"):format(limit) return end
+		else
+			GF.oreText = full >= looks * 0.8 and ("full, but only %d FPS: not raising"):format(fps) or "fine: your base isn't filling it"
+			return
+		end
+		local ok, n = E.setOreLimit(want)
+		if ok then GF.oreText = ("%d: %s"):format(n, why) elseif n ~= "waiting" then GF.oreText = "the game refused the change" end
+	end
+	table.insert(E.ticks, function(now)
+		if GS.oreAuto then E.oreStep(now) else from = nil end
+	end)
+	GF.oreLine = function()
+		local n = E.oreCount()
+		return n and ("%d of %d"):format(n, E.oreLimit()) or "-"
+	end
+end
+
 ------------------------------------------------------------------------------------------------ autopilot
 -- One switch for everything that earns without costing you something you'd miss. Left for you to switch on: ascending
 -- (resets your lives), salvage, rerolls and reigniting, spending Cosmite, wishes, and minigames (they take the screen).
@@ -3200,7 +3280,18 @@ do
 	GS.autopilot, GS.autoSet = false, ""
 	local LIST = { "autoRein", "reinSmart", "loadBp", "bpBuy", "autoChoice", "autoUpg", "upgMoney", "upgRein", "autoGift", "autoBoxes", "crates",
 		"autoMile", "autoCraft", "craftNewOnly", "holdButtons", "openGifts", "placer", "autoGiftMile", "autoExtras", "stormGifts", "autoLost",
-		"autoHandIn", "autoTree", "autoPick", "autoAppraise", "autoCheerShop", "autoFish", "fishGo", "fishSell", "fishUpg", "fishRod" }
+		"autoHandIn", "autoTree", "autoPick", "autoAppraise", "autoCheerShop", "autoFish", "fishGo", "fishSell", "fishUpg", "fishRod", "oreAuto" }
+	-- settings saved before a feature existed: with the autopilot on, the new one starts on too
+	GF.newToAutopilot = function(saved)
+		if not GS.autopilot then return end
+		for _, k in ipairs(LIST) do
+			if saved[k] == nil and GS[k] == false then
+				GS[k] = true
+				GS.autoSet ..= (GS.autoSet == "" and "" or ",") .. k
+				if TOGGLES[k] then TOGGLES[k].set(true) end
+			end
+		end
+	end
 	GF.setAutopilot = function(v)
 		GS.autopilot = v
 		if v then
@@ -3395,11 +3486,6 @@ do
 		local r = E.request("RedeemCode", code)
 		GF.codeText = r == true and ("redeemed " .. code) or ("not redeemed (" .. tostring(r) .. ")")
 	end) end
-	GF.oreLine = function()
-		local base = E.base()
-		local ores = base and base:FindFirstChild("Ores")
-		return ores and tostring(#ores:GetChildren()) or "-"
-	end
 end
 
 ------------------------------------------------------------------------------------------------ you: speed, jump, noclip, fly
@@ -3673,6 +3759,7 @@ do
 		for k, v in pairs(data.game or {}) do
 			if GS[k] ~= nil and type(GS[k]) == type(v) then GS[k] = v end
 		end
+		if GF.newToAutopilot then GF.newToAutopilot(data.game or {}) end
 		local keys = data.keys or {}
 		if keys.menu and Enum.KeyCode[keys.menu] then E.setMenuKey(Enum.KeyCode[keys.menu]) end
 		if keys.esp and Enum.KeyCode[keys.esp] then E.setToggleKey(Enum.KeyCode[keys.esp]) end
@@ -3895,6 +3982,15 @@ local function buildFarm(cols)
 	StatusRow(c, 2, false, "Offered", 1, GF.choiceLine)
 	ButtonRow(c, 3, { { "Keep the Best Now", "check", false, GF.claimChoiceNow } })
 	StatusRow(c, 4, false, "Last", 0.5, function() return GF.choiceText end)
+
+	local ol = Card(cols[1], "Ore Limit", 4)
+	Flag(ol, 1, true, "Automatic", "Raise it while your base is full, lower it if your frame rate drops", "oreAuto")
+	Num(ol, 2, false, { "Keep FPS Above", 15, 120, GS.oreFps, "", 0 }, "oreFps")
+	StatusRow(ol, 3, false, "Ores", 0.5, GF.oreLine)
+	StatusRow(ol, 4, false, "Now", 0.5, function() return GF.oreText end)
+	Num(ol, 5, false, { "Or Pick a Limit", GF.ORE.Min, GF.ORE.Max, GS.oreLimit, "", 0 }, "oreLimit")
+	ButtonRow(ol, 6, { { "Set This Limit", "check", true, GF.setOreNow } })
+	SubLabel(ol, 7, "The game's own setting for your main base, up to " .. GF.ORE.Max .. ". A higher limit only earns more if your base is hitting it, and more ores mean more lag.")
 
 	local o = Card(cols[2], "Next Life's Rarest", 3)
 	for i = 1, 4 do StatusRow(o, i, i == 1, "#" .. i, 3, GF.oddsLine(i)) end
