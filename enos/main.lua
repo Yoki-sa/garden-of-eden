@@ -2199,6 +2199,70 @@ do
 	end
 	local function send(...) return E.Net.send("WinterFishing", ...) end
 
+	-- Bait (tackle shop > Bait). Rare, Epic, Legendary and Mythic fish can be turned into bait of their tier: 5, 3, 1 and 1
+	-- fish for 2x, 5x, 20x and 100x luck on one bite. WinterFish("BaitAll", bait) makes all it can, ("BaitOn", bait) puts
+	-- one kind on the hook. Fish only become bait once Ice Chips have nothing left to buy; until then they're sold.
+	GS.autoBait, GF.baitMade = true, 0
+	local function level(id) return math.floor(E.count(E.getU("Winter", "FishUp" .. id))) end
+	local function counts(key) return IceFishing.Counts(E.getU("Winter", key)) end
+	local function bestRod()
+		local owned = math.max(math.floor(E.count(E.getU("Winter", "FishRods"))), 1)
+		for i = #IceFishing.Rods, 1, -1 do if IceFishing.Owns(owned, i) then return i end end
+		return 1
+	end
+	-- how many things are left to buy with Ice Chips (upgrade levels, plus the best rod)
+	E.fishLeft = function()
+		local n = bestRod() < #IceFishing.Rods and 1 or 0
+		for _, u in ipairs(IceFishing.Upgrades) do n += math.max(u.Max - level(u.Id), 0) end
+		return n
+	end
+	-- after a catch: sell, or keep what makes bait and sell the rest
+	local refusedAt = {}
+	E.fishStock = function()
+		if not (GS.autoBait and E.fishLeft() == 0) then
+			if GS.fishSell then ask("Sell", "All") end
+			return
+		end
+		local held, baitTier = counts("FishHeld"), {}
+		for _, b in ipairs(IceFishing.Baits) do baitTier[b.Tier] = true end
+		if GS.fishSell then
+			for id in pairs(held) do
+				local c = IceFishing.ById[id]
+				local keeps = c and baitTier[c.Tier] and not IceFishing.Opens[id]
+				if c and not keeps and os.clock() - (refusedAt[id] or -100) > 60 and not ask("Sell", id) then refusedAt[id] = os.clock() end
+			end
+		end
+		for _, b in ipairs(IceFishing.Baits) do
+			local can = math.floor(IceFishing.BaitHave(b, held) / b.Need)
+			if can >= 1 and ask("BaitAll", b.Id) then GF.baitMade += can end
+		end
+	end
+	-- before a cast: the strongest bait you hold goes on the hook (each bite uses one)
+	E.fishBait = function()
+		if not GS.autoBait then return end
+		local have, best = counts("FishBait"), nil
+		for _, b in ipairs(IceFishing.Baits) do
+			if (have[b.Id] or 0) > 0 and (not best or b.Luck > best.Luck) then best = b end
+		end
+		if best and IceFishing.BaitOn(have, E.getU("Winter", "FishBaitOn")) ~= best then ask("BaitOn", best.Id) end
+	end
+	GF.baitLine = function()
+		if not IceFishing then return "-" end
+		local have, out = counts("FishBait"), {}
+		local on = IceFishing.BaitOn(have, E.getU("Winter", "FishBaitOn"))
+		for i = #IceFishing.Baits, 1, -1 do
+			local b = IceFishing.Baits[i]
+			if (have[b.Id] or 0) > 0 then out[#out + 1] = ("%d %s%s"):format(have[b.Id], b.Tier, on == b and " (on)" or "") end
+		end
+		return #out > 0 and table.concat(out, ", ") or "none"
+	end
+	GF.baitPlan = function()
+		if not IceFishing then return "-" end
+		if not GS.autoBait then return "off" end
+		local n = E.fishLeft()
+		return n > 0 and ("selling: %d upgrades to go"):format(n) or ("making bait (%d made)"):format(GF.baitMade)
+	end
+
 	-- one whole catch; returns a word for the status line
 	E.fishOnce = function()
 		if E.travelling then return "paused: " .. E.travelling end
@@ -2227,6 +2291,7 @@ do
 			task.wait(0.5)
 		end
 		if rod.Parent ~= ch then hum:EquipTool(rod); task.wait(0.4) end
+		E.fishBait()
 		-- cast at the middle of the hole
 		heard.bite, heard.result, heard.graded = false, nil, 0
 		local spot = w.CFrame:PointToWorldSpace(IceFishing.Settle(Vector3.zero, w.Size))
@@ -2261,14 +2326,14 @@ do
 		if r == nil then send("Release") return "no result, let go" end
 		if type(r) == "table" and r.Landed ~= false then GF.fishStats.caught += 1 end
 		local name = info.Fish and info.Fish.Name or tostring(fight.Id)
-		if GS.fishSell then task.wait(0.3); ask("Sell", "All") end
+		task.wait(0.3)
+		E.fishStock()
 		return (type(r) == "table" and r.Landed == false and "it got away: " or "caught ") .. name
 	end
 
 	-- the tackle shop: rods and upgrades, paid in Ice Chips
 	E.fishShop = function()
 		if not IceFishing then return end
-		local function level(id) return math.floor(E.count(E.getU("Winter", "FishUp" .. id))) end
 		if GS.fishUpg then
 			for _, u in ipairs(IceFishing.Upgrades) do
 				local cost = IceFishing.Cost(u.Id, level(u.Id))
@@ -2279,10 +2344,10 @@ do
 			end
 		end
 		if GS.fishRod then
-			local owned = math.floor(E.count(E.getU("Winter", "FishRods")))
-			for i = #IceFishing.Rods, 2, -1 do
+			-- the best one you can pay for, never one worse than you have
+			for i = #IceFishing.Rods, bestRod() + 1, -1 do
 				local r = IceFishing.Rods[i]
-				if not IceFishing.Owns(math.max(owned, 1), i) and E.affords("Ice Chips", r.Cost) then
+				if E.affords("Ice Chips", r.Cost) then
 					if ask("Rod", i) then GF.fishText = "bought the " .. r.Name end
 					return
 				end
@@ -3451,7 +3516,7 @@ do
 	GS.autopilot, GS.autoSet = false, ""
 	local LIST = { "autoRein", "reinSmart", "loadBp", "bpBuy", "autoChoice", "autoUpg", "upgMoney", "upgRein", "autoGift", "autoBoxes", "crates",
 		"autoMile", "autoCraft", "craftNewOnly", "holdButtons", "openGifts", "placer", "autoGiftMile", "autoExtras", "stormGifts", "autoLost",
-		"autoHandIn", "autoTree", "autoPick", "autoAppraise", "autoCheerShop", "autoFish", "fishGo", "fishSell", "fishUpg", "fishRod", "oreAuto", "clearStuck" }
+		"autoHandIn", "autoTree", "autoPick", "autoAppraise", "autoCheerShop", "autoFish", "fishGo", "fishSell", "fishUpg", "fishRod", "autoBait", "oreAuto", "clearStuck" }
 	-- settings saved before a feature existed: with the autopilot on, the new one starts on too
 	GF.newToAutopilot = function(saved)
 		if not GS.autopilot then return end
@@ -4352,8 +4417,11 @@ local function buildEvent(cols)
 	Flag(f, 1, true, "Auto Fish", "Cast, hook and play every note on time, again and again", "autoFish")
 	Flag(f, 2, false, "Go to the Hole", "Go back to the hole once you've stood still for 15 s", "fishGo")
 	Flag(f, 3, false, "Sell After Each Catch", "Sell all fish for Ice Chips", "fishSell")
-	StatusRow(f, 4, false, "Catches", 0.5, GF.fishLine)
-	StatusRow(f, 5, false, "Now", 0.3, function() return GF.fishText end)
+	Flag(f, 4, false, "Auto Bait", "Once every upgrade is bought: turn rare fish into bait. Always uses your best bait", "autoBait")
+	StatusRow(f, 5, false, "Bait Held", 1, GF.baitLine)
+	StatusRow(f, 6, false, "Rare Fish", 1, GF.baitPlan)
+	StatusRow(f, 7, false, "Catches", 0.5, GF.fishLine)
+	StatusRow(f, 8, false, "Now", 0.3, function() return GF.fishText end)
 
 	local tk = Card(cols[2], "Tackle Shop", 3)
 	Flag(tk, 1, true, "Auto Upgrades", "Buy fishing upgrades with Ice Chips", "fishUpg")
