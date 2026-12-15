@@ -6488,6 +6488,91 @@ do
 		return X
 	end
 
+	-- Every item's real data in one file, for tuning the builder outside the game: prices, values, limits, effects, sizes,
+	-- shapes and how many you own. Nothing about who you are. One JSON line per item; written by itself once per game version.
+	local CATALOGUE = CACHE .. "/enos/catalogue.jsonl"
+	GF.catalogueText = "-"
+	local function plain(v, depth)
+		local t = typeof(v)
+		if t == "number" then
+			if v ~= v then return { ["$"] = "nan" } end
+			if v == math.huge or v == -math.huge then return { ["$"] = v > 0 and "inf" or "-inf" } end
+			return v
+		end
+		if t == "string" or t == "boolean" then return v end
+		if t == "Vector3" then return { ["$v"] = { v.X, v.Y, v.Z } } end
+		if t == "EnumItem" then return v.Name end
+		if t ~= "table" or depth > 8 then return nil end
+		if type(rawget(v, "Mantissa")) == "number" and type(rawget(v, "Exponent")) == "number" then
+			local l = E.lg(v)
+			return { ["$l"] = l == -math.huge and "0" or l }
+		end
+		local n, strings, count = #v, true, 0
+		for k in pairs(v) do count += 1; if type(k) ~= "string" then strings = false end end
+		if count == 0 then return { ["$p"] = {} } end
+		if count == n then
+			local out, whole = {}, true
+			for i = 1, n do out[i] = plain(v[i], depth + 1); if out[i] == nil then whole = false break end end
+			if whole then return out end
+		elseif strings then
+			local out = {}
+			for k, x in pairs(v) do out[k] = plain(x, depth + 1) end
+			return next(out) ~= nil and out or { ["$p"] = {} }
+		end
+		local out = {}                                             -- lists with holes and the like: as pairs
+		for k, x in pairs(v) do
+			local key, val = plain(k, depth + 1), plain(x, depth + 1)
+			if key ~= nil and val ~= nil then out[#out + 1] = { key, val } end
+		end
+		return { ["$p"] = out }
+	end
+	E.saveCatalogue = function()
+		local X, why = E.builderInput()
+		if not X then GF.catalogueText = tostring(why) return false end
+		GF.catalogueText = "saving..."
+		local stats, tiers, scaling = {}, {}, {}
+		for name in pairs(lib.Known or {}) do local v = stat(name, nil) if v ~= nil then stats[name] = plain(v, 1) end end
+		for k, t in pairs(E.Tiers or {}) do if type(t) == "table" then tiers[tostring(k)] = { Name = t.Name, Shop = t.Shop, Order = t.Order, Multiplier = t.Multiplier } end end
+		local ok, err = pcall(atSpeed, SLOW, function()
+			local lines = { HttpService:JSONEncode({ what = "head", version = game.PlaceVersion, stats = stats, tiers = tiers, plateX = X.plateX, plateZ = X.plateZ, speed = X.speed, cashSpeed = X.cashSpeed,
+				cashAdd = X.cashAdd > -math.huge and X.cashAdd or nil, cashLow = X.cashLow > -math.huge and X.cashLow or nil, furnaceBuff = X.furnaceBuff, limit = E.oreLimit(), life = E.life(), ascension = E.ascension() }) }
+			local ids = {}
+			for id in pairs(X.map) do ids[#ids + 1] = id end
+			table.sort(ids, function(a, b) return (tonumber(a) or 0) < (tonumber(b) or 0) end)
+			for _, id in ipairs(ids) do
+				breathe()
+				local it, info = X.map[id], {}
+				for k, v in pairs(it) do if type(k) == "string" then info[k] = plain(v, 1) end end
+				local bonus = {}
+				for z = 0, 8 do
+					local tags = it["SpecialTags" .. (z > 0 and z or "")]
+					for name, args in pairs(type(tags) == "table" and tags or {}) do
+						local okS, m = pcall(X.scaling, string.gsub(name, "<%d+>$", ""), type(args) == "table" and args or { args })
+						if okS and tonumber(m) then bonus[name] = m end
+					end
+				end
+				lines[#lines + 1] = HttpService:JSONEncode({ what = "item", id = id, info = info, lanes = X.Lanes[tonumber(id) or 0], owned = E.owned(id), shiny = X.shiny(id), oreSize = X.oreSize(id), bonus = next(bonus) and bonus or nil })
+			end
+			folders()
+			writefile(CATALOGUE, table.concat(lines, "\n"))
+			GF.catalogueText = ("saved: %d items"):format(#ids)
+		end)
+		if not ok then GF.catalogueText = "couldn't save: " .. tostring(err); elog("catalogue: " .. tostring(err)) end
+		return ok
+	end
+	GF.saveCatalogue = function() GF.queue(E.saveCatalogue) end
+	task.spawn(function()
+		task.wait(25)
+		local mark = CACHE .. "/enos/catalogue.version"
+		local now = tostring(game.PlaceVersion) .. "/1"
+		local ok, had = pcall(function() return isfile(mark) and isfile(CATALOGUE) and readfile(mark) end)
+		if ok and had == now then GF.catalogueText = "up to date" return end
+		for _ = 1, 20 do
+			if E.saveCatalogue() then pcall(writefile, mark, now) return end
+			task.wait(15)
+		end
+	end)
+
 	-- your base as a list: { id, x, z, r, state } from the plate's centre
 	E.readBase = function()
 		local p, folder = plate(), E.itemsFolder()
@@ -8258,7 +8343,8 @@ local function buildBuilder(cols)
 	Num(o, 2, false, { "Income to Give Up for Space (%)", 0, 50, GS.buildTrade, "", 0 }, "buildTrade")
 	Flag(o, 3, false, "Undo If Worse", "Put your base back if the new one earns less, or nothing, once it's warmed up", "buildUndo")
 	ButtonRow(o, 4, { { "Put My Old Base Back", "undo-2", false, GF.putBackNow }, { "Save to a Free Blueprint", "save", false, GF.saveDesign } })
-	ButtonRow(o, 5, { { "Forget Banned Items", "undo-2", false, GF.forgetLearned } })
+	ButtonRow(o, 5, { { "Forget Banned Items", "undo-2", false, GF.forgetLearned }, { "Save Item Data", "save", false, GF.saveCatalogue } })
+	StatusRow(o, 7, false, "Item Data", 1, function() return GF.catalogueText end)
 	SubLabel(o, 6, "Bases are always packed as tight as they go without losing income; giving up a few percent saves more room. If fire, poison or overload destroys ores on a base it built, it bans the items doing it and rebuilds without them. It only buys items sold for money.")
 
 	local w = Card(cols[2], "The Design", 1)
@@ -8375,6 +8461,8 @@ local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
 	{ id = "farm", icon = "activity", name = "Farm", desc = "Automate everything, or just reincarnating, rebuilding and ascending.", build = buildFarm },
 	{ id = "builder", icon = "sliders-horizontal", name = "Builder", desc = "Works out the best base from everything you own, and builds it.", build = buildBuilder },
+	{ id = "overlord", icon = "activity", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
+	{ id = "overlord", icon = "activity", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
 	{ id = "overlord", icon = "activity", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
 	{ id = "upgrades", icon = "gauge", name = "Upgrades", desc = "Buy the upgrade tree as fast as you can afford it.", build = buildUpgrades },
 	{ id = "shop", icon = "tag", name = "Shop", desc = "Buy items and boxes, and see every currency you hold.", build = buildShop },
