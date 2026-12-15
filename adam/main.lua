@@ -247,9 +247,11 @@ root:add(gui)
 local holder = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
 	Size = UDim2.fromOffset(W, H), BackgroundTransparency = 1, Parent = gui })
 local uiScale = new("UIScale", { Parent = holder })
-new("ImageLabel", { Image = IMG.glow, ImageColor3 = Color3.new(0, 0, 0), ImageTransparency = 0.15,
+-- the window's shadow reaches past its edges: it must let clicks through to the game's own buttons beneath
+local winGlow = new("ImageLabel", { Image = IMG.glow, ImageColor3 = Color3.new(0, 0, 0), ImageTransparency = 0.15,
 	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0.5, 30), Size = UDim2.new(1, 260, 1, 260),
 	ScaleType = Enum.ScaleType.Stretch, Parent = holder })
+if not pcall(function() winGlow.Interactable = false end) then winGlow.Visible = false end
 local win = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.night, ClipsDescendants = true, Parent = holder })
 corner(win, 14); stroke(win, C.line2)
 
