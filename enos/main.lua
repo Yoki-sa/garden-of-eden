@@ -3536,20 +3536,517 @@ do
 	end)
 end
 
+------------------------------------------------------------------------------------------------ ore effects
+-- What every item effect does to an ore, over time. Rules from InspectLibrary.Tags (what each effect's numbers mean) and
+-- ItemValues (how the game itself multiplies them out). An ore is a little record that upgrades touch at real times:
+--   gains and losses over time   Empower, Growth, Shadowflame, Skeletal Imbuement, Static Shock, Weaken { x, seconds, wait }
+--   gains that end in death      Overload, Poison { x, seconds, wait }, Fire { seconds }, Delay { seconds, what }
+--   later payouts                Delayed Multiply, Ramping Multiplier (Until Upgrade), Delayed Fortification
+--   boosts to the next upgrades  Stepped Upgrades, Noodle Bites (the one after the last destroys the ore), Smartypants
+--   cures                        Cleanse, Effect Immunity, Destruction Immunity (Shield), Hungry Pyre and Freeze (fire),
+--                                Blood Consumption, Rougher Times
+--   reactions                    to an active effect, an upgrade's tag, how many upgrades or effect tags the ore has had,
+--                                and affinities (value whenever an effect is put on, even if immunity blocks it)
+-- Chances count as their average; a chance of dying counts as that share of ores lost. Values are log10.
+-- Guesses, where the server's rule isn't visible, all on the safe side: the same item's timed effect doesn't stack
+-- with itself while it's running, and an effect only applies when the upgrade itself still counts.
+E.effects = function(X)
+	local F, map, INF = {}, X.map, math.huge
+	local function lg10(n) n = tonumber(n) return n and n > 0 and math.log10(n) or 0 end
+	local function lgAdd(a, b)
+		if a < b then a, b = b, a end
+		if b == -INF or a - b > 15 then return a end
+		return a + math.log10(1 + 10 ^ (b - a))
+	end
+	F.lgAdd = lgAdd
+	local function tab(v) return type(v) == "table" and v or {} end
+	local function plain(s) return (string.lower((string.gsub(tostring(s), "_", " ")))) end
+
+	-- only looks, or only matters to other things
+	local NOTHING = {} for _, k in ipairs({ "Color", "Material", "Transparency", "Shape", "Sparkling", "Starburst", "Plasma", "Coal", "Value Scanner", "Tag Scanner",
+		"Item Grant", "Shiny Odds", "Golden Goose", "Luminium", "Resource", "Density Change", "Density Reaction", "Mass Force", "Pretty Pink Princess", "Phoenix Flame",
+		"Rekindled", "Cornered", "Cauldron Brew", "Anvils", "Directional", "Turn", "Ramp", "Gate", "Random Conveyor Speed", "Set Item Directional Velocity",
+		"Add Item Directional Velocity", "Initial Velocity", "Ore Filter", "Lap Counter", "Sender", "Receiver", "Soul Toll", "Static Specials", "Random Base Upgrade",
+		"Compression", "Collection Reaction" }) do NOTHING[k] = true end
+	-- can't be planned for, and why
+	local NEVER = { Tailwind = "its wind weakens upgraders", Glitch = "sends ores backwards", ["Axis of Time"] = "sends ores back in time", ["Life Link"] = "drains other ores",
+		["Mysterious Collisions"] = "puts up invisible walls", ["Spider Spires"] = "holds one ore at a time", ["Ring of Swords"] = "does something different each time",
+		Amalgamate = "depends on its neighbours", ["Marked for Death"] = "sells destroyed ores", ["Ore Stopper"] = "holds ores", Vehicle = "not a machine", Gift = "not a machine" }
+
+	-- worked out below; anything the game adds later is left alone until it's understood
+	local KNOWN = {} for _, k in ipairs({ "Attribute Process Reaction", "Base Multiplier", "Base Upgrade", "Blood Consumption", "Button", "Chance",
+		"Cheaty Roulette", "Cleanse", "Dedicated", "Delay", "Delayed Fortification", "Delayed Multiply", "Destroy Chance", "Destruction Immunity",
+		"Duplicate Ore", "Effect Affinity", "Effect Applications", "Effect Immunity", "Effect Reaction", "Effect Tag Count Reaction", "Empower", "Fire",
+		"Fish Scaling", "Flawless Scaling", "Freeze", "Fright", "Gift", "Gift Scaling", "Glitch", "Growth", "Hungry Pyre", "Item Age Reaction",
+		"Knock Scaling", "Multiple Effect Affinities", "Multiple Effect Immunities", "Multiple Effect Reactions", "Multiple Tag Reactions", "Multiply",
+		"Noodle Bites", "Overflow", "Overload", "Pass Scaling", "Placement Roll", "Poison", "Ramping Multiplier", "Ramping Multiplier Until Upgrade",
+		"Random Application", "Random Multiplier", "Robux Scaling", "Rollback", "Rougher Times", "Sacrifice", "Scale", "Shadowflame", "Skeletal Imbuement",
+		"Skill Scaling", "Smartypants", "Static Shock", "Stepped Upgrades", "Stuffing Scaling", "Tag Count Reaction", "Tag Death Chance", "Tag Reaction",
+		"Tailwind", "Time Reaction", "Unique Fish Scaling", "Vehicle", "Weaken", "Windless Boost", "Wish Scaling" }) do KNOWN[k] = true end
+
+	-- an item's effects for one of its upgrade zones: { name, values } with shiny bonuses worked in
+	local lists = {}
+	local function effectsOf(id, zone)
+		local key = id .. ":" .. (zone or 0)
+		local out = lists[key]
+		if out then return out end
+		out = {}
+		lists[key] = out
+		local it, shiny = map[id], X.shiny(id)
+		local function add(tags)
+			for k, v in pairs(tab(tags)) do
+				local args = type(v) == "table" and table.clone(v) or { v }
+				local which = shiny ~= 1 and tab(it.ShinyTags)[k] or nil
+				for _, i in pairs(type(which) == "table" and which or { which }) do if type(args[i]) == "number" then args[i] *= shiny end end
+				out[#out + 1] = { (string.gsub(tostring(k), "<%d+>$", "")), args }
+			end
+		end
+		add(it.SpecialTags)
+		if zone then add(it["SpecialTags" .. zone]) end
+		table.sort(out, function(a, b) return a[1] < b[1] end)
+		return out
+	end
+	F.effectsOf = effectsOf
+
+	-- multipliers that are the same wherever the item stands (as a plain number)
+	local function steady(name, a)
+		if name == "Multiply" or name == "Windless Boost" then return tonumber(a[1]) or 1 end
+		if name == "Random Multiplier" then return ((tonumber(a[1]) or 1) + (tonumber(a[2]) or 1)) / 2 end
+		if name == "Time Reaction" or name == "Overflow" then return (1 + (tonumber(a[1]) or 1)) / 2 end
+		if name == "Item Age Reaction" then return 1 + ((tonumber(a[1]) or 1) - 1) * math.min(1, 1800 / math.max(tonumber(a[2]) or 1, 1)) end
+		if name == "Pass Scaling" then return (tonumber(a[2]) or 1) / math.max(tonumber(a[3]) or 1, 1e-9) end
+		if name == "Button" then return X.buttons and tonumber(a[1]) or 1 end
+		if X.scaling then
+			local ok, m = pcall(X.scaling, name, a)
+			if ok and tonumber(m) and m > 0 then return m end
+		end
+		return nil
+	end
+	local DEADLY = { Fire = true, Overload = true, Poison = true }
+	local HARMS = { Fire = true, Overload = true, Poison = true, Weaken = true, Delay = true, ["Noodle Bites"] = true, ["Destroy Chance"] = true, ["Tag Death Chance"] = true,
+		Sacrifice = true, ["Cheaty Roulette"] = true }
+	local CURES = { Cleanse = true, ["Effect Immunity"] = true, ["Multiple Effect Immunities"] = true, ["Destruction Immunity"] = true, ["Hungry Pyre"] = true,
+		["Blood Consumption"] = true, Freeze = true, ["Rougher Times"] = true }
+
+	-- what kind of item this is for the planner:
+	--   bonus = log10 of its steady extras, order = its place in the line matters, harm / cure = what it does, never = why not
+	local kinds = {}
+	F.kind = function(id)
+		local k = kinds[id]
+		if k then return k end
+		k = { bonus = 0, at = {} }
+		kinds[id] = k
+		local function look(list, zone)
+			local function more(x) if zone then k.at[zone] = (k.at[zone] or 0) + x else k.bonus += x end end
+			for _, e in ipairs(list) do
+				local name, a = e[1], e[2]
+				if NEVER[name] then k.never = NEVER[name]
+				elseif string.sub(name, 1, 5) == "Candy" then k.never = "only for Halloween candy"
+				elseif NOTHING[name] then -- no difference
+				elseif not KNOWN[name] then k.never = "has an effect Enos doesn't know: " .. name
+				elseif name == "Scale" then k.scale = (k.scale or 1) * (tonumber(a[1]) or 1)
+				elseif name == "Duplicate Ore" then k.copies = (k.copies or 0) + (tonumber(a[5]) or 1)
+				else
+					local m = steady(name, a)
+					if m then more(math.log10(m))
+					elseif name == "Chance" or name == "Random Application" then
+						local avg, easy, total = 0, true, 0
+						for _, c in pairs(a) do
+							c = tab(c)
+							local p = name == "Chance" and (tonumber(c[1]) or 0) or 1
+							total += p
+							local x = c[2] == "Multiply" and tonumber(tab(c[3])[1]) or nil
+							if x then avg += p * x else easy = false; if HARMS[c[2]] then k.harm = true end end
+						end
+						if easy and total > 0 then k.easy = k.easy or {}; k.easy[name] = true; more(math.log10(name == "Chance" and math.max(avg + math.max(1 - total, 0), 1e-9) or avg / total)) else k.order = true end
+					else
+						k.order = true
+						if HARMS[name] then k.harm = true end
+						if CURES[name] then k.cure = true end
+					end
+				end
+			end
+		end
+		look(effectsOf(id))
+		for z = 1, 8 do if map[id]["SpecialTags" .. z] then
+			local own, all = {}, {}                                   -- only what this zone has beyond the item's own
+			for _, x in ipairs(effectsOf(id)) do all[x[1]] = true end
+			for _, x in ipairs(effectsOf(id, z)) do if not all[x[1]] then own[#own + 1] = x end end
+			look(own, z)
+		end end
+		return k
+	end
+
+	F.gives = function(id)
+		local out = {}
+		for z = 0, 8 do if z == 0 or map[id]["SpecialTags" .. z] then
+			for _, x in ipairs(effectsOf(id, z > 0 and z or nil)) do
+				local name, a = x[1], x[2]
+				if name == "Delay" then out[tostring(a[2])] = true
+				elseif name == "Chance" or name == "Random Application" or name == "Effect Applications" then for _, c in pairs(a) do c = tab(c) if c[2] then out[tostring(c[2])] = true end end
+				else out[name] = true end
+			end
+		end end
+		return out
+	end
+	F.wants = function(id)
+		local out = {}
+		for z = 0, 8 do if z == 0 or map[id]["SpecialTags" .. z] then
+			for _, x in ipairs(effectsOf(id, z > 0 and z or nil)) do
+				local name, a = x[1], x[2]
+				if name == "Effect Reaction" or name == "Effect Affinity" then out[tostring(a[2])] = true
+				elseif name == "Multiple Effect Reactions" or name == "Multiple Effect Affinities" then for _, r in pairs(a) do r = tab(r) if r[2] then out[tostring(r[2])] = true end end
+				elseif name == "Effect Applications" then for _, r in pairs(a) do r = tab(r) if r[1] then out[tostring(r[1])] = true end end
+				elseif name == "Blood Consumption" then for _, h in ipairs({ "Fire", "Poison", "Weaken", "Overload" }) do out[h] = true end
+				elseif name == "Hungry Pyre" then out.Fire = true end
+			end
+		end end
+		return out
+	end
+
+	-- the plain upgrade in each zone: { tag, limit, v = log10, times, cash, low, high }
+	local rulesOf = {}
+	F.rules = function(id)
+		local r = rulesOf[id]
+		if r then return r end
+		r = {}
+		rulesOf[id] = r
+		local it, shiny = map[id], X.shiny(id)
+		if it.Type ~= "Upgrader" then return r end
+		local function part(key, n) local v = n ~= 1 and it[key .. n] or nil if v == nil then v = it[key] end return v end
+		local bonus = F.kind(id).bonus
+		for n = 1, math.max(tonumber(it.UpgraderCount) or 1, 8) do
+			if n <= (tonumber(it.UpgraderCount) or 1) or it["Value" .. n] ~= nil or it["Tag" .. n] ~= nil or it["Limit" .. n] ~= nil then
+				local v = X.lg(part("Value", n))
+				if v then
+					local cash = part("IsCashLimit", n)
+					local q = { tag = tostring(part("Tag", n) or id), times = part("Operator", n) ~= 2, cash = cash and true or false }
+					q.v = (q.times and math.abs(v) < 1e-9 and 0 or v + math.log10(shiny)) + (q.times and bonus + (F.kind(id).at[n] or 0) or 0)
+					if cash then
+						-- works only between a lowest and a highest ore value
+						q.high = lgAdd((X.lg(part("Limit", n)) or -INF) + math.log10(shiny), X.cashAdd)
+						q.low = type(cash) == "table" and X.lg(cash) or -INF
+						if q.low > -INF and X.cashLow > -INF then q.low = q.low <= X.cashLow and -INF or q.low + math.log10(math.max(1 - 10 ^ (X.cashLow - q.low), 1e-9)) end
+					else q.limit = tonumber(part("Limit", n)) or 1 end
+					r[n] = q
+				end
+			end
+		end
+		return r
+	end
+
+	F.new = function(v)
+		return { v = v or 0, t = 0, n = 0, used = {}, got = {}, fx = {}, tags = 0, immune = {}, like = {}, shield = 0, boosts = {}, late = {}, ramp = {}, live = 0, dup = 0, roll = 0, rolls = 0,
+			size = 1, notes = {} }
+	end
+	-- something tries to destroy the ore, for sure or with chance p
+	local function strike(o, why, by, p)
+		p = p or 1
+		if o.shield >= p then
+			o.shield -= p
+			o.notes[#o.notes + 1] = { by, why, "a shield" }
+			return
+		end
+		if o.shrug and o.shrug.n > 0 then
+			o.shrug.n -= p
+			p *= 1 - o.shrug.p
+		end
+		if p >= 0.999 then o.dead, o.deadBy = why, by
+		else o.live += math.log10(1 - p) end
+	end
+	local function active(o, name) for _, e in pairs(o.fx) do if e.name == name then return e end end return nil end
+	local function remove(o, name, how)
+		for k, e in pairs(o.fx) do if e.name == name then
+			o.fx[k] = nil
+			if e.kill then o.notes[#o.notes + 1] = { e.by, name, how } end
+		end end
+	end
+	local put
+	local function settle(o, e, t)                              -- the part of a timed effect that has happened by t
+		if e.m == 0 then return end
+		local part = e.dur > 0 and math.clamp((t - e.from) / e.dur, 0, 1) or (t >= e.from and 1 or 0)
+		if part > e.done then o.v += e.m * (part - e.done); e.done = part end
+	end
+	local function advance(o, t)
+		while not o.dead do
+			local at, key, late = t, nil, nil
+			for k, e in pairs(o.fx) do if e.ends <= at then at, key, late = e.ends, k, nil end end
+			for i, l in ipairs(o.late) do if l.at <= at then at, key, late = l.at, nil, i end end
+			for _, e in pairs(o.fx) do settle(o, e, at) end
+			o.t = at
+			if late then
+				local l = table.remove(o.late, late)
+				if l.m then o.v += l.m elseif l.what == "Destroy" then strike(o, "Destroy", l.by) else put(o, l.what, l.by, l.args) end
+			elseif key then
+				local e = o.fx[key]
+				o.fx[key] = nil
+				if e.kill then strike(o, e.name, e.by) end
+			else break end
+		end
+	end
+	F.advance = advance
+
+	local TIMED = { Empower = 1, Growth = 1, Weaken = 1, Overload = 1, Poison = 1, Shadowflame = 1, ["Skeletal Imbuement"] = 1, ["Static Shock"] = 1 }
+	-- an effect is put on the ore
+	put = function(o, name, by, a)
+		a = tab(a)
+		for _, l in ipairs(o.like) do if l.name == name and l.n > 0 and l.ends >= o.t then o.v += l.m; l.n -= 1 end end
+		local im = o.immune[name]
+		if im and im.n > 0 and im.ends >= o.t then
+			im.n -= 1
+			if DEADLY[name] then o.notes[#o.notes + 1] = { by, name, "immunity" } end
+			return
+		end
+		if name == "Multiply" then o.v += lg10(a[1]) return end
+		if name == "Destroy" then strike(o, "Destroy", by) return end
+		if name == "Fire" then
+			local pyre = o.pyre
+			if pyre and pyre.n > 0 and pyre.ends >= o.t then
+				o.v += pyre.m
+				pyre.n -= 1
+				o.notes[#o.notes + 1] = { by, name, "Hungry Pyre" }
+				return
+			end
+			if active(o, "Growth") then strike(o, "Fire", by) return end
+			if active(o, "Fire") then return end
+			local dur = tonumber(a[1]) or 5
+			o.tags += math.floor(dur / 2)
+			o.fx.Fire = { name = "Fire", by = by, m = 0, done = 1, from = o.t, dur = dur, ends = o.t + dur, kill = true }
+			return
+		end
+		if TIMED[name] then
+			local key = name .. ":" .. tostring(by)
+			if o.fx[key] then return end
+			local m, dur, wait = tonumber(a[1]) or 1, tonumber(a[2]) or 0, tonumber(a[3]) or 0
+			if name == "Shadowflame" then local ok, x = pcall(X.scaling, name, a) m = ok and tonumber(x) or 1
+			elseif name == "Skeletal Imbuement" then dur, wait = tonumber(a[3]) or 0, 0
+			elseif name == "Static Shock" then m, dur, wait = (tonumber(a[2]) or 1) ^ ((tonumber(a[3]) or 1) / 2), (tonumber(a[1]) or 1) * (tonumber(a[3]) or 1), 0 end
+			o.tags += dur
+			o.fx[key] = { name = name, by = by, m = lg10(m), done = 0, from = o.t + wait, dur = dur, ends = o.t + wait + dur, kill = name == "Overload" or name == "Poison" }
+		end
+	end
+
+	local function had(o, tag, times)
+		local n = 0
+		local want = plain(tag)
+		for t, c in pairs(o.got) do if plain(t) == want then n += c end end
+		return n >= (tonumber(times) or 1)
+	end
+	local function climb(count, a)                              -- { most, at, start, above }
+		local start, above = tonumber(a[3]) or 1, tonumber(a[4]) or 0
+		local span = math.max((tonumber(a[2]) or 1) - above, 1e-9)
+		return start + ((tonumber(a[1]) or 1) - start) * math.clamp((count - above) / span, 0, 1)
+	end
+	local apply
+	local function outcomes(o, id, list, chance)                 -- one of several things happens: an average of them
+		local total = 0
+		for _, c in pairs(list) do total += chance and (tonumber(tab(c)[1]) or 0) or 1 end
+		if total <= 0 then return end
+		local avg, sure = math.max(1 - total, 0), nil
+		if not chance then avg = 0 end
+		for _, c in pairs(list) do
+			c = tab(c)
+			local p = chance and (tonumber(c[1]) or 0) or 1 / total
+			local name, a = c[2], tab(c[3])
+			local m = 1
+			if name == "Multiply" or name == "Empower" or name == "Growth" then m = tonumber(a[1]) or 1
+			elseif name == "Random Multiplier" then m = ((tonumber(a[1]) or 1) + (tonumber(a[2]) or 1)) / 2
+			elseif name == "Multiple Applications" then for _, v in pairs(a) do v = tab(v) if v[1] == "Multiply" or v[1] == "Empower" then m *= tonumber(tab(v[2])[1]) or 1 end end
+			elseif HARMS[name] then
+				if p > 0.5 then sure = { name, a } else
+					-- some ores get it: count those as lost unless the ore is protected
+					local im = o.immune[name]
+					if not (im and im.n > 0 and im.ends >= o.t) and not (name == "Fire" and o.pyre and o.pyre.n > 0) then strike(o, name, id, p) end
+				end
+			end
+			avg += p * m
+		end
+		if avg > 0 then o.v += math.log10(avg) end
+		if sure then apply(o, id, sure[1], sure[2]) end
+	end
+	local function immunity(o, name, dur, n)
+		local im = o.immune[name]
+		o.immune[name] = { n = tonumber(n) or INF, ends = o.t + (tonumber(dur) or INF) }
+		if im and im.n == INF and im.ends == INF then o.immune[name] = im end
+		if active(o, name) then remove(o, name, "immunity"); o.immune[name].n -= 1 end
+	end
+	local HARMFUL = { "Poison", "Fire", "Weaken", "Overload" }
+
+	-- one effect of one item, the moment it upgrades an ore (or sells it)
+	apply = function(o, id, name, a)
+		if NOTHING[name] or NEVER[name] then return end
+		if name == "Tag Reaction" then if had(o, a[2], a[3]) then o.v += lg10(a[1]) end
+		elseif name == "Multiple Tag Reactions" then for _, r in pairs(a) do r = tab(r) if r[2] and had(o, r[2], r[3]) then o.v += lg10(r[1]) end end
+		elseif name == "Effect Reaction" then if active(o, a[2]) then o.v += lg10(a[1]) end
+		elseif name == "Multiple Effect Reactions" then for _, r in pairs(a) do r = tab(r) if r[2] and active(o, r[2]) then o.v += lg10(r[1]) end end
+		elseif name == "Tag Count Reaction" then o.v += lg10(climb(o.n, a))
+		elseif name == "Effect Tag Count Reaction" then o.v += lg10(climb(o.tags, a))
+		elseif name == "Attribute Process Reaction" then
+			local stacks = a[2] == "Shield" and o.shield or 0
+			o.v += lg10(1 + ((tonumber(a[1]) or 1) - 1) * math.min(stacks / math.max(tonumber(a[3]) or 1, 1e-9), 1))
+		elseif name == "Blood Consumption" then
+			local any = false
+			for _, h in ipairs(HARMFUL) do if active(o, h) then remove(o, h, "Blood Consumption"); any = true end end
+			if any then o.v += lg10(a[1]) end
+		elseif name == "Cleanse" then for _, h in pairs(a) do remove(o, h, "a cleanse") end
+		elseif name == "Effect Immunity" then immunity(o, a[1], a[2], a[3])
+		elseif name == "Multiple Effect Immunities" then for _, r in pairs(a) do r = tab(r) if r[1] then immunity(o, r[1], r.duration, r.stacks) end end
+		elseif name == "Effect Affinity" then
+			o.like[#o.like + 1] = { name = a[2], m = lg10(a[1]), ends = o.t + (tonumber(a[3]) or INF), n = tonumber(a[4]) or INF }
+		elseif name == "Multiple Effect Affinities" then
+			for _, r in pairs(a) do r = tab(r) if r[2] then o.like[#o.like + 1] = { name = r[2], m = lg10(r[1]), ends = o.t + (tonumber(r[3]) or INF), n = tonumber(r[4]) or INF } end end
+		elseif name == "Destruction Immunity" then o.shield += tonumber(a[1]) or 1
+		elseif name == "Rougher Times" then if not o.shrug then o.shrug = { p = math.clamp(tonumber(a[1]) or 0, 0, 1), n = tonumber(a[2]) or INF } end
+		elseif name == "Freeze" then immunity(o, "Fire", a[1], a[2])
+		elseif name == "Hungry Pyre" then
+			o.pyre = { m = lg10(a[1]), n = tonumber(a[2]) or 1, ends = o.t + (tonumber(a[3]) or INF) }
+			if active(o, "Fire") then remove(o, "Fire", "Hungry Pyre"); o.v += o.pyre.m; o.pyre.n -= 1 end
+		elseif name == "Delayed Multiply" then o.late[#o.late + 1] = { at = o.t + (tonumber(a[2]) or 10), m = lg10(a[1]), by = id }
+		elseif name == "Delay" then
+			local wait = tonumber(a[1]) or 0
+			if wait <= 0 then put(o, a[2], id, { a[3] }) else o.late[#o.late + 1] = { at = o.t + wait, what = a[2], args = { a[3] }, by = id } end
+		elseif name == "Ramping Multiplier" then
+			local from = o.ramp.every
+			if from then o.v += lg10(1 + ((tonumber(a[1]) or 1) - 1) * math.clamp((o.t - from) / math.max(tonumber(a[2]) or 1, 1e-9), 0, 1)) end
+			o.ramp.every = o.t
+		elseif name == "Ramping Multiplier Until Upgrade" then o.ramp.next = { from = o.t, m = tonumber(a[1]) or 1, dur = math.max(tonumber(a[2]) or 1, 1e-9) }
+		elseif name == "Stepped Upgrades" then
+			local list = {}
+			for i = 0, (tonumber(a[3]) or 1) - 1 do list[#list + 1] = lg10((tonumber(a[1]) or 1) + (tonumber(a[2]) or 0) * i) end
+			o.boosts[#o.boosts + 1] = { list = list, i = 0, only = a[4] and true or false }
+		elseif name == "Noodle Bites" then
+			local list = {}
+			for _, m in ipairs(type(a[1]) == "table" and a[1] or a) do list[#list + 1] = lg10(m) end
+			o.boosts[#o.boosts + 1] = { list = list, i = 0, kills = true, by = id }
+		elseif name == "Delayed Fortification" then
+			local list, n = {}, tonumber(a[3]) or 1
+			for i = 1, n do list[i] = lg10(a[2]) + (i == n and lg10(a[1]) or 0) end
+			o.boosts[#o.boosts + 1] = { list = list, i = 0 }
+		elseif name == "Smartypants" then
+			local list = {}
+			for i = 1, tonumber(a[2]) or 0 do list[i] = lg10(1 + (tonumber(a[1]) or 0) * (X.smart or 0)) end
+			o.boosts[#o.boosts + 1] = { list = list, i = 0, only = true }
+		elseif name == "Sacrifice" then
+			-- some die, the rest gain: worth it on average, as long as they aren't sold first
+			local live = tonumber(a[3]) or 0.5
+			strike(o, "Sacrifice", id, 1 - live)
+			o.late[#o.late + 1] = { at = o.t + (tonumber(a[2]) or 1), m = lg10(a[1]), by = id }
+		elseif name == "Destroy Chance" then strike(o, "Destroy Chance", id, math.clamp(tonumber(a[1]) or 0, 0, 1))
+		elseif name == "Tag Death Chance" then strike(o, name, id, math.clamp(climb(o.n, { a[1], a[2], a[3] or 0, a[4] }), 0, 1))
+		elseif name == "Cheaty Roulette" then
+			local p = math.clamp(tonumber(a[2]) or 0, 0, 1)
+			if not (o.immune.Weaken and o.immune.Weaken.n > 0) then o.v += lg10(1 - p + p * (tonumber(a[1]) or 1)) end
+		elseif name == "Fright" then o.v += lg10(1 + math.clamp(tonumber(a[1]) or 0, 0, 1) * ((tonumber(a[3]) or 1) - 1))
+		elseif name == "Effect Applications" then for _, r in pairs(a) do r = tab(r) if r[1] and active(o, r[1]) then if r[2] == "Destroy" then strike(o, "Destroy", id) else apply(o, id, r[2], tab(r[3])) end end end
+		elseif name == "Base Multiplier" then
+			o.once = o.once or {}
+			if not o.once[id] then o.once[id] = true; o.v += lg10(a[1]) end
+		elseif name == "Rollback" then o.roll = math.max(o.roll, tonumber(a[1]) or 0)
+		elseif name == "Base Upgrade" then if a[3] == nil then o.v += lg10(a[1]) end
+		elseif name == "Duplicate Ore" then o.dup += math.log10(1 + (tonumber(a[5]) or 1))
+		elseif name == "Scale" then o.size *= tonumber(a[1]) or 1
+		elseif name == "Chance" then outcomes(o, id, a, true)
+		elseif name == "Random Application" then outcomes(o, id, a, false)
+		elseif name == "Placement Roll" then
+			local avg, n = 0, 0
+			for _, r in pairs(a) do
+				local m = 1
+				for _, v in pairs(tab(tab(r)[2])) do v = tab(v) if v[1] == "Multiply" or v[1] == "Empower" then m *= tonumber(tab(v[2])[1]) or 1 end end
+				avg += m
+				n += 1
+			end
+			if n > 0 and avg > 0 then o.v += math.log10(avg / n) end
+		elseif TIMED[name] or name == "Fire" or name == "Destroy" then put(o, name, id, a) end
+	end
+
+	F.mark = function(o, id, name, a) apply(o, id, name, a) end
+	-- an ore passes an upgrade zone at time t. True when the upgrade counted.
+	F.touch = function(o, id, zone, t)
+		if t > o.t then advance(o, t) end
+		if o.dead then return false end
+		local r = F.rules(id)
+		r = r[zone] or r[1]
+		if not r then return false end
+		if r.cash then if o.v >= r.high or o.v < r.low then return false end
+		else
+			local u = o.used[r.tag] or 0
+			if u >= r.limit then return false end
+			o.used[r.tag] = u + 1
+		end
+		local next = o.ramp.next
+		if next then
+			o.v += lg10(1 + (next.m - 1) * math.clamp((o.t - next.from) / next.dur, 0, 1))
+			o.ramp.next = nil
+		end
+		o.v = r.times and o.v + r.v or lgAdd(o.v, r.v)
+		for i = #o.boosts, 1, -1 do
+			local b = o.boosts[i]
+			if not b.only or (r.times and r.v > 0) then
+				b.i += 1
+				if b.i <= #b.list then o.v += b.list[b.i] end
+				if b.i > #b.list then
+					table.remove(o.boosts, i)
+					if b.kills then strike(o, "Noodle Bites", b.by) end
+				elseif b.i == #b.list and not b.kills then table.remove(o.boosts, i) end
+			end
+		end
+		if o.dead then return true end
+		o.n += 1
+		o.got[r.tag] = (o.got[r.tag] or 0) + 1
+		if o.roll > 0 then o.rolls += o.roll end
+		for _, e in ipairs(effectsOf(id, zone)) do
+			if not steady(e[1], e[2]) and not (F.kind(id).easy and F.kind(id).easy[e[1]]) then apply(o, id, e[1], e[2]) end
+			if o.dead then return true end
+		end
+		return true
+	end
+	-- an ore reaches a furnace at time t: log10 of what it sells for, copies and losses included; nil if it's dead
+	F.sell = function(o, id, t)
+		advance(o, t)
+		if o.dead then return nil end
+		for _, e in pairs(o.fx) do if e.kill then o.notes[#o.notes + 1] = { e.by, e.name, "being sold in time" } end end
+		for _, l in ipairs(o.late) do if not l.m then o.notes[#o.notes + 1] = { l.by, l.what, "being sold in time" } end end
+		local b = o.boosts
+		for _, x in ipairs(b) do if x.kills then o.notes[#o.notes + 1] = { x.by, "Noodle Bites", "being sold in time" } end end
+		local extra = 0
+		if id then
+			extra = (X.lg(map[id].Value) or 0) + math.log10(X.shiny(id)) + X.furnaceBuff + F.kind(id).bonus
+			for _, e in ipairs(effectsOf(id)) do if not steady(e[1], e[2]) then apply(o, id, e[1], e[2]) end end
+			if o.dead then return nil end
+		end
+		return o.v + o.live + o.dup + math.log10(1 + o.rolls) + extra
+	end
+	-- the most an item could add on its own, for trying the promising ones first
+	F.hope = function(id, laps)
+		local s = 0
+		for _, r in pairs(F.rules(id)) do if r.times then s += math.max(r.v, 0) * (r.cash and 5 or math.min(r.limit, laps)) else s += 0.01 end end
+		for _, e in ipairs(effectsOf(id)) do
+			local m = tonumber(e[2][1])
+			if e[1] == "Multiple Tag Reactions" or e[1] == "Multiple Effect Reactions" then for _, r in pairs(e[2]) do s += math.max(lg10(tab(r)[1]), 0) end
+			elseif m and m > 1 and m < 1e6 and not HARMS[e[1]] and not CURES[e[1]] then s += math.log10(m)
+			elseif m and m > 1 and m < 1e6 and (e[1] == "Overload" or e[1] == "Blood Consumption" or e[1] == "Hungry Pyre") then s += math.log10(m) end
+		end
+		return s
+	end
+	return F
+end
+
 ------------------------------------------------------------------------------------------------ base planner
 -- Designs a base. Everything it knows about where ores go comes from the game's own ore simulator
 -- (ReplicatedStorage.Libraries.OreSim: Lanes = every item's belts, upgrade zones, drop points and furnace mouths;
--- Layout = those on a base; Bake = one ore's path through it). A design is only offered once every dropper's ore
--- has been followed through it to the furnace.
---   What makes money (from the loop guide, InspectLibrary.Tags, OreSim.Values and the ore limit):
+-- Layout = those on a base; Bake = one ore's path through it), and what happens to their value from E.effects. A design
+-- is only offered once every dropper's ore has been followed through it, effects and all, to the furnace.
 --   * An upgrader works on an ore until its Tag has been used Limit times on that ore, whichever item carries the tag.
 --     So one copy in a loop does the work of Limit copies in a row, and a second item with the same tag adds nothing.
---   * Cash-limit upgraders (IsCashLimit, e.g. the Incubator) work any number of times, but only under a value. They come
+--   * Cash-limit upgraders (IsCashLimit, e.g. the Incubator) work any number of times between two ore values. They come
 --     first, in a loop of their own that a value filter ends; multipliers come after and take the ore past it.
 --   * The multiplier loop ends at a lap counter: state N lets an ore by N times and sends it out on pass N + 1.
 --   * Droppers pause while the base is full, so ores per second = the lower of what the droppers make and
 --     ore limit / seconds an ore spends on the base. A slow upgrader has to earn the time it costs.
---   So it maximises   min(droppers, limit / time) x value   over: which items, how many laps, which droppers.
+--   * Upgraders with effects go wherever in the line the engine says they pay most: before what boosts them, after what
+--     they react to, with a cure if they'd kill the ore.
+--   It maximises   min(droppers, limit / time) x value   over: which items, their order, how many laps, which droppers;
+--   then, among layouts that earn the same, takes the smallest.
 -- X: what it works with (E.builderInput). Values are log10 throughout, so size is no problem.
 E.planner = function(X)
 	local P, map = { left = {} }, X.map
@@ -3558,109 +4055,43 @@ E.planner = function(X)
 	Lanes[-1] = { 3, 1, 0, 0, 0, 1, 1, 1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, 0, 0 }              -- test drop point
 	Lanes[-2] = { 4, 0, 0, 0, 0, 6, 0.9, 6, 1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0 }              -- test furnace
 	local INF = math.huge
-	local function lgAdd(a, b)
-		if a < b then a, b = b, a end
-		if b == -INF or a - b > 15 then return a end
-		return a + math.log10(1 + 10 ^ (b - a))
-	end
+	local FX = E.effects(X)
+	local lgAdd = FX.lgAdd
+	P.effects = FX
 	local function tags(id) local t = map[id] and map[id].SpecialTags return type(t) == "table" and t or {} end
+	local function tagged(id, name) for _, e in ipairs(FX.effectsOf(id)) do if e[1] == name then return true end end return false end
 	local function cells(n) return math.max(math.floor(n / 3 + 0.5), 1) * 3 end
 	local function parity(n) return n % 6 / 2 end                        -- where an item this wide may be centred, mod 3
 	local function snapTo(v, n) local p = parity(n) return p + 3 * math.floor((v - p) / 3 + 0.5) end
-
-	-- effects the planner won't build with, and why. Others are used at their plain value (their extras are a bonus).
-	local BAD = { Fire = "burns ores", Overload = "destroys ores", Poison = "destroys ores", Weaken = "lowers value", ["Destroy Chance"] = "destroys ores",
-		["Tag Death Chance"] = "destroys ores", Sacrifice = "destroys ores", ["Marked for Death"] = "destroys ores", ["Hungry Pyre"] = "destroys ores",
-		["Cheaty Roulette"] = "a gamble", ["Life Link"] = "can destroy ores", Shadowflame = "burns ores", Freeze = "stops ores", Fright = "scatters ores",
-		["Blood Consumption"] = "feeds on ores", ["Skeletal Imbuement"] = "can destroy ores", Scale = "ores grow and jam", Compression = "changes ore size",
-		["Density Change"] = "changes ore weight", ["Mass Force"] = "throws ores", Tailwind = "throws ores", ["Set Item Directional Velocity"] = "throws ores",
-		["Add Item Directional Velocity"] = "throws ores", ["Random Conveyor Speed"] = "random speed", Gate = "holds ores", ["Ore Stopper"] = "holds ores",
-		Directional = "two-way belt", Turn = "a corner", Ramp = "a ramp", ["Axis of Time"] = "needs wind", Glitch = "teleports ores",
-		["Static Shock"] = "can destroy ores", ["Mysterious Collisions"] = "unpredictable", ["Ring of Swords"] = "unpredictable", Vehicle = "not a machine", Gift = "not a machine" }
-	local function bad(id)
-		for k in pairs(tags(id)) do
-			if BAD[k] then return BAD[k] end
-			if string.sub(k, 1, 5) == "Candy" then return "Halloween only" end
-		end
+	local function never(id)
 		if map[id].World ~= nil then return "event world only" end
-		local ch = tags(id).Chance
-		if type(ch) == "table" then for _, c in pairs(ch) do if type(c) == "table" and BAD[c[2]] then return BAD[c[2]] end end end
+		local k = FX.kind(id)
+		if k.never then return k.never end
+		if k.scale and k.scale > 1.6 then return "makes ores too big" end
 		return nil
 	end
 
-	-- what an ore is worth ---------------------------------------------------------------------------------------
-	local function part(it, key, n) local v = n ~= 1 and it[key .. n] or nil if v == nil then v = it[key] end return v end
-	local rulesOf = {}
-	local function rules(id)
-		local r = rulesOf[id]
-		if r then return r end
-		r = {}
-		rulesOf[id] = r
-		local it, shiny = map[id], X.shiny(id)
-		if it.Type ~= "Upgrader" then return r end
-		local bonus = 0
-		local ch = tags(id).Chance                              -- { chance, "Multiply", { x } }: counted at its average
-		if type(ch) == "table" then
-			local avg, known = 1, true
-			for _, c in pairs(ch) do
-				local x = type(c) == "table" and c[2] == "Multiply" and type(c[3]) == "table" and X.lg(c[3][1])
-				if x and tonumber(c[1]) and x < 15 then avg += c[1] * (10 ^ x - 1) else known = false end
-			end
-			if known and avg > 0 then bonus = math.log10(avg) end
-		end
-		for n = 1, 8 do
-			if n == 1 or it["Value" .. n] ~= nil or it["Tag" .. n] ~= nil or it["Limit" .. n] ~= nil then
-				local v = X.lg(part(it, "Value", n))
-				if v then
-					local cash = part(it, "IsCashLimit", n) and true or false
-					local limit = cash and lgAdd((X.lg(part(it, "Limit", n)) or -INF) + math.log10(shiny), X.cashAdd) or tonumber(part(it, "Limit", n)) or 1
-					local times = part(it, "Operator", n) ~= 2
-					r[n] = { tag = tostring(part(it, "Tag", n) or id), cash = cash, limit = limit, times = times,
-						v = (times and math.abs(v) < 1e-9 and 0 or v + math.log10(shiny)) + (times and bonus or 0) }
-				end
-			end
-		end
-		return r
-	end
-	-- one touch of upgrade zone n; ore = { v = log10 value, used = { tag -> times } }
-	local function touch(ore, id, n)
-		local r = rules(id)
-		r = r[n] or r[1]
-		if not r then return end
-		if r.cash then if ore.v >= r.limit then return end
-		else
-			local u = ore.used[r.tag] or 0
-			if u >= r.limit then return end
-			ore.used[r.tag] = u + 1
-		end
-		ore.v = r.times and ore.v + r.v or lgAdd(ore.v, r.v)
-	end
-	local function copies(id)                                  -- "Duplicate Ore" without conditions: extra ores per ore
-		local d = tags(id)["Duplicate Ore"]
-		if type(d) ~= "table" or d[1] ~= nil or d[2] ~= nil then return 0 end
-		return tonumber(d[5]) or 1
-	end
-	local function furnace(id) return (X.lg(map[id].Value) or 0) + math.log10(X.shiny(id)) + X.furnaceBuff end
-
 	-- following an ore -------------------------------------------------------------------------------------------
-	local function placed(list)
+	local function build(list)
 		local out = {}
 		for i, p in ipairs(list) do
 			local it = map[p.id]
-			out[i] = { Id = i, Item = tonumber(p.id), X = p.x, Z = p.z, R = p.r, State = p.state,
-				Y = p.y or it.Size.Y / 2, Info = p.info or it }
+			local state = p.state
+			if state == nil and it and tags(p.id).Directional ~= nil then state = true end
+			out[i] = { Id = i, Item = tonumber(p.id), X = p.x, Z = p.z, R = p.r, State = state, Y = p.y or it.Size.Y / 2, Info = p.info or it }
 		end
-		return out
-	end
-	local function build(list)
-		return Layout.Build(placed(list), Lanes, { Seed = 1, HalfX = X.plateX / 2, HalfZ = X.plateZ / 2, SpeedScale = X.speed, CashgradeSpeed = X.cashSpeed })
+		return Layout.Build(out, Lanes, { Seed = 1, HalfX = X.plateX / 2, HalfZ = X.plateZ / 2, SpeedScale = X.speed, CashgradeSpeed = X.cashSpeed })
 	end
 	local steps = 0
-	-- one ore from drop point `d` of item `who`: { sold = item, t = seconds, v, hits = { item -> n }, x, z }
+	-- one ore from drop point `d` of item `who`: { sold = item, t = seconds, ore, hits = { item -> n }, x, z }
 	local function follow(lay, list, who, d, size, v, n, patience)
 		local st = Bake.Start(lay, n or 1, who, d, 0, size, 1)
 		if not st then return { why = "no drop point" } end
-		local ore, res = { v = v or 0, used = {} }, { hits = {}, parts = {}, dup = 0 }
+		local ore = FX.new(v)
+		local res = { hits = {}, parts = {}, ore = ore }
+		if v and map[list[who].id] then                           -- what the dropper itself puts on its ores
+			for _, e in ipairs(FX.effectsOf(list[who].id)) do if e[1] == "Fire" or e[1] == "Empower" or e[1] == "Overload" or e[1] == "Poison" then FX.mark(ore, list[who].id, e[1], e[2]) end end
+		end
 		-- a value filter asks whether this ore goes out: the nearest filter is the one it's on
 		local function decide()
 			local on, near
@@ -3673,6 +4104,7 @@ E.planner = function(X)
 			local num, mode = string.match(tostring(on and on.State), "^(.-)~(%d)$")
 			local at = num and X.lg(X.read(num))
 			if not at then return false end
+			FX.advance(ore, math.max(st.T, ore.t))
 			if mode == "2" then return ore.v <= at end
 			return ore.v >= at
 		end
@@ -3685,15 +4117,25 @@ E.planner = function(X)
 					res.hits[e.Item] = (res.hits[e.Item] or 0) + 1
 					res.parts[e.Part] = true
 					local id = list[e.Item].id
-					if map[id] then
-						touch(ore, id, e.Part)
-						if res.hits[e.Item] == 1 then res.dup += math.log10(1 + copies(id)) end
+					if map[id] and v then
+						FX.touch(ore, id, e.Part, e.T)
+						if ore.dead then
+							res.why, res.by, res.x, res.z = "ores are destroyed (" .. ore.dead .. ")", ore.deadBy, st.X, st.Z
+							return res
+						end
 					end
 				elseif e.Kind == Bake.EVENT_PROCESS then
-					res.sold, res.t, res.v = e.Item, e.T, ore.v
+					res.sold, res.t = e.Item, e.T
 					return res
 				else
 					res.why, res.x, res.z = "ores fall off", st.X, st.Z
+					return res
+				end
+			end
+			if v and st.T > ore.t then
+				FX.advance(ore, st.T)
+				if ore.dead then
+					res.why, res.by, res.x, res.z = "ores are destroyed (" .. ore.dead .. ")", ore.deadBy, st.X, st.Z
 					return res
 				end
 			end
@@ -3714,28 +4156,28 @@ E.planner = function(X)
 		local known = {}
 		for _, e in ipairs(list) do if map[e.id] and map[e.id].Size and Lanes[tonumber(e.id) or 0] then known[#known + 1] = e end end
 		local L = build(known)
-		local total, time, rate, lost, seen = -INF, 0, 0, 0, 0
+		local total, time, rate, lost, seen, why = -INF, 0, 0, 0, 0, nil
 		for i, e in ipairs(known) do
 			local it = map[e.id]
 			local delay, v = tonumber(it.Delay), X.lg(it.Value)
 			if it.Type == "Dropper" and delay and delay > 0 and v then
-				local drops = dropsOf(e.id)
-				for _, d in ipairs(drops) do
+				for _, d in ipairs(dropsOf(e.id)) do
 					local r = follow(L, known, i, d, X.oreSize(e.id), v + math.log10(X.shiny(e.id)), i * 7 + d, 600)
 					seen += 1
 					local f = r.sold and known[r.sold].id
-					if f and map[f].Type == "Processor" then
+					local worth = f and map[f].Type == "Processor" and FX.sell(r.ore, f, r.t)
+					if worth then
 						rate += 1 / delay
 						time += r.t / delay
-						total = lgAdd(total, r.v + r.dup + furnace(f) - math.log10(delay))
-					else lost += 1 end
+						total = lgAdd(total, worth - math.log10(delay))
+					else lost += 1; why = why or r.why end
 				end
 			end
 		end
-		if rate == 0 then return { income = -INF, lost = lost, drops = seen } end
+		if rate == 0 then return { income = -INF, lost = lost, drops = seen, why = why } end
 		time /= rate
 		local flow = math.min(1, X.limit / (rate * time))
-		return { income = total + math.log10(flow), time = time, rate = rate * flow, lost = lost, drops = seen }
+		return { income = total + math.log10(flow), time = time, rate = rate * flow, lost = lost, drops = seen, why = why }
 	end
 	if X.judgeOnly then return P end
 
@@ -3759,7 +4201,7 @@ E.planner = function(X)
 				local a = c.HalfW * c.HalfL
 				if not area or a > area then best, area = c, a end
 			end
-			if best and best.LZ > 0.7 then out[#out + 1] = { r = r, cx = best.PartX } end
+			if best and best.LZ > 0.7 then out[#out + 1] = { r = r, cx = best.PartX, top = best.CY } end
 		end
 		return out
 	end
@@ -3768,34 +4210,52 @@ E.planner = function(X)
 		if r % 2 == 1 then return cells(s.Z), cells(s.X) end
 		return cells(s.X), cells(s.Z)
 	end
+	local function all(lay, list, sizes, goal, patience)
+		local res
+		for n, size in ipairs(sizes) do
+			res = follow(lay, list, 1, 1, size, nil, n, patience)
+			if res.sold ~= goal then return nil end
+		end
+		return res
+	end
 	local lineFit = {}
-	-- in the middle of a line: rotation, sideways offset, length, seconds, upgrade zones hit; false if ores don't get by
-	local function inLine(id)
-		local f = lineFit[id]
-		if f ~= nil then return f end
-		lineFit[id] = false
+	-- in the middle of a line: rotation, sideways offset, length, seconds, upgrade zones hit; false if ores don't get by.
+	-- `riser` is a piece that lifts ores first, for items whose belt is higher than the rest.
+	local function tryLine(id, riser)
 		if not Lanes[tonumber(id) or 0] or not map[id].Size then return false end
 		for _, t in ipairs(turns(id)) do
 			local w, d = dims(id, t.r)
 			local x0 = snapTo(-t.cx, w)
+			local lift = riser and riser.d or 0
 			for _, dx in ipairs({ 0, x0 > -t.cx and -3 or 3 }) do
 				local x = x0 + dx
-				local list = P.belt and probe(P.belt, { { id = id, x = x, z = d / 2, r = t.r, state = X.default(id) } }, d)
-					or { { id = "-1", x = 0, z = d / 4, y = 4, r = 0, info = TEST }, { id = id, x = x, z = d / 2, r = t.r },
+				local list, at
+				if P.belt then
+					local mid = { { id = id, x = x, z = lift + d / 2, r = t.r, state = X.default(id) } }
+					if riser then table.insert(mid, 1, { id = riser.id, x = riser.x, z = lift / 2, r = riser.r }) end
+					list, at = probe(P.belt, mid, lift + d), riser and 4 or 3
+				else
+					list = { { id = "-1", x = 0, z = d / 4, y = 4, r = 0, info = TEST }, { id = id, x = x, z = d / 2, r = t.r },
 						{ id = "-2", x = 0, z = d + 3, y = 0.45, r = 0, info = FURN } }
-				local lay, good, res = build(list), true, nil
-				for n, size in ipairs(X.sizes) do
-					res = follow(lay, list, 1, 1, size, 0, n, 60)
-					if res.sold ~= #list then good = false break end
+					at = 2
 				end
-				if good then
-					f = { id = id, r = t.r, x = x, w = w, d = d, t = math.max(res.t - (P.idle or 0), 0.05), parts = res.parts, hit = next(res.hits) ~= nil }
-					lineFit[id] = f
-					return f
+				local res = all(build(list), list, X.sizes, #list, 60)
+				if res then
+					return { id = id, r = t.r, x = x, w = w, d = d, t = math.max(res.t - (P.idle or 0) - (riser and riser.t or 0), 0.05), parts = res.parts, hit = (res.hits[at] or 0) > 0, hits = res.hits[at] or 0, high = riser and true or nil }
 				end
 			end
 		end
 		return false
+	end
+	local risers = {}
+	local function inLine(id)
+		local f = lineFit[id]
+		if f == nil then
+			f = tryLine(id)
+			if not f then for _, r in ipairs(risers) do f = tryLine(id, r) if f then break end end end
+			lineFit[id] = f
+		end
+		return f
 	end
 	local endFit = {}
 	-- at the end of a line (furnaces, senders)
@@ -3805,18 +4265,37 @@ E.planner = function(X)
 		endFit[id] = false
 		if not Lanes[tonumber(id) or 0] or not map[id].Size then return false end
 		local b = P.belt
+		-- every way round is tried; the one that takes ores soonest has its mouth facing the belt
+		local best
 		for r = 0, 3 do
 			local w, d = dims(id, r)
 			for _, dx in ipairs(w % 6 == 0 and { 0, 3, -3 } or { 1.5, -1.5 }) do
 				local list = { { id = "-1", x = 0, z = -4, y = 4, r = 0, info = TEST }, { id = b.id, x = b.x, z = -b.d / 2, r = b.r }, { id = id, x = dx, z = d / 2, r = r } }
-				local lay, good = build(list), true
-				for n, size in ipairs(X.sizes) do
-					if follow(lay, list, 1, 1, size, 0, n, 30).sold ~= 3 then good = false break end
-				end
-				if good then f = { id = id, r = r, x = dx, w = w, d = d, t = 0.5 } endFit[id] = f return f end
+				local res = all(build(list), list, X.sizes, 3, 30)
+				if res and (not best or res.t < best.t - 0.02 or (res.t < best.t + 0.02 and w * d < best.w * best.d)) then best = { id = id, r = r, x = dx, w = w, d = d, t = res.t } end
 			end
 		end
-		return false
+		if best then best.t = 0.5; endFit[id] = best end
+		return endFit[id]
+	end
+	-- Corners leave ores off to one side (teleporters put them back in the middle): does this still catch them?
+	local function wide(f, last)
+		if f.wide == nil then
+			f.wide = false
+			if not f.high and not f.lifts then
+				local good = true
+				for _, x in ipairs({ -2.3, 2.3, -1.2, 1.2 }) do
+					local list, b = nil, P.belt
+					if last then list = { { id = "-1", x = x, z = -4, y = 4, r = 0, info = TEST }, { id = b.id, x = b.x, z = -b.d / 2, r = b.r }, { id = f.id, x = f.x, z = f.d / 2, r = f.r } }
+					else list = probe(b, { { id = f.id, x = f.x, z = f.d / 2, r = f.r, state = X.default(f.id) } }, f.d); list[1].x = x end
+					local res = all(build(list), list, X.sizes, #list, 60)
+					-- and the upgrade still has to touch them
+					if not res or (f.hits and (res.hits[3] or 0) < f.hits) then good = false break end
+				end
+				f.wide = good
+			end
+		end
+		return f.wide
 	end
 	local sideFit = {}
 	-- a dropper beside a belt, on the +X side (side = 1) or the -X side
@@ -3830,18 +4309,15 @@ E.planner = function(X)
 		local n = math.ceil(24 / b.d)
 		for r = 0, 3 do
 			local w, d = dims(id, r)
-			local x = side * (3 + w / 2)
-			local list = { { id = id, x = x, z = snapTo(0, d), r = r } }
+			local list = { { id = id, x = side * (3 + w / 2), z = snapTo(0, d), r = r } }
 			for i = 1, n do list[#list + 1] = { id = b.id, x = b.x, z = -12 + (i - 0.5) * b.d, r = b.r } end
 			list[#list + 1] = { id = "-2", x = 0, z = -12 + n * b.d + 3, y = 0.45, r = 0, info = FURN }
 			local lay, good = build(list), true
 			for _, dn in ipairs(drops) do
-				for k = 1, 3 do
-					if follow(lay, list, 1, dn, X.oreSize(id), 0, k, 60).sold ~= #list then good = false break end
-				end
+				for k = 1, 3 do if follow(lay, list, 1, dn, X.oreSize(id), nil, k, 60).sold ~= #list then good = false break end end
 				if not good then break end
 			end
-			if good then f = { id = id, r = r, x = x, w = w, d = d, drops = drops } sideFit[key] = f return f end
+			if good then f = { id = id, r = r, x = side * (3 + w / 2), w = w, d = d, drops = drops } sideFit[key] = f return f end
 		end
 		return false
 	end
@@ -3876,12 +4352,11 @@ E.planner = function(X)
 		end)
 		for _, id in ipairs(belts) do
 			P.belt, P.idle = nil, 0
-			lineFit[id] = nil
-			local f = inLine(id)
+			local f = tryLine(id)
 			if f then
 				P.belt = f
 				local list = probe(f, {}, 0)
-				local r = follow(build(list), list, 1, 1, X.sizes[1], 0, 1, 60)
+				local r = follow(build(list), list, 1, 1, X.sizes[1], nil, 1, 60)
 				if r.sold then P.idle = r.t return true end
 			end
 		end
@@ -3890,71 +4365,140 @@ E.planner = function(X)
 	end
 	if not chooseBelt() then P.why = "no plain conveyor to build lines with (you need 8, or the money for them)" return P end
 
-	local ups, furn, drop, pairsOf, filters, laps, dups = {}, nil, {}, {}, {}, {}, {}
-	for id, it in pairs(map) do
-		X.breathe()
-		local n = available(id)
-		local t = tags(id)
-		if n >= 1 and not it.World and Lanes[tonumber(id) or 0] then
-			if t.Receiver then
-				local c = tostring(t.Receiver[1])
-				local f = inLine(id)
-				if f then
-					pairsOf[c] = pairsOf[c] or {}
-					if not pairsOf[c].recv or f.d < pairsOf[c].recv.d then pairsOf[c].recv = f end
-				end
-			elseif t.Sender then
-				local c = tostring(t.Sender[1])
-				local f = n >= 2 and atEnd(id)
-				if f then
-					pairsOf[c] = pairsOf[c] or {}
-					if not pairsOf[c].send or f.d < pairsOf[c].send.d then pairsOf[c].send = f end
-				end
-			elseif t["Ore Filter"] or t["Lap Counter"] then
-				local f = inLine(id)
-				if f then table.insert(t["Ore Filter"] and filters or laps, f) end
-			elseif it.Type == "Upgrader" or it.Type == "Processor" or it.Type == "Dropper" then
-				local why = bad(id)
-				if why then leave(id, why)
-				elseif it.Type == "Dropper" then
-					local a, delay = beside(id, 1), tonumber(it.Delay)
-					local b = a and beside(id, -1)
-					if a and b and delay and delay > 0 and X.lg(it.Value) then
-						drop[#drop + 1] = { id = id, a = a, b = b, n = n, rate = #a.drops / delay, v = X.lg(it.Value) + math.log10(X.shiny(id)), size = X.oreSize(id) }
-					else leave(id, "doesn't drop onto a straight belt") end
-				elseif it.Type == "Processor" then
-					local f = atEnd(id)
-					if f and X.lg(it.Value) then
-						local v = furnace(id)
-						if not furn or v > furn.v then
-							if furn then leave(furn.id, "a better furnace is used") end
-							furn = { id = id, f = f, v = v }
-						else leave(id, "a better furnace is used") end
-					else leave(id, "ores don't reach it from a straight belt") end
-				else
-					local f = inLine(id)
-					if not f or not f.hit then leave(id, "doesn't work in a straight line")
-					else
-						local u = { id = id, f = f, n = n, cost = X.owned(id) < 1 and buyable(id) or nil, rules = {} }
-						for p in pairs(f.parts) do u.rules[#u.rules + 1] = rules(id)[p] or rules(id)[1] end
-						local gain, cash, lower = 0, false, false
-						for _, r in ipairs(u.rules) do
-							if r.cash then cash = true elseif r.times then gain += r.v; lower = lower or r.v < 0 else gain += 1e-6 end
-						end
-						local c = copies(id)
-						if lower then leave(id, "lowers the value")
-						elseif c > 0 then u.dup = math.log10(1 + c); dups[#dups + 1] = u
-						elseif cash then u.cash = true; ups[#ups + 1] = u
-						elseif gain > 1e-9 then ups[#ups + 1] = u
-						else leave(id, "doesn't raise the value") end
+	local ids = {}
+	for id, it in pairs(map) do if available(id) >= 1 and not it.World and Lanes[tonumber(id) or 0] and it.Size then ids[#ids + 1] = id end end
+	table.sort(ids, function(a, b) return tonumber(a) < tonumber(b) end)
+
+	-- pieces that lift ores onto higher belts: slopes, ramps and launchers that work on the flat and send ores up
+	local function climbs(id)
+		if tagged(id, "Set Item Directional Velocity") or tagged(id, "Add Item Directional Velocity") or tagged(id, "Ramp") then return true end
+		local l = Lanes[tonumber(id)]
+		for i = 1, #l, 20 do if l[i] == 1 and math.abs(l[i + 15]) > 0.1 then return true end end
+		return false
+	end
+	do
+		local want = {}                                           -- the raised things you could use
+		for _, id in ipairs(ids) do
+			if map[id].Type == "Upgrader" and not never(id) and not tryLine(id) and #turns(id) > 0 then want[#want + 1] = id end
+			X.breathe()
+		end
+		if #want > 0 then
+			local best = {}
+			for _, id in ipairs(ids) do
+				if (map[id].Type == "Conveyor" or map[id].Type == "Upgrader") and not never(id) and climbs(id) then
+					-- a launcher can throw against its own belt, so every way round is tried
+					local ways, lengthwise = {}, {}
+					for _, t in ipairs(turns(id)) do ways[#ways + 1] = t; lengthwise[t.r] = true end
+					for q = 0, 3 do if not lengthwise[q] then ways[#ways + 1] = { r = q, cx = 0 } end end
+					for _, t in ipairs(ways) do
+						local w, d = dims(id, t.r)
+						local r = { id = id, r = t.r, x = snapTo(-t.cx, w), w = w, d = d, t = 0.8, lifts = true }
+						local n = 0
+						for i = 1, math.min(#want, 12) do X.breathe(); if tryLine(want[i], r) then n += 1 end end
+						if n > 0 then r.n = n; best[#best + 1] = r break end
 					end
+				end
+			end
+			table.sort(best, function(a, b) if a.n ~= b.n then return a.n > b.n end return a.d < b.d end)
+			for i = 1, math.min(#best, 2) do risers[i] = best[i] end
+			table.clear(lineFit)
+		end
+		P.riser = risers[1] and risers[1].id
+	end
+
+	-- corners: a plain 6 x 6 piece that turns the flow from +Z to +X (side 1) or -X (side -1)
+	-- Ores come in anywhere across the belt and at any speed, so a corner has to take them all.
+	local corner = {}
+	for _, id in ipairs(ids) do
+		if map[id].Type == "Conveyor" and cells(map[id].Size.X) == 6 and cells(map[id].Size.Z) == 6 and available(id) >= 2 and not tagged(id, "Receiver") then
+			X.breathe()
+			local b = P.belt
+			local quick = setmetatable({ Speed = math.max(tonumber(map[b.id].Speed) or 10, 20) }, { __index = map[b.id] })
+			for r = 0, 3 do for _, side in ipairs({ 1, -1 }) do
+				local took, good = 0, true
+				for _, info in ipairs({ map[b.id], quick }) do
+					for _, x in ipairs({ 0, -2, -1, 1, 2 }) do
+						if good then
+							-- up, round two corners, and back down
+							local list = { { id = "-1", x = x, z = -4, y = 4, r = 0, info = TEST }, { id = b.id, x = b.x, z = -b.d / 2, r = b.r, info = info },
+								{ id = id, x = 0, z = 3, r = r }, { id = id, x = 6 * side, z = 3, r = (r + side) % 4 },
+								{ id = b.id, x = 6 * side - b.x, z = -b.d / 2, r = (b.r + 2) % 4 }, { id = "-2", x = 6 * side, z = -b.d - 3, y = 0.45, r = 0, info = FURN } }
+							local res = all(build(list), list, X.sizes, #list, 30)
+							if res then took = math.max(took, res.t) else good = false end
+						end
+					end
+				end
+				if good and (not corner[side] or took < corner[side].t) then corner[side] = { id = id, r = r, t = took } end
+			end end
+		end
+	end
+	P.corners = (corner[1] and 1 or 0) + (corner[-1] and 1 or 0)
+
+	local ups, furns, drop, pairsOf, filters, laps, dups = {}, {}, {}, {}, {}, {}, {}
+	for _, id in ipairs(ids) do
+		X.breathe()
+		local it, n, t = map[id], available(id), tags(id)
+		if t.Receiver then
+			local c = tostring(t.Receiver[1])
+			local f = inLine(id)
+			if f and not f.high then
+				pairsOf[c] = pairsOf[c] or {}
+				if not pairsOf[c].recv or f.d < pairsOf[c].recv.d then pairsOf[c].recv = f end
+			end
+		elseif t.Sender then
+			local c = tostring(t.Sender[1])
+			local f = n >= 2 and atEnd(id)
+			if f then
+				pairsOf[c] = pairsOf[c] or {}
+				if not pairsOf[c].send or f.d < pairsOf[c].send.d then pairsOf[c].send = f end
+			end
+		elseif t["Ore Filter"] or t["Lap Counter"] then
+			local f = inLine(id)
+			if f and not f.high then table.insert(t["Ore Filter"] and filters or laps, f) end
+		elseif it.Type == "Upgrader" or it.Type == "Processor" or it.Type == "Dropper" then
+			local why = never(id)
+			if why then leave(id, why)
+			elseif it.Type == "Dropper" then
+				local a, delay = beside(id, 1), tonumber(it.Delay)
+				local b = a and beside(id, -1)
+				if a and b and delay and delay > 0 and X.lg(it.Value) then
+					drop[#drop + 1] = { id = id, a = a, b = b, n = n, rate = #a.drops / delay, v = X.lg(it.Value) + math.log10(X.shiny(id)), size = X.oreSize(id) }
+				else leave(id, "doesn't drop onto a belt beside it") end
+			elseif it.Type == "Processor" then
+				local f = atEnd(id)
+				if f and X.lg(it.Value) then
+					furns[#furns + 1] = { id = id, f = f, v = (X.lg(it.Value) or 0) + math.log10(X.shiny(id)) + X.furnaceBuff + FX.kind(id).bonus, order = FX.kind(id).order }
+				else leave(id, "ores don't reach it from a belt") end
+			else
+				local f = inLine(id)
+				if not f then leave(id, #turns(id) == 0 and "has no belt of its own" or "ores don't get past it in a line")
+				elseif not f.hit then leave(id, "ores miss its upgrade zone in a line")
+				else
+					local k = FX.kind(id)
+					local u = { id = id, f = f, n = n, rules = {}, order = k.order, harm = k.harm, cure = k.cure, d = f.d }
+					for p in pairs(f.parts) do u.rules[#u.rules + 1] = FX.rules(id)[p] or FX.rules(id)[1] end
+					u.zones = {}
+					for p in pairs(f.parts) do u.zones[#u.zones + 1] = p end
+					table.sort(u.zones)
+					u.per = math.max(math.floor(f.hits / #u.zones + 0.01), 1)      -- touches of each zone in one pass
+					local gain, lower = 0, false
+					for _, r in ipairs(u.rules) do
+						if r.cash then u.cash = true elseif r.times then gain += r.v; lower = lower or r.v < -1e-9 else gain += 1e-6; u.adds = true end
+					end
+					if k.copies then u.dup = math.log10(1 + k.copies); u.order = false; dups[#dups + 1] = u
+					elseif u.cash then ups[#ups + 1] = u
+					elseif lower and not u.order then leave(id, "lowers the value")
+					elseif gain > 1e-9 or u.order then u.order = u.order or lower; ups[#ups + 1] = u
+					else leave(id, "doesn't raise the value") end
 				end
 			end
 		end
 	end
-	if not furn then P.why = "no furnace that works at the end of a belt" return P end
+	if #furns == 0 then P.why = "no furnace that works at the end of a belt" return P end
 	if #drop == 0 then P.why = "no dropper that works beside a belt" return P end
 	table.sort(drop, function(a, b) if a.v ~= b.v then return a.v > b.v end return a.rate > b.rate end)
+	table.sort(furns, function(a, b) if a.v ~= b.v then return a.v > b.v end return tonumber(a.id) < tonumber(b.id) end)
+	local furn = furns[1]
 
 	local colours = {}
 	for c, p in pairs(pairsOf) do if p.recv and p.send then colours[#colours + 1] = { name = c, recv = p.recv, send = p.send } end end
@@ -3964,29 +4508,24 @@ E.planner = function(X)
 	P.colours, P.hasFilter, P.hasLap = #colours, filter ~= nil, lap ~= nil
 
 	-- the best item for each tag: a second one with the same tag does nothing
-	local cashUps, mults, taken = {}, {}, {}
-	local function worth(u)
-		local s = 0
-		for _, r in ipairs(u.rules) do if not r.cash then s += (r.times and r.v or 0.05) * math.min(r.limit, 20) end end
-		return s
-	end
+	local cashUps, mults, special, taken = {}, {}, {}, {}
+	for _, u in ipairs(ups) do u.hope = FX.hope(u.id, 20) end
 	table.sort(ups, function(a, b)
-		local x, y = worth(a), worth(b)
-		if x ~= y then return x > y end
+		if a.hope ~= b.hope then return a.hope > b.hope end
 		return tonumber(a.id) < tonumber(b.id)
 	end)
 	for _, u in ipairs(ups) do
+		u.free, u.most = {}, 1
+		for _, r in ipairs(u.rules) do if not r.cash then
+			if not taken[r.tag] then u.free[#u.free + 1] = r end
+			u.most = math.max(u.most, math.min(r.limit, 60))
+		end end
 		if u.cash then cashUps[#cashUps + 1] = u
+		elseif u.order then special[#special + 1] = u               -- placed later, by trying
+		elseif #u.free == 0 then leave(u.id, "same tag as a better one")
 		else
-			local free = {}
-			for _, r in ipairs(u.rules) do if not taken[r.tag] then free[#free + 1] = r end end
-			if #free == 0 then leave(u.id, "same tag as a better one")
-			else
-				for _, r in ipairs(free) do taken[r.tag] = true end
-				u.free, u.most = free, 1
-				for _, r in ipairs(free) do u.most = math.max(u.most, math.min(r.limit, 60)) end
-				mults[#mults + 1] = u
-			end
+			for _, r in ipairs(u.free) do taken[r.tag] = true end
+			mults[#mults + 1] = u
 		end
 	end
 	table.sort(cashUps, function(a, b)
@@ -4000,11 +4539,38 @@ E.planner = function(X)
 	local function gainOf(u, k)
 		if u.dup then return u.dup end
 		local g = 0
-		for _, r in ipairs(u.free or {}) do if r.times then g += r.v * math.min(r.limit, k) end end
+		for _, r in ipairs(u.free or {}) do if r.times then g += r.v * math.min(r.limit, k * (u.per or 1)) end end
 		return g
 	end
+	-- best droppers first, until the base would be full
+	local function crew(D, worth)
+		local made, total, used, room, busy = 0, -INF, {}, D.slots, 0
+		for _, d in ipairs(drop) do
+			if room <= 0 or busy >= X.limit * 0.999 then break end
+			local v, time = worth(d)
+			if v and v > -INF and v < INF then
+				local spare = (X.limit - busy) / (d.rate * time)
+				local n = math.min(d.n, room, math.ceil(spare))
+				if n > 0 then
+					local r = math.min(n, spare) * d.rate
+					used[#used + 1] = { d = d, n = n, t = time, v = v }
+					made += r
+					busy += r * time
+					room -= n
+					total = lgAdd(total, math.log10(r) + v)
+				end
+			end
+		end
+		return total, used, made, busy
+	end
+	local function cashTop(D)
+		local top = -INF
+		for _, u in ipairs(D.cash) do for _, r in ipairs(u.rules) do if r.cash then top = math.max(top, r.high) end end end
+		return top
+	end
 	-- D: { cash, loop, once, dups = lists of upgraders, laps, slots = room for droppers }
-	local function sum(D)
+	-- With nothing that depends on order, plain arithmetic does; otherwise the ore is played through, effects and all.
+	local function plainSum(D)
 		local t = 1.5 + 0.6                                          -- average feeder ride, furnace
 		for _, u in ipairs(D.once) do t += u.f.t * (u.row or 1) end
 		for _, u in ipairs(D.dups) do t += u.f.t end
@@ -4013,52 +4579,80 @@ E.planner = function(X)
 			for _, u in ipairs(D.loop) do lapT += u.f.t end
 			t += lapT * D.laps
 		end
-		local cashT, cashEnd = 0, nil
+		local cashT, top = 0, -INF
 		if #D.cash > 0 then
-			cashT = recvT + filter.t + sendT
-			for _, u in ipairs(D.cash) do
-				cashT += u.f.t
-				for _, r in ipairs(u.rules) do if r.cash then cashEnd = math.max(cashEnd or -INF, r.limit) end end
-			end
+			cashT, top = recvT + filter.t + sendT, cashTop(D)
+			for _, u in ipairs(D.cash) do cashT += u.f.t end
 		end
-		local function value(v)
-			local extra = 0
-			if cashEnd then
-				for _ = 1, 400 do
+		local dup = 0
+		for _, u in ipairs(D.dups) do dup += u.dup end
+		return crew(D, function(d)
+			local v, extra = d.v, 0
+			if #D.cash > 0 then
+				for n = 1, 400 do
+					local was = v
 					for _, u in ipairs(D.cash) do for _, r in ipairs(u.rules) do
-						if r.cash and v < r.limit then v = r.times and v + r.v or lgAdd(v, r.v) end
+						if r.cash and v < r.high and v >= r.low then v = r.times and v + r.v or lgAdd(v, r.v) end
 					end end
 					extra += cashT
-					if v >= cashEnd + EDGE then break end
+					if v >= top + EDGE then break end
+					if v <= was + 1e-9 or n == 400 then return nil end         -- never reaches the filter: it would go round for ever
 				end
 			end
 			for _, l in ipairs({ D.loop, D.once }) do for _, u in ipairs(l) do
 				local k = l == D.loop and D.laps or u.row or 1
-				for _, r in ipairs(u.free) do if not r.times then v = lgAdd(v, r.v + math.log10(math.max(math.min(r.limit, k), 1))) end end
+				for _, r in ipairs(u.free) do if not r.times then v = lgAdd(v, r.v + math.log10(math.max(math.min(r.limit, k * (u.per or 1)), 1))) end end
 				v += gainOf(u, k)
 			end end
-			return v + furn.v, extra
-		end
-		local dup = 0
-		for _, u in ipairs(D.dups) do dup += u.dup end
-		-- best droppers first, until the base would be full
-		local made, total, used, room, busy = 0, -INF, {}, D.slots, 0
-		for _, d in ipairs(drop) do
-			if room <= 0 or busy >= X.limit * 0.999 then break end
-			local v, extra = value(d.v)
-			local time = t + extra
-			local spare = (X.limit - busy) / (d.rate * time)
-			local n = math.min(d.n, room, math.ceil(spare))
-			if n > 0 then
-				local r = math.min(n, spare) * d.rate
-				used[#used + 1] = { d = d, n = n, t = time, v = v }
-				made += r
-				busy += r * time
-				room -= n
-				total = lgAdd(total, math.log10(r) + v)
+			return v + furn.v + dup, t + extra
+		end)
+	end
+	local played = 0
+	local function playSum(D)
+		local top = cashTop(D)
+		return crew(D, function(d)
+			played += 1
+			if played % 4 == 0 then X.breathe() end
+			local o, t = FX.new(d.v), 1.5
+			local function pass(list)
+				for _, u in ipairs(list) do
+					for _ = 1, u.row or 1 do
+						for n = 1, u.per do for z, zone in ipairs(u.zones) do FX.touch(o, u.id, zone, t + u.f.t * ((n - 1) * #u.zones + z) / (u.per * #u.zones + 1)) end end
+						t += u.f.t + (u.f.high and 0.3 or 0)
+						if o.dead then return false end
+					end
+				end
+				return true
 			end
-		end
-		return total + dup, used, made, busy
+			if #D.cash > 0 then
+				for n = 1, 400 do
+					local was = o.v
+					t += recvT
+					if not pass(D.cash) then return nil end
+					t += filter.t
+					FX.advance(o, t)
+					if o.dead then return nil end
+					if o.v >= top + EDGE then break end
+					if o.v <= was + 1e-9 or n == 400 then return nil end
+					t += sendT
+				end
+			end
+			if D.laps > 1 then
+				for _ = 1, D.laps do
+					t += recvT
+					if not pass(D.loop) then return nil end
+					t += lap.t + sendT
+				end
+			end
+			if not pass(D.once) or not pass(D.dups) then return nil end
+			t += 0.6
+			local v = FX.sell(o, furn.id, t)
+			return v, t
+		end)
+	end
+	local function sum(D)
+		if D.play or furn.order then return playSum(D) end
+		return plainSum(D)
 	end
 	local function cost(D, used)
 		local need, c = {}, -INF
@@ -4072,13 +4666,14 @@ E.planner = function(X)
 		end
 		return c
 	end
-	-- take out whatever the base earns more without, until nothing is left to gain (and it can be paid for)
+	local TINY = 0.0005                                         -- a tenth of a percent: not worth its space
+	-- take out whatever the base earns as much without, until nothing is left to gain (and it can be paid for)
 	local function improve(D)
-		local best, used, made, busy = sum(D)
+		local best, used = sum(D)
 		while true do
 			X.breathe()
 			local over = cost(D, used) > X.budget
-			local top, pick, from = over and -INF or best, nil, nil
+			local top, pick, from = over and -INF or best - TINY, nil, nil
 			for _, l in ipairs({ D.loop, D.once, D.cash, D.dups }) do
 				for i = #l, 1, -1 do
 					local u = l[i]
@@ -4095,16 +4690,17 @@ E.planner = function(X)
 				D.slots = math.max(D.slots - 2, 2)                     -- droppers are what costs too much
 			else table.remove(from, pick) end
 			if #D.loop == 0 then D.laps = 1 end
-			best, used, made, busy = sum(D)
+			best, used = sum(D)
 		end
-		return best, used, made, busy
+		return best, used
 	end
-	local best
+
 	local slots = math.max(math.floor((X.plateZ - 12) / 6) * 2, 2)
+	local ideas = {}
 	for _, useCash in ipairs(#cashUps > 0 and #colours >= 2 and filter and { false, true } or { false }) do
 		for _, k in ipairs({ 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 45, 60 }) do
 			local any = k == 1
-			for _, u in ipairs(mults) do if u.most >= k then any = true end end
+			for _, l in ipairs({ mults, special }) do for _, u in ipairs(l) do if u.most >= k then any = true end end end
 			if any and (k == 1 or (lap and #colours >= (useCash and 3 or 2))) then
 				local D = { laps = k, loop = {}, once = {}, cash = {}, dups = table.clone(dups), slots = slots }
 				for _, u in ipairs(mults) do
@@ -4114,188 +4710,516 @@ E.planner = function(X)
 				end
 				if useCash then for i = 1, math.min(#cashUps, 4) do table.insert(D.cash, cashUps[i]) end end
 				local s, used = improve(D)
-				if #used > 0 and s > -INF and (not best or s > best.s + 1e-9) and (not useCash or #D.cash > 0) then best = { s = s, D = D, used = used } end
+				if k > 1 and #D.loop == 0 and #special > 0 then D.laps = k end   -- a loop may still pay for the special ones
+				if #used > 0 and s > -INF and (not useCash or #D.cash > 0) then ideas[#ideas + 1] = { s = s, D = D, used = used } end
 			end
 		end
 	end
-	if not best then P.why = "nothing here earns anything yet" return P end
-	P.ideal = best.s
+	if #ideas == 0 then P.why = "nothing here earns anything yet" return P end
+	-- adders first, so everything after multiplies them; then wide ones together
+	local function tidy(list)
+		table.sort(list, function(a, b)
+			local x, y = a.adds and true or false, b.adds and true or false
+			if x ~= y then return x end
+			if (a.f.high and 1 or 0) ~= (b.f.high and 1 or 0) then return a.f.high == true end
+			if a.f.w ~= b.f.w then return a.f.w > b.f.w end
+			return tonumber(a.id) < tonumber(b.id)
+		end)
+	end
+	for _, I in ipairs(ideas) do tidy(I.D.loop); tidy(I.D.once) end
+	table.sort(ideas, function(a, b) return a.s > b.s end)
+
+	-- effects: try each item that depends on its place in different places, with a cure beside it when it would kill -----
+	local function spots(n, most)
+		local out, seen = {}, {}
+		for i = 0, most do
+			local p = math.floor(n * i / most + 0.5) + 1
+			if not seen[p] then seen[p] = true; out[#out + 1] = p end
+		end
+		return out
+	end
+	local function season(I)
+		local D = I.D
+		D.play = true
+		local best = playSum(D)
+		local budget = played + 2600
+		local cures = {}
+		for _, u in ipairs(special) do if u.cure then cures[#cures + 1] = u end end
+		local function lists() return D.laps > 1 and { D.loop, D.once } or { D.once } end
+		local inUse = {}
+		local function try(u, most)                                -- the best place for one item
+			local at, list, top
+			for _, l in ipairs(lists()) do for _, p in ipairs(spots(#l, most)) do
+				if played > budget then return top, list, at end
+				table.insert(l, p, u)
+				local s = playSum(D)
+				table.remove(l, p)
+				if s > -INF and (not top or s > top) then top, list, at = s, l, p end
+			end end
+			return top, list, at
+		end
+		local later = {}
+		for round = 1, 2 do
+			for _, u0 in ipairs(round == 1 and special or later) do
+				if played > budget then break end
+				if not inUse[u0.id] then
+					local u = table.clone(u0)
+					u.row = 1
+					local top, list, at = try(u, 9)
+					if top and top > best + TINY then
+						table.insert(list, at, u)
+						best, inUse[u.id] = top, true
+					elseif u.harm then
+						-- it kills the ore or costs more than it gives: with one of the cures, before or after it?
+						local gain, plan = best + TINY, nil
+						for _, c0 in ipairs(cures) do
+							if not inUse[c0.id] and c0.id ~= u.id and played < budget then
+								local c = table.clone(c0)
+								c.row = 1
+								for _, l in ipairs(lists()) do for _, p in ipairs(spots(#l, 4)) do
+									for _, gap in ipairs({ 0, 1, 2, 4, 8 }) do
+										if p + gap <= #l + 1 and played < budget then
+											for _, first in ipairs(gap == 0 and { true, false } or { false }) do
+												-- first: the cure goes in front (immunity, shield); otherwise `gap` items after
+												table.insert(l, p, first and c or u)
+												table.insert(l, p + 1 + gap, first and u or c)
+												local s = playSum(D)
+												table.remove(l, p + 1 + gap)
+												table.remove(l, p)
+												if s > gain then gain, plan = s, { l, p, gap, first, c } end
+											end
+										end
+									end
+								end end
+							end
+						end
+						if plan then
+							table.insert(plan[1], plan[2], plan[4] and plan[5] or u)
+							table.insert(plan[1], plan[2] + 1 + plan[3], plan[4] and u or plan[5])
+							best, inUse[u.id], inUse[plan[5].id] = gain, true, true
+						end
+					elseif round == 1 then later[#later + 1] = u0 end       -- maybe once the others are in
+				end
+			end
+		end
+		-- pairs that only pay together: one puts an effect on, the other answers to it (with a cure after, if it kills)
+		for _, a0 in ipairs(special) do
+			local gives
+			for _, b0 in ipairs(special) do
+				if a0 ~= b0 and not (inUse[a0.id] and inUse[b0.id]) and played < budget + 800 then
+					gives = gives or FX.gives(a0.id)
+					local match = false
+					for name in pairs(FX.wants(b0.id)) do if gives[name] then match = true end end
+					if match then
+						local a, b = table.clone(a0), table.clone(b0)
+						a.row, b.row = 1, 1
+						-- whichever is in already comes out while the two are tried together
+						local back = {}
+						for _, l in ipairs(lists()) do for i = #l, 1, -1 do if l[i].id == a.id or l[i].id == b.id then table.insert(back, 1, { l, i, table.remove(l, i) }) end end end
+						local gain, plan = best + TINY, nil
+						for _, l in ipairs(lists()) do for _, p in ipairs(spots(#l, 6)) do for _, gap in ipairs({ 0, 1, 3 }) do
+							if p + gap <= #l + 1 and played < budget + 1500 then
+								for _, first in ipairs({ a, b }) do
+									local second = first == a and b or a
+									table.insert(l, p, first)
+									table.insert(l, p + 1 + gap, second)
+									local s = playSum(D)
+									if s > gain then gain, plan = s, { l, p, gap, first, second } end
+									if a.harm and s == -INF then
+										for n = 1, math.min(#cures, 4) do
+											local c0 = cures[n]
+											if not inUse[c0.id] and c0.id ~= a.id and c0.id ~= b.id then
+												local c = table.clone(c0)
+												c.row = 1
+												table.insert(l, p + 2 + gap, c)
+												local s3 = playSum(D)
+												table.remove(l, p + 2 + gap)
+												if s3 > gain then gain, plan = s3, { l, p, gap, first, second, c } end
+											end
+										end
+									end
+									table.remove(l, p + 1 + gap)
+									table.remove(l, p)
+								end
+							end
+						end end end
+						if plan then
+							table.insert(plan[1], plan[2], plan[4])
+							table.insert(plan[1], plan[2] + 1 + plan[3], plan[5])
+							if plan[6] then table.insert(plan[1], plan[2] + 2 + plan[3], plan[6]); inUse[plan[6].id] = true end
+							best, inUse[a.id], inUse[b.id] = gain, true, true
+						else for _, x in ipairs(back) do table.insert(x[1], x[2], x[3]) end end
+					end
+				end
+			end
+		end
+		-- and once more round: does anything do better elsewhere, or not at all?
+		for _, l in ipairs(lists()) do
+			local i = 1
+			while i <= #l and played < budget + 600 do
+				local u = l[i]
+				if u.order then
+					table.remove(l, i)
+					local without = playSum(D)
+					local top, list, at = try(u, 7)
+					if without >= best - TINY and (not top or top <= without + TINY) then best, inUse[u.id] = without, nil
+					elseif top and top > best + TINY then table.insert(list, at, u); best = top; if list == l and at <= i then i += 1 end
+					else table.insert(l, i, u); i += 1 end
+				else i += 1 end
+			end
+		end
+		if D.laps > 1 and #D.loop == 0 then D.laps = 1 end
+		I.s, I.used = playSum(D)
+		-- the others may not be worth their time any more
+		for _, l in ipairs(lists()) do
+			for i = #l, 1, -1 do
+				local u = table.remove(l, i)
+				local s, used = playSum(D)
+				if #l > 0 and s >= I.s - TINY then I.s, I.used = s, used else table.insert(l, i, u) end
+				if played > budget + 1500 then break end
+			end
+		end
+	end
+	if #special > 0 then
+		local keep = {}
+		for i = 1, math.min(#ideas, 4) do season(ideas[i]); keep[i] = ideas[i] end
+		ideas = keep
+		table.sort(ideas, function(a, b) return a.s > b.s end)
+	else for _, I in ipairs(ideas) do if #I.D.loop == 0 then I.D.laps = 1 end end end
+	local best = ideas[1]
+	if #best.used == 0 or best.s == -INF then P.why = "nothing here earns anything yet" return P end
+	P.ideal, P.played = best.s, played
 
 	-- laying it out ------------------------------------------------------------------------------------------------
-	local maxLen, halfX, halfZ = math.floor(X.plateZ / 6) * 6, math.floor(X.plateX / 6) * 3, math.floor(X.plateZ / 6) * 3
-	local function lay(B)
-		local D = B.D
-		local strips, spare = {}, table.clone(colours)
-		local function strip() local s = { list = {}, z = 0, lo = -3, hi = 3 } strips[#strips + 1] = s return s end
-		local function put(s, f, state, role)
-			local e = { id = f.id, x = f.x, z = s.z + f.d / 2, r = f.r, state = state, role = role, w = f.w, d = f.d }
-			s.list[#s.list + 1] = e
-			s.z += f.d
-			s.lo, s.hi = math.min(s.lo, f.x - f.w / 2), math.max(s.hi, f.x + f.w / 2)
-			return e
-		end
-		local function colour() return table.remove(spare, 1) end
-		-- a run of items; when it's longer than the base it carries on in the next strip through a sender and receiver
-		local function run(s, list, tail)
-			for i, f in ipairs(list) do
-				local after = i == #list and math.max(tail, 6) or 6
-				if s.z + f.d + after > maxLen then
-					local c = colour()
-					if not c then return nil end
-					put(s, c.send, nil, "link")
-					s = strip()
-					put(s, c.recv, nil, "link")
-					if s.z + f.d + after > maxLen then return nil end
-				end
-				put(s, f, nil, "upgrade")
+	local fullLen, halfX, halfZ = math.floor(X.plateZ / 6) * 6, math.floor(X.plateX / 6) * 3, math.floor(X.plateZ / 6) * 3
+	local lift = risers[1]
+	-- A block is one run of items in lanes side by side: up, round two corners, down, round, up... `seq` is the run:
+	-- { f = fit, state, role, exit = colour whose sender stands beside it }.
+	local function lanesOf(seq, maxLen, colour, foldFirst)
+		local blocks, lanes = {}, nil
+		local function lane(from, way) lanes[#lanes + 1] = { from = from, way = way, z = from, list = {}, lo = -3, hi = 3 } return lanes[#lanes] end
+		local function block() lanes = {} blocks[#blocks + 1] = lanes return lane(0, 1) end
+		local l = block()
+		local off = false                                          -- past a corner: ores run off the middle
+		local function catches(e) return not off or wide(e.f, e.role == "furnace" or e.role == "loop" or e.role == "feed" or e.role == "link") end
+		local function room(d) return l.way == 1 and l.z + d <= maxLen or l.way == -1 and l.z - d >= 0 end
+		local function put(e)
+			local f = e.f
+			local at = (l.z - l.from) * l.way + f.d / 2
+			l.list[#l.list + 1] = { e = e, f = f, at = at }
+			l.z += f.d * l.way
+			local lo, hi = f.x - f.w / 2, f.x + f.w / 2
+			if e.exit then
+				local one = build({ { id = f.id, x = 0, z = 0, r = f.r } }).Items[1]
+				if not one.TeleX then return false end
+				local side = one.TeleX > 0 and 1 or -1
+				local s = e.exit.send
+				e.ex = f.x + side * (f.w / 2 + s.w / 2)
+				lo, hi = math.min(lo, e.ex - s.w / 2), math.max(hi, e.ex + s.w / 2)
 			end
-			return s
-		end
-		-- the sender an ore is thrown onto when it leaves a loop, beside the filter or lap counter
-		local function exit(s, e, c)
-			local one = build({ { id = e.id, x = 0, z = 0, r = e.r } }).Items[1]
-			if not c or not one.TeleX then return false end
-			local side = one.TeleX > 0 and 1 or -1
-			local x = e.x + side * (e.w / 2 + c.send.w / 2)
-			s.list[#s.list + 1] = { id = c.send.id, x = x, z = e.z + snapTo(0, c.send.d) - snapTo(0, e.d), r = c.send.r, role = "exit", w = c.send.w, d = c.send.d }
-			s.lo, s.hi = math.min(s.lo, x - c.send.w / 2), math.max(s.hi, x + c.send.w / 2)
+			if l.way == -1 then lo, hi = -hi, -lo end
+			l.lo, l.hi = math.min(l.lo, lo), math.max(l.hi, hi)
 			return true
 		end
-		local function fits(list)
-			local out = {}
-			for _, u in ipairs(list) do for _ = 1, u.row or 1 do out[#out + 1] = u.f end end
-			return out
+		for i, e in ipairs(seq) do
+			local after = i < #seq and 6 or 0
+			if not room(e.f.d + after) or not catches(e) then
+				local fold = catches(e) and corner[l.way] and #l.list > 0 and (l.way == 1 and l.z + 6 <= maxLen or l.way == -1 and l.z - 6 >= 0)
+				local c = not (fold and foldFirst) and colour() or nil
+				if fold and not c then
+					l = lane(l.z, -l.way)
+					off = true
+					if not catches(e) then return nil end
+				else
+					if not c or not room(c.send.d) or off and not wide(c.send, true) then return nil end
+					off = false
+					put({ f = c.send, role = "link" })
+					l = block()
+					put({ f = c.recv, role = "link" })
+				end
+				if not room(e.f.d + after) then return nil end
+			end
+			if not put(e) then return nil end
 		end
-		local function ordered(list)                              -- adders first, so everything after multiplies them
-			local out = table.clone(list)
-			local function adds(u) for _, r in ipairs(u.free or {}) do if not r.times then return true end end return false end
-			table.sort(out, function(a, b)
-				local x, y = adds(a), adds(b)
-				if x ~= y then return x end
-				if a.f.w ~= b.f.w then return a.f.w > b.f.w end        -- wide ones share a strip
-				return tonumber(a.id) < tonumber(b.id)
+		return blocks
+	end
+	-- a block's items around its own corner: { list, w, len }
+	local function settle(lanes)
+		local out, keep, axis, b = {}, {}, 0, P.belt                -- keep: room that has to stay free, so ores touch nothing beside them
+		local lo, hi, top, bottom = INF, -INF, -INF, INF
+		local function add(id, x, z, r, w, d, e)
+			if r % 2 ~= 0 and e and e.turned then w, d = d, w end
+			out[#out + 1] = { id = id, x = x, z = z, r = r % 4, w = w, d = d, state = e and e.state, role = e and e.role or "belt", drops = e and e.drops, size = e and e.size, v = e and e.v, rate = e and e.rate }
+			lo, hi, bottom, top = math.min(lo, x - w / 2), math.max(hi, x + w / 2), math.min(bottom, z - d / 2), math.max(top, z + d / 2)
+		end
+		for i, l in ipairs(lanes) do
+			if i > 1 then
+				local before = lanes[i - 1]
+				local gap = math.max(math.ceil((before.hi - l.lo) / 3 - 1e-6) * 3, 6)
+				while (gap - 6) % b.d ~= 0 do gap += 3 end
+				-- two corners and the belts between them
+				local c, way = corner[before.way], before.way
+				local zc = before.z + 3 * way
+				add(c.id, axis, zc, c.r + (way == -1 and 2 or 0), 6, 6, { role = "corner" })
+				for x = axis + 3 + b.d / 2, axis + gap - 3 - b.d / 2 + 0.01, b.d do add(b.id, x, zc - b.x, b.r + 1, b.d, b.w) end
+				axis += gap
+				add(c.id, axis, zc, c.r + 1, 6, 6, { role = "corner" })
+			end
+			for _, p in ipairs(l.list) do
+				local f, e = p.f, p.e
+				add(f.id, axis + f.x * l.way, l.from + p.at * l.way, f.r + (l.way == -1 and 2 or 0), f.w, f.d, e)
+				if f.w < 6 then keep[#keep + 1] = { x = axis, z = l.from + p.at * l.way, w = 6, d = f.d } end
+				if e.exit then
+					local s = e.exit.send
+					add(s.id, axis + e.ex * l.way, l.from + (p.at + snapTo(0, s.d) - snapTo(0, f.d)) * l.way, s.r, s.w, s.d, { role = "exit" })
+				end
+				for _, side in ipairs(e.beside or {}) do add(side.f.id, axis + side.f.x, l.from + side.z, side.f.r, side.f.w, side.f.d, side) end
+			end
+		end
+		return { list = out, keep = keep, lo = math.floor(lo / 3 + 1e-6) * 3, hi = math.ceil(hi / 3 - 1e-6) * 3, bottom = math.floor(bottom / 3 + 1e-6) * 3, len = math.ceil((top - math.floor(bottom / 3 + 1e-6) * 3) / 3 - 1e-6) * 3 }
+	end
+	-- Fits the blocks into each other: every block is the cells its items cover, turned any way, put wherever the
+	-- rectangle round everything grows least.
+	local function pack(blocks)
+		local maxX, maxZ = halfX * 2 / 3, halfZ * 2 / 3
+		local function turned(k, q)
+			local list, lx, lz, hx, hz = {}, INF, INF, -INF, -INF
+			for _, e in ipairs(k.list) do
+				local x, z, w, d = e.x, e.z, e.w, e.d
+				for _ = 1, q do x, z, w, d = z, -x, d, w end
+				local c = table.clone(e)
+				c.x, c.z, c.w, c.d, c.r = x, z, w, d, (e.r + q) % 4
+				list[#list + 1] = c
+				lx, lz, hx, hz = math.min(lx, x - w / 2), math.min(lz, z - d / 2), math.max(hx, x + w / 2), math.max(hz, z + d / 2)
+			end
+			for _, e in ipairs(k.keep) do
+				local x, z, w, d = e.x, e.z, e.w, e.d
+				for _ = 1, q do x, z, w, d = z, -x, d, w end
+				lx, lz, hx, hz = math.min(lx, x - w / 2), math.min(lz, z - d / 2), math.max(hx, x + w / 2), math.max(hz, z + d / 2)
+			end
+			local cover, spots = {}, {}
+			for _, c in ipairs(list) do
+				c.x -= lx
+				c.z -= lz
+				spots[#spots + 1] = c
+			end
+			for _, e in ipairs(k.keep) do
+				local x, z, w, d = e.x, e.z, e.w, e.d
+				for _ = 1, q do x, z, w, d = z, -x, d, w end
+				spots[#spots + 1] = { x = x - lx, z = z - lz, w = w, d = d }
+			end
+			for _, c in ipairs(spots) do
+				for i = math.floor((c.x - c.w / 2) / 3 + 0.01), math.ceil((c.x + c.w / 2) / 3 - 0.01) - 1 do
+					for j = math.floor((c.z - c.d / 2) / 3 + 0.01), math.ceil((c.z + c.d / 2) / 3 - 0.01) - 1 do cover[i * 64 + j] = true end
+				end
+			end
+			local at = {}
+			for key in pairs(cover) do at[#at + 1] = key end
+			-- edges first: that's where two pieces clash
+			local W, D = math.ceil((hx - lx) / 3 - 0.01), math.ceil((hz - lz) / 3 - 0.01)
+			table.sort(at, function(a, b)
+				local ea = math.min(a // 64, W - 1 - a // 64, a % 64, D - 1 - a % 64)
+				local eb = math.min(b // 64, W - 1 - b // 64, b % 64, D - 1 - b % 64)
+				if ea ~= eb then return ea < eb end
+				return a < b
 			end)
+			return { list = list, at = at, W = W, D = D }
+		end
+		local order = table.clone(blocks)
+		table.sort(order, function(a, b) return (a.hi - a.lo) * a.len > (b.hi - b.lo) * b.len end)
+		local taken, boxW, boxD, out = {}, 0, 0, {}
+		for n, k in ipairs(order) do
+			local best, bx, bz, score
+			for q = 0, n == 1 and 1 or 3 do
+				local t = turned(k, q)
+				if t.W <= maxX and t.D <= maxZ then
+					local lastX = n == 1 and 0 or math.min(maxX - t.W, boxW)
+					local lastZ = n == 1 and 0 or math.min(maxZ - t.D, boxD)
+					for x = 0, lastX do
+						X.breathe()
+						for z = 0, lastZ do
+							local w, d = math.max(boxW, x + t.W), math.max(boxD, z + t.D)
+							local s = w * d + math.abs(w - d) * 0.05 + (x + z) * 0.001
+							if not score or s < score then
+								local clear = true
+								local off = x * 64 + z
+								for _, c in ipairs(t.at) do if taken[c + off] then clear = false break end end
+								if clear then best, bx, bz, score = t, x, z, s end
+							end
+						end
+					end
+				end
+			end
+			if not best then return nil end
+			for _, c in ipairs(best.at) do taken[c + bx * 64 + bz] = true end
+			for _, e in ipairs(best.list) do e.x += bx * 3; e.z += bz * 3; out[#out + 1] = e end
+			boxW, boxD = math.max(boxW, bx + best.W), math.max(boxD, bz + best.D)
+		end
+		local ox, oz = math.max(-math.floor(boxW / 2) * 3, -halfX), math.max(-math.floor(boxD / 2) * 3, -halfZ)
+		for _, e in ipairs(out) do e.x += ox; e.z += oz end
+		return out, boxW * boxD * 9
+	end
+	local function lay(B, maxLen, foldFirst, tight)
+		local D = B.D
+		local spare, blocks = table.clone(colours), {}
+		local function colour() return table.remove(spare, 1) end
+		-- links may only use colours the loops themselves don't need
+		local needed = (#D.cash > 0 and 1 or 0) + (D.laps > 1 and 1 or 0) + ((#D.cash > 0 or D.laps > 1) and 1 or 0)
+		local function linkColour() if #spare > needed then return colour() end return nil end
+		local function fits(from, out)                             -- with a riser wherever the line has to climb
+			local high, list = false, from
+			if foldFirst then                                        -- narrow ones before the first corner
+				list = {}
+				for _, u in ipairs(from) do if not u.order and not wide(u.f) then list[#list + 1] = u end end
+				for _, u in ipairs(from) do if u.order or wide(u.f) then list[#list + 1] = u end end
+			end
+			for _, u in ipairs(list) do for _ = 1, u.row or 1 do
+				if u.f.high and not high then out[#out + 1] = { f = lift, role = "riser" } end
+				high = u.f.high or false
+				out[#out + 1] = { f = u.f, role = "upgrade" }
+			end end
 			return out
 		end
-
+		local function run(seq)
+			local made = lanesOf(seq, maxLen, linkColour, foldFirst)
+			if not made then return false end
+			for _, l in ipairs(made) do blocks[#blocks + 1] = settle(l) end
+			return true
+		end
 		-- feeder: a belt with droppers down both sides
-		local s = strip()
-		local sides = { [1] = 0, [-1] = 0 }
+		local sides, stand = { [1] = 0, [-1] = 0 }, {}
 		for _, u in ipairs(B.used) do
 			for _ = 1, u.n do
 				local side = sides[1] <= sides[-1] and 1 or -1
 				local f = side == 1 and u.d.a or u.d.b
 				if sides[side] + f.d > maxLen - 12 then break end
-				s.list[#s.list + 1] = { id = f.id, x = f.x, z = sides[side] + f.d / 2, r = f.r, role = "dropper", w = f.w, d = f.d,
-					drops = f.drops, size = u.d.size, v = u.d.v, rate = u.d.rate }
+				stand[#stand + 1] = { f = f, z = sides[side] + f.d / 2, role = "dropper", drops = f.drops, size = u.d.size, v = u.d.v, rate = u.d.rate }
 				sides[side] += f.d
-				s.lo, s.hi = math.min(s.lo, f.x - f.w / 2), math.max(s.hi, f.x + f.w / 2)
 			end
 		end
-		while s.z < math.max(sides[1], sides[-1]) do put(s, P.belt, nil, "belt") end
-
+		local seq = {}
+		local length = 0
+		while length < math.max(sides[1], sides[-1]) do seq[#seq + 1] = { f = P.belt, role = "belt" } length += P.belt.d end
+		if #seq == 0 then return nil end
+		local feeder = { seq = seq, stand = stand }
 		local into
+		local function close(c)                                     -- the droppers' belt ends: hang the droppers on it
+			if c then seq[#seq + 1] = { f = c.send, role = "feed" } end
+			local made = lanesOf(feeder.seq, INF, linkColour)
+			local l = made and made[1][1]
+			if not l then return false end
+			l.list[1].e = { f = l.list[1].e.f, role = "belt", beside = stand }
+			blocks[#blocks + 1] = settle(made[1])
+			return true
+		end
 		if #D.cash > 0 then
 			local a = colour()
-			if not a then return nil end
-			put(s, a.send, nil, "feed")
-			s = strip()
-			put(s, a.recv, nil, "loop")
-			s = run(s, fits(D.cash), filter.d + a.send.d)
-			if not s then return nil end
-			local top = -INF
-			for _, u in ipairs(D.cash) do for _, r in ipairs(u.rules) do if r.cash then top = math.max(top, r.limit) end end end
-			local e = put(s, filter, X.number(top + EDGE) .. "~1", "filter")
-			put(s, a.send, nil, "loop")
+			needed -= 1
+			if not a or not close(a) then return nil end
+			seq = fits(D.cash, { { f = a.recv, role = "loop" } })
 			into = colour()
-			if not exit(s, e, into) then return nil end
+			needed -= 1
+			if not into then return nil end
+			seq[#seq + 1] = { f = filter, role = "filter", state = X.number(cashTop(D) + EDGE) .. "~1", exit = into }
+			seq[#seq + 1] = { f = a.send, role = "loop" }
+			if not run(seq) then return nil end
 		end
-		if D.laps > 1 and #D.loop > 0 then
+		if D.laps > 1 then
 			local a = into or colour()
-			if not a then return nil end
-			if not into then put(s, a.send, nil, "feed") end
-			s = strip()
-			put(s, a.recv, nil, "loop")
-			s = run(s, fits(ordered(D.loop)), lap.d + a.send.d)
-			if not s then return nil end
-			local e = put(s, lap, D.laps - 1, "laps")
-			put(s, a.send, nil, "loop")
+			if not into then needed -= 1 end
+			if not a or (not into and not close(a)) then return nil end
+			seq = fits(D.loop, { { f = a.recv, role = "loop" } })
 			into = colour()
-			if not exit(s, e, into) then return nil end
+			needed -= 1
+			if not into then return nil end
+			seq[#seq + 1] = { f = lap, role = "laps", state = D.laps - 1, exit = into }
+			seq[#seq + 1] = { f = a.send, role = "loop" }
+			if not run(seq) then return nil end
 		end
-		if into then s = strip(); put(s, into.recv, nil, "exit") end
-		local last = fits(ordered(D.once))
-		for _, u in ipairs(D.dups) do last[#last + 1] = u.f end
-		s = run(s, last, furn.f.d)
-		if not s then return nil end
-		if s.z + furn.f.d > maxLen then
-			local c = colour()
-			if not c then return nil end
-			-- the belt before it makes room for the sender
-			if s.z + c.send.d > maxLen then return nil end
-			put(s, c.send, nil, "link")
-			s = strip()
-			put(s, c.recv, nil, "link")
+		if into then seq = { { f = into.recv, role = "exit" } } end
+		fits(D.once, seq)
+		for _, u in ipairs(D.dups) do seq[#seq + 1] = { f = u.f, role = "upgrade" } end
+		seq[#seq + 1] = { f = furn.f, role = "furnace" }
+		if into then if not run(seq) then return nil end
+		else
+			-- no loop at all: one line from the droppers to the furnace
+			local made = lanesOf(seq, math.max(maxLen, length + 12), linkColour, foldFirst)
+			if not made or made[1][1].z < length and #made[1] == 1 then return nil end
+			made[1][1].list[1].e = { f = made[1][1].list[1].e.f, role = "belt", beside = stand }
+			for _, s in ipairs(stand) do made[1][1].lo = math.min(made[1][1].lo, s.f.x - s.f.w / 2) made[1][1].hi = math.max(made[1][1].hi, s.f.x + s.f.w / 2) end
+			for _, l in ipairs(made) do blocks[#blocks + 1] = settle(l) end
 		end
-		put(s, furn.f, nil, "furnace")
 
-		-- strips into columns, longest first, side by side
-		for _, st in ipairs(strips) do
-			st.len = 0
-			for _, e in ipairs(st.list) do st.len = math.max(st.len, e.z + e.d / 2) end
-			st.len = math.ceil(st.len / 3 - 1e-6) * 3
-			st.lo, st.hi = math.floor(st.lo / 3 + 1e-6) * 3, math.ceil(st.hi / 3 - 1e-6) * 3
-		end
-		table.sort(strips, function(a, b) return a.len > b.len end)
-		local cols = {}
-		for _, st in ipairs(strips) do
-			local col
-			for _, c in ipairs(cols) do if c.z + st.len <= maxLen and st.lo >= c.lo and st.hi <= c.hi then col = c break end end
-			if not col then col = { z = 0, lo = st.lo, hi = st.hi, list = {} } cols[#cols + 1] = col end
-			col.list[#col.list + 1] = { st, col.z }
-			col.z += st.len
+		if tight then return pack(blocks) end
+		-- blocks into columns, longest first, side by side; short ones fill the gaps
+		table.sort(blocks, function(a, b) if a.len ~= b.len then return a.len > b.len end return a.hi - a.lo > b.hi - b.lo end)
+		local cols, tall = {}, 0
+		for _, k in ipairs(blocks) do tall = math.max(tall, k.len) end
+		if tall > fullLen then return nil end
+		for _, k in ipairs(blocks) do
+			local w, col = k.hi - k.lo, nil
+			for _, c in ipairs(cols) do if c.z + k.len <= tall and w <= c.w and (not col or c.w < col.w) then col = c end end
+			if not col then col = { z = 0, w = w, list = {} } cols[#cols + 1] = col end
+			col.list[#col.list + 1] = { k, col.z }
+			col.z += k.len
 		end
 		local width = 0
-		for _, c in ipairs(cols) do width += c.hi - c.lo end
-		if width > halfX * 2 then return nil, "too wide" end
-		local out, at = {}, -math.floor(width / 6) * 3
+		for _, c in ipairs(cols) do width += c.w end
+		if width > halfX * 2 then return nil end
+		local out, at, low = {}, -math.floor(width / 6) * 3, -math.floor(tall / 6) * 3
+		if low - 1e-6 < -halfZ then low = -halfZ end
 		for _, c in ipairs(cols) do
-			local axis = at - c.lo
 			for _, pair in ipairs(c.list) do
-				for _, e in ipairs(pair[1].list) do
-					e.x += axis
-					e.z += pair[2] - halfZ
+				local k = pair[1]
+				for _, e in ipairs(k.list) do
+					e.x += at - k.lo
+					e.z += low + pair[2] - k.bottom
 					out[#out + 1] = e
 				end
 			end
-			at += c.hi - c.lo
+			at += c.w
 		end
-		return out
+		return out, width * tall
 	end
 
-	-- proof: every dropper's ore has to come out of the furnace
-	local function prove(list)
+	-- proof: every dropper's ore has to come out of the furnace, alive
+	local function prove(list, light)
 		local L = build(list)
-		local n, total, time, rate, low, high = 0, -INF, 0, 0, INF, -INF
+		local n, total, time, rate, low, high, notes = 0, -INF, 0, 0, INF, -INF, {}
+		local tested = {}
 		for i, e in ipairs(list) do
 			if e.role == "dropper" then
 				for _, d in ipairs(e.drops) do
-					local r = follow(L, list, i, d, e.size, e.v, i * 7 + d)
-					if not r.sold then return nil, r end
-					if list[r.sold].role ~= "furnace" then r.why = "ores end up in the wrong place" return nil, r end
+					-- the same dropper further along the same belt does the same thing: the first two of a kind tell
+					local key = e.id .. ":" .. d .. ":" .. e.r
+					local t = tested[key]
+					if not light or not t or t.n < 2 then
+						local r = follow(L, list, i, d, e.size, e.v, i * 7 + d)
+						if not r.sold then return nil, r end
+						if list[r.sold].role ~= "furnace" then r.why = "ores end up in the wrong place" return nil, r end
+						local worth = FX.sell(r.ore, furn.id, r.t)
+						if not worth then r.why, r.by = "ores are destroyed (" .. tostring(r.ore.dead) .. ")", r.ore.deadBy return nil, r end
+						if r.ore.size > 1.01 then                              -- grown ores have to get round as well
+							local big = follow(L, list, i, d, e.size * r.ore.size, nil, i * 7 + d)
+							if not big.sold then big.why = "ores grow too big and get stuck" return nil, big end
+						end
+						for _, note in ipairs(r.ore.notes) do notes[note[1] .. "|" .. note[2] .. "|" .. tostring(note[3])] = note end
+						t = { n = (t and t.n or 0) + 1, v = worth, t = r.t }
+						tested[key] = t
+					end
 					local per = e.rate / #e.drops
 					n += 1
 					rate += per
-					time += r.t * per
-					low, high = math.min(low, r.v), math.max(high, r.v)
-					total = lgAdd(total, math.log10(per) + r.v + r.dup + furn.v)
+					time += t.t * per
+					low, high = math.min(low, t.v), math.max(high, t.v)
+					total = lgAdd(total, math.log10(per) + t.v)
 				end
 			end
 		end
 		if n == 0 then return nil, { why = "no dropper fits" } end
 		time /= rate
 		local flow = math.min(1, X.limit / (rate * time))
-		return { income = total + math.log10(flow), time = time, rate = rate * flow, ores = math.min(rate * time, X.limit), drops = n, low = low + furn.v, high = high + furn.v }
+		return { income = total + math.log10(flow), time = time, rate = rate * flow, ores = math.min(rate * time, X.limit), drops = n, low = low, high = high, notes = notes }
 	end
 	local function overlap(list)
 		for i = 1, #list do for j = i + 1, #list do
@@ -4304,82 +5228,131 @@ E.planner = function(X)
 		end end
 		return nil
 	end
-	local function attempt(B)
-		local list = lay(B)
+	local function one(B, maxLen, light, foldFirst, tight)
+		X.breathe()
+		local list, area = lay(B, maxLen or fullLen, foldFirst, tight)
 		if not list then return nil, nil, "it doesn't fit" end
 		local a, b = overlap(list)
 		if a then return nil, a.role == "upgrade" and a.id or b.role == "upgrade" and b.id or nil, ("items %s and %s overlap"):format(a.id, b.id) end
-		local res, r = prove(list)
-		if res then return list, res end
-		-- blame the upgrader the ore stopped nearest to
+		local res, r = prove(list, light)
+		if res then res.area = area return list, res end
+		if r.by then return nil, r.by, r.why end
+		-- blame whatever the ore stopped nearest to
 		local near
-		for _, e in ipairs(list) do if e.role == "upgrade" and r.x then
-			local dist = math.abs(e.x - r.x) + math.abs(e.z - r.z)
-			if not near or dist < near[2] then near = { e.id, dist } end
+		for _, e in ipairs(list) do if (e.role == "upgrade" or e.role == "corner") and r.x then
+			local dist = math.max(math.abs(e.x - r.x) - e.w / 2, 0) + math.max(math.abs(e.z - r.z) - e.d / 2, 0)
+			if not near or dist < near[2] then near = { e.role == "corner" and "corner" or e.id, dist } end
 		end end
 		return nil, near and near[1], r.why
 	end
-	local cut = {}                                              -- taken out for room, not for fault
-	for try = 1, 80 do
-		X.breathe()
+	-- links between strips through teleporters, or lanes folded round corners: whichever earns more, then is smaller
+	local function attempt(B, maxLen, light, tight)
+		local l1, r1, w1 = one(B, maxLen, light, false, tight)
+		if not l1 and not tight and w1 == "it doesn't fit" then l1, r1, w1 = one(B, maxLen, light, false, true) end
+		if not corner[1] then return l1, r1, w1 end
+		local l2, r2, w2 = one(B, maxLen, light, true, tight)
+		if l1 and l2 then
+			if r2.income > r1.income + 2 * TINY or (r2.income > r1.income - 2 * TINY and r2.area < r1.area) then return l2, r2 end
+			return l1, r1
+		end
+		if l2 then return l2, r2 end
+		if not l1 and r1 == "corner" and r2 ~= "corner" then return l2, r2, w2 end
+		return l1, r1, w1
+	end
+	local function affordable(D, used) local c = cost(D, used) return c == -INF or c <= X.budget + 1e-9 end
+	local function finish(try)
 		local D = best.D
-		local list, blame, why = attempt(best)
+		-- other lap counts, proven the same way: an upgrade zone can touch an ore more than once a pass
+		if D.laps > 1 then
+			local won, kept = D.laps, D.laps
+			for _, k in ipairs({ kept - 4, kept - 3, kept - 2, kept - 1, kept + 1, kept + 2, kept + 3, kept + 5 }) do
+				if k >= 2 then
+					D.laps = k
+					local _, used = sum(D)
+					local l2, r2 = attempt({ D = D, used = used }, nil, true)
+					if l2 and affordable(D, used) and r2.income > P.result.income + TINY then P.list, P.result, won, best.used = l2, r2, k, used end
+				end
+			end
+			D.laps = won
+		end
+		-- the same base with shorter lanes: the smallest that earns the same wins
+		-- (or very nearly the same: X.trade is how much income, in log10, space may cost)
+		local all, top = { { P.list, P.result } }, P.result.income
+		for len = fullLen, 30, -3 do
+			local l2, r2 = attempt(best, len, true, true)
+			if l2 then all[#all + 1] = { l2, r2 }; top = math.max(top, r2.income) end
+		end
+		local pick
+		for _, a in ipairs(all) do
+			if a[2].income >= top - math.max(X.trade or 0, 2 * TINY) and (not pick or a[2].area < pick[2].area - 1 or a[2].area < pick[2].area + 1 and a[2].income > pick[2].income) then pick = a end
+		end
+		P.list, P.result = pick[1], pick[2]
+		-- every single dropper once, for the final word
+		local full, r = prove(P.list)
+		if not full then return false, r end
+		full.area = P.result.area
+		P.result, P.tries, P.design, P.furnace = full, try, D, furn.id
+		local inIt, filled = {}, 0
+		for _, e in ipairs(P.list) do inIt[e.id] = true; filled += e.w * e.d end
+		P.result.filled, P.result.share = filled / full.area, full.area / (X.plateX * X.plateZ)
+		for _, u in ipairs(ups) do if not inIt[u.id] then
+			leave(u.id, u.harm and "costs more than it gives, even with a cure" or u.order and "its effect doesn't pay here" or u.cash and "another cash-limit upgrader does it faster" or "no room, or not worth its time")
+		end end
+		for _, u in ipairs(furns) do if u.id ~= furn.id then leave(u.id, "a better furnace is used") end end
+		for _, u in ipairs(dups) do if not inIt[u.id] then leave(u.id, "no room left for it") end end
+		return true
+	end
+	local cut = {}                                              -- taken out for room, not for fault
+	for try = 1, 90 do
+		local D = best.D
+		local list, blame, why = attempt(best, nil, true)
 		if list then
-			local res = blame
-			P.list, P.result, P.design, P.furnace, P.tries = list, res, D, furn.id, try
+			P.list, P.result = list, blame
 			-- whatever was taken out only for room gets another go, best first: the gaps may have the space now
 			table.sort(cut, function(x, y) return x.g > y.g end)
 			for i = 1, math.min(#cut, 30) do
-				X.breathe()
 				local c = cut[i]
 				local to = c.from == "loop" and (D.laps > 1 and D.loop or D.once) or D[c.from]
 				if c.from ~= "cash" or #D.cash > 0 then
 					table.insert(to, c.u)
 					local s, used = sum(D)
-					local l2, r2 = attempt({ D = D, used = used })
-					if l2 and (cost(D, used) == -INF or cost(D, used) <= X.budget + 1e-9) and r2.income > P.result.income + 1e-6 then P.list, P.result, best.s, best.used = l2, r2, s, used
+					local l2, r2 = attempt({ D = D, used = used }, nil, true)
+					if l2 and affordable(D, used) and r2.income > P.result.income + TINY then P.list, P.result, best.s, best.used = l2, r2, s, used
 					else table.remove(to) end
 				end
 			end
-			-- other lap counts, proven the same way: an upgrade zone can touch an ore more than once a pass
-			if D.laps > 1 then
-				local kept, won = D.laps, D.laps
-				for _, k in ipairs({ kept - 4, kept - 3, kept - 2, kept - 1, kept + 1, kept + 2, kept + 3, kept + 5 }) do
-					if k >= 2 then
-						X.breathe()
-						D.laps = k
-						local _, used = sum(D)
-						local l2, r2 = attempt({ D = D, used = used })
-						if l2 and (cost(D, used) == -INF or cost(D, used) <= X.budget + 1e-9) and r2.income > P.result.income + 1e-6 then P.list, P.result, won = l2, r2, k end
-					end
-				end
-				D.laps = won
-			end
-			local inIt = {}
-			for _, e in ipairs(P.list) do inIt[e.id] = true end
-			for _, c in ipairs(cut) do if not inIt[c.u.id] then leave(c.u.id, "no room left for it") end end
-			return P
+			local ok, r = finish(try)
+			if ok then return P end
+			P.list, blame, why = nil, r.by, r.why
 		end
 		P.lastWhy = why
+		if X.say then X.say(try, blame, why, #D.loop, #D.once) end
+		if blame == "corner" then blame = nil end                      -- no one's fault: it has to get shorter
 		-- take out the item at fault; with no one to blame, the one that earns least for the room it takes
 		local worst, from, at, name
 		for key, l in pairs({ once = D.once, loop = D.loop, cash = D.cash, dups = D.dups }) do
 			for i, u in ipairs(l) do
 				local g
 				if blame then g = u.id == blame and 0 or nil
-				else g = (gainOf(u, l == D.loop and D.laps or u.row or 1) + (l == D.cash and 5 or 0)) / (u.f.d * u.f.w * (u.row or 1)) end
+				else g = (u.order and u.hope * 0.5 or gainOf(u, l == D.loop and D.laps or u.row or 1)) + (l == D.cash and 5 or 0); g /= u.f.d * u.f.w * (u.row or 1) end
 				if g and (not worst or g < worst) then worst, from, at, name = g, l, i, key end
 			end
 		end
 		if from then
 			local u = table.remove(from, at)
-			if blame then leave(u.id, why) else cut[#cut + 1] = { u = u, from = name, g = gainOf(u, name == "loop" and D.laps or u.row or 1) } end
+			if blame then leave(u.id, why) else cut[#cut + 1] = { u = u, from = name, g = u.order and u.hope * 0.5 or gainOf(u, name == "loop" and D.laps or u.row or 1) } end
 			if #D.loop == 0 then D.laps = 1 end
 		elseif D.slots > 2 then D.slots = math.max(math.floor(D.slots / 2), 2)
 		else break end
 		best.s, best.used = sum(D)
-		if #best.used == 0 then break end
+		if #best.used == 0 then
+			-- what's left can't keep an ore alive: on to the next idea
+			table.remove(ideas, 1)
+			if not ideas[1] then break end
+			best, cut = ideas[1], {}
+		end
 	end
+	P.list = nil
 	P.why = "couldn't find a layout that works" .. (P.lastWhy and (": " .. P.lastWhy) or "")
 	return P
 end
@@ -4390,7 +5363,7 @@ end
 -- requests, try anything refused once more. Then it measures: if the money coming in is lower than before once the
 -- new base has warmed up, the old base goes back.
 do
-	GS.buildSpend, GS.buildUndo, GS.buildAuto, GS.baseIsOurs = 50, true, false, false
+	GS.buildSpend, GS.buildUndo, GS.buildAuto, GS.baseIsOurs, GS.buildTrade = 50, true, false, false, 0
 	GF.builderText, GF.designText, GF.nowText, GF.gainText = "-", "No design yet. Press Design My Base: nothing is placed until you press Build It.", "-", "-"
 	local OLD_FILE = CACHE .. "/enos/oldbase.json"
 	local lib = {}
@@ -4407,6 +5380,9 @@ do
 		get("Stats", function() return CL.Stats end)
 		get("ItemValues", function() return CL.ItemValues end)
 		get("Known", function() return ReplicatedStorage.Data.Stats end)
+		get("Winter", function() return RL.Winter end)
+		get("Halloween", function() return RL.Halloween end)
+		get("IceFishing", function() return RL.IceFishing end)
 	end
 	local function plate()
 		local base = E.base()
@@ -4441,12 +5417,39 @@ do
 			budget = GS.buildSpend > 0 and money + math.log10(GS.buildSpend / 100) or -math.huge,
 			speed = (tonumber(stat("ConveyorSpeed", 1)) or 1) * (tonumber(ReplicatedStorage:GetAttribute("Speed")) or 1),
 			cashSpeed = tonumber(stat("CashgradeSpeed", 0)) or 0,
-			cashAdd = E.lg(stat("CashgradeLimit", 0)) or -math.huge,
+			cashAdd = E.lg(stat("CashgradeLimit", 0)) or -math.huge, cashLow = E.lg(stat("CashgradeCap", 0)) or -math.huge,
+			buttons = GS.holdButtons == true, trade = -math.log10(1 - math.clamp(GS.buildTrade, 0, 50) / 100),
 			furnaceBuff = math.max(E.lg(stat("ProcessorBuff", 1)) or 0, 0) }
 		X.owned = function(id)
 			local n = owned[id]
 			if not n then n = E.owned(id); owned[id] = n end
 			return n
+		end
+		-- bonuses that go by what you've done, worked out the way the game's own descriptions do
+		X.scaling = function(name, a)
+			local function num(group, key) return tonumber((E.getU(group, key))) or 0 end
+			if name == "Dedicated" then return ((tonumber(a[1]) or 1) - 1) * math.sqrt(math.min(num("GameStats", "Playtime") / 86400 / math.max(tonumber(a[2]) or 1, 1e-9), 1)) + 1
+			elseif name == "Robux Scaling" then
+				local spent = num("GameStats", "RobuxSpent")
+				return 1 + 0.1 * math.clamp(spent > 0 and math.log10(spent) * 5 / 3 or 0, 0, 5)
+			elseif name == "Gift Scaling" then
+				local g = math.clamp(math.log10(num("GameStats", "RobuxGifted") + 10), 0, 4)
+				return g <= 1 and 1 + g or g
+			elseif name == "Stuffing Scaling" then return math.min((tonumber(a[1]) or 0) * math.floor(math.max(num("Thanksgiving", "Fed"), 0) / math.max(tonumber(a[2]) or 1, 1e-9)) + 1, tonumber(a[3]) or math.huge)
+			elseif name == "Shadowflame" then
+				return (num("GameStats", "Reincarnation") ^ (5 / 6) + num("GameStats", "PreAlphaReincarnations") * (tonumber(a[3]) or 2)) / 100 * (tonumber(a[1]) or 1) + 1
+			elseif name == "Knock Scaling" then return lib.Halloween.KnockBonus(a[1], num("Halloween", lib.Halloween.TrickOrTreat.Prizes[a[1]].Count))
+			elseif name == "Wish Scaling" then return lib.Winter.WellBonus(num("Winter", "StormGifts"))
+			elseif name == "Skill Scaling" then return lib.Winter.ObbyBonus(num("Winter", "ObbyBest"))
+			elseif name == "Flawless Scaling" then
+				if table.find(lib.Winter.Minigames.Order, a[1]) then return lib.Winter.FlawlessBonus(num("Winter", "Flawless" .. a[1])) end
+				return lib.Halloween.FlawlessBonus(num("Halloween", "Flawless" .. a[1]))
+			elseif name == "Fish Scaling" or name == "Unique Fish Scaling" then
+				local F = lib.IceFishing
+				local c = F.Counts(E.getU("Winter", "FishCaught"))
+				return F.FishBonus(name == "Fish Scaling" and F.Total(c) or F.Unique(c), a[1], a[2])
+			end
+			return nil
 		end
 		X.shop = function(it) local t = E.Tiers and E.Tiers[it.Tier] return type(t) == "table" and t.Shop == "Money" end
 		X.shiny = function(id)
@@ -4525,6 +5528,15 @@ do
 		if #D.once > 0 then out[#out + 1] = "<b>Once on the way out</b>  " .. these(D.once) end
 		if #D.dups > 0 then out[#out + 1] = "<b>Copied before selling</b>  " .. these(D.dups) end
 		out[#out + 1] = "<b>Furnace</b>  " .. E.nameOf(P.furnace)
+		if #(R.notes or {}) > 0 then
+			-- effects that would lose ores on their own, and why they don't here
+			local t = {}
+			for _, note in ipairs(R.notes) do t[#t + 1] = ("%s from %s: %s"):format(tostring(note[2]), E.nameOf(note[1]), tostring(note[3] or "harmless here")) end
+			table.sort(t)
+			out[#out + 1] = "<b>Harmful effects, handled</b>  " .. table.concat(t, ", ")
+		end
+		out[#out + 1] = ("<b>Space</b>  %d%% of your base, %d%% of that filled%s"):format(math.ceil(R.share * 100), math.floor(R.filled * 100 + 0.5),
+			n["corner:" .. tostring(P.belt and P.belt.id)] and ", lines folded round corners" or "")
 		out[#out + 1] = ("%d items, %s per ore, each sells for about $%s, %d of %d ores at once"):format(#P.list, E.duration(R.time),
 			E.short({ Mantissa = 1, Exponent = R.high }), math.floor(R.ores + 0.5), math.floor(X.limit + 0.5))
 		local buy = {}
@@ -4562,7 +5574,7 @@ do
 		end)
 		working = false
 		if not ok then elog("builder: " .. tostring(P)); GF.builderText = tostring(P) return nil, tostring(P) end
-		GF.nowText = perSecond(now.income) .. (now.lost > 0 and ("  ·  %d of %d droppers' ores get lost"):format(now.lost, now.drops) or "")
+		GF.nowText = perSecond(now.income) .. (now.lost > 0 and ("  ·  %d of %d drops get lost%s"):format(now.lost, now.drops, now.why and ": " .. now.why or "") or "")
 		if not P.list then
 			design = nil
 			GF.builderText, GF.gainText = "no design: " .. tostring(P.why), "-"
@@ -4727,15 +5739,15 @@ do
 		if watching and now >= watching.from then
 			if E.life() ~= watching.life then watching = nil return end           -- a new life: nothing to compare with
 			local r = rateLg()
-			if not r and now < watching.from + 120 then return end
+			if not r and (now < watching.from + 120 or not main()) then return end
 			local w = watching
 			watching = nil
-			if r and r < w.before - 0.046 then                                   -- under 90% of what it was
-				elog(("builder: earns 10^%.2f a second, the old base 10^%.2f"):format(r, w.before))
+			if not r or r < w.before - 0.046 then                                -- nothing at all, or under 90% of what it was
+				elog(("builder: earns %s, the old base 10^%.2f"):format(r and ("10^%.2f a second"):format(r) or "nothing", w.before))
 				GS.buildAuto = false
 				if TOGGLES.buildAuto then TOGGLES.buildAuto.set(false) end
-				E.putBack("it earned less than before, so the base you had is back", w.list)
-			elseif r then GF.builderText = ("working: %s, it was %s"):format(perSecond(r), perSecond(w.before)) end
+				E.putBack(r and "it earned less than before, so the base you had is back" or "it earned nothing, so the base you had is back", w.list)
+			else GF.builderText = ("working: %s, it was %s"):format(perSecond(r), perSecond(w.before)) end
 			return
 		end
 		if not GS.buildAuto or not main() or E.baseBusy or watching or not E.base() then return end
@@ -5745,10 +6757,11 @@ local function buildBuilder(cols)
 
 	local o = Card(cols[1], "Options", 2)
 	Num(o, 1, true, { "Money It May Spend (%)", 0, 100, GS.buildSpend, "", 0 }, "buildSpend")
-	Flag(o, 2, false, "Undo If Worse", "Put your base back if the new one earns less once it's warmed up", "buildUndo")
-	Flag(o, 3, false, "Keep Improving", "Build by itself after reincarnating and whenever it finds a base half as good again", "buildAuto")
-	ButtonRow(o, 4, { { "Put My Old Base Back", "undo-2", false, GF.putBackNow }, { "Save to a Free Blueprint", "save", false, GF.saveDesign } })
-	SubLabel(o, 5, "It only buys items sold for money. Keep Improving replaces the blueprint rebuild on the Farm tab.")
+	Num(o, 2, false, { "Income to Give Up for Space (%)", 0, 50, GS.buildTrade, "", 0 }, "buildTrade")
+	Flag(o, 3, false, "Undo If Worse", "Put your base back if the new one earns less, or nothing, once it's warmed up", "buildUndo")
+	Flag(o, 4, false, "Keep Improving", "Build by itself after reincarnating and whenever it finds a base half as good again", "buildAuto")
+	ButtonRow(o, 5, { { "Put My Old Base Back", "undo-2", false, GF.putBackNow }, { "Save to a Free Blueprint", "save", false, GF.saveDesign } })
+	SubLabel(o, 6, "At 0 it packs as tight as it can without losing income; a few percent can save a lot of room. It only buys items sold for money. Keep Improving replaces the blueprint rebuild on the Farm tab.")
 
 	local w = Card(cols[2], "The Design", 1)
 	TextBlock(w, 1, 1, function() return GF.designText end)
