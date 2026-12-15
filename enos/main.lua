@@ -837,10 +837,10 @@ end
 ------------------------------------------------------------------------------------------------ engine
 -- Enos: an ore-factory tycoon (droppers, upgraders, furnaces; Reincarnate / Ascend), built from a dump of it
 -- (tools/dumper.lua). What the game does that matters here:
---  * Everything the client asks the server goes through one module, ReplicatedStorage.Libraries.Communicator,
---    by name ("Reincarnate", "LoadBlueprint", "OpenGift"...). Each request carries the next number of a random
---    sequence the server checks, and the module refuses callers it doesn't like. So Enos never fires the remotes
---    itself: it asks the game's own Communicator, from its own worker thread, exactly as the game's buttons do.
+--  * Everything the client asks the server goes by name ("Reincarnate", "LoadBlueprint"...) through one module,
+--    ReplicatedStorage.Libraries.Communicator, and carries the next number of a sequence the server checks. That
+--    module breaks the sequence when an executor's thread calls it, so Enos never does: E.Net sends the same
+--    packets itself (see "requests").
 --  * Your data (money, life, ascension, boxes...) is the client Data library's copy (ReplicatedFirst...Data);
 --    prices come from the game's own Progression library. Money is a WingPoint: { Mantissa, Exponent }.
 --  * Crates are spawned on your side (Crates.lua) and collected by touching them; the game's own touch handler
@@ -901,6 +901,7 @@ do
 	E.Milestones = gameModule(function() return ReplicatedStorage.Libraries.Milestones end)
 	E.Tiers = gameModule(function() return ReplicatedStorage.Libraries.Tiers end)
 	E.Boxes = gameModule(function() return ReplicatedStorage.Libraries.Boxes end)
+	E.BaseSave = gameModule(function() return ReplicatedStorage.Libraries.BaseSave end)
 	GF.ready = function()
 		local missing = {}
 		for _, k in ipairs({ "Comm", "Data", "Prog", "Gift", "Items", "Upgrades", "Recipes", "Milestones", "Tiers", "Boxes" }) do if not E[k] then missing[#missing + 1] = k end end
@@ -989,8 +990,8 @@ do
 end
 
 ------------------------------------------------------------------------------------------------ requests, worker, money rate
--- The game's Communicator only works for callers it trusts and for calls made in order, so every request goes
--- through one worker thread started now. Buttons in the window only put a job on its list.
+-- Automatic features run one after the other on one worker thread started now; buttons in the window put a job on
+-- its list. Fishing, the placer and held buttons have threads of their own.
 do
 	local jobs = {}
 	-- How requests are sent. The game's Communicator runs a check (badCaller) on whoever calls its functions: it loads
@@ -1111,82 +1112,102 @@ do
 		return N
 	end)()
 	if not E.Net.ok then elog("requests off: " .. E.Net.why) end
-	-- Game code that Enos runs on its own threads (the minigame start) still sends through the Communicator's check.
-	-- That works only if the game's require works from an executor thread, which is tried here once (a harmless load
-	-- of an already loaded module). Unknown counts as no.
-	local commScript
-	pcall(function() commScript = ReplicatedStorage.Libraries.Communicator end)
-	E.threadCanRequire = (function()
-		local okEnv, env = pcall(function() return getrenv and getrenv() end)
-		local req = okEnv and type(env) == "table" and rawget(env, "require")
-		if type(req) ~= "function" or not commScript then return nil end
-		return (pcall(req, commScript))
-	end)()
-	elog("game code from Enos's threads can send: " .. tostring(E.threadCanRequire))
 	E.safeToCall = function()
 		if not E.Net.ok then return false, E.Net.why end
 		return true
 	end
-	-- called on the worker only
 	E.call = function(name, ...)
-		local r1, r2 = E.Net.invoke(name, ...)
-		return r1, r2
+		return E.Net.invoke(name, ...)
 	end
-	-- ids of everything on your base (or your event-world plot), as the game's Withdraw button collects them
-	E.baseItemIds = function()
-		local folder
+	-- the folder of placed items: your base's, or your plot's in an event world
+	E.itemsFolder = function()
 		local okW, plot = pcall(function()
 			local W = require(game:GetService("ReplicatedFirst").Client.Libraries.Worlds)
 			return W.Current() and W.CurrentPlot() or nil
 		end)
-		if okW and plot then folder = plot:FindFirstChild("Items")
-		else
-			local b = E.base()
-			folder = b and b:FindFirstChild("Items")
-		end
-		local out = {}
+		if not (okW and plot) then plot = E.base() end
+		return plot and plot:FindFirstChild("Items")
+	end
+	E.baseItemIds = function()
+		local folder, out = E.itemsFolder(), {}
 		for _, c in ipairs(folder and folder:GetChildren() or {}) do
 			local v = c:GetAttribute("Id")
 			if v ~= nil then out[#out + 1] = v end
 		end
 		return out
 	end
-	-- Automatic requests are paced (one a second at most, 20 a minute), a request the game keeps refusing waits
-	-- longer each time (up to 5 minutes), and nothing automatic runs in the first 15 seconds after loading.
-	-- Button presses (jobs) skip the pacing and back-off.
+	-- Automatic requests: a short gap between them and a limit per minute (Misc > Requests). A request the game
+	-- refuses waits longer each time (5 s, 10 s ... 5 minutes), counted per request and first argument, so one
+	-- refused upgrade doesn't hold up the others. Nothing automatic runs in the first 8 seconds after loading, and a
+	-- request the server never answers is given up after 30 s instead of stopping everything behind it.
+	-- Button presses (jobs) and the second half of a sequence (E.must) skip the limit and the back-off.
 	local startedAt, lastSent, recent, backoff = os.clock(), -10, {}, {}
+	GS.reqLimit = 120
 	E.manual = false
-	-- requests that are a timed exchange with the server keep their own pace (fishing: cast, hook, sell)
-	local TIMED = { WinterFish = true }
-	E.quiet = function() return os.clock() - startedAt < 15 end
+	-- requests that keep their own pace: fishing is timed by the server, the placer waits for each answer
+	local OWN_PACE = { WinterFish = true, PlaceItem = true, SellItem = true }
+	E.quiet = function() return os.clock() - startedAt < 8 end
 	GF.netText = "-"
+	local function keyOf(name, a) return (type(a) == "string" or type(a) == "number") and (name .. ":" .. tostring(a)) or name end
+	-- is this request allowed to go now (not waiting out a refusal)?
+	E.ready = function(name, a)
+		local b = backoff[keyOf(name, a)]
+		return not b or os.clock() >= b.at
+	end
 	E.request = function(name, ...)
-		if not E.Comm then return false, "the game's network module wasn't found" end
-		local now = os.clock()
-		local paced = not (E.manual or TIMED[name])
+		local key = keyOf(name, (...))
+		local paced = not (E.manual or OWN_PACE[name])
 		if paced then
-			local b = backoff[name]
-			if E.quiet() or (b and now < b.at) or now - lastSent < 1 then return false, "waiting" end
-			while recent[1] and now - recent[1] > 60 do table.remove(recent, 1) end
-			if #recent >= 20 then GF.netText = "paused: 20 automatic requests this minute" return false, "waiting" end
+			if E.quiet() or not E.ready(name, (...)) then return false, "waiting" end
+			while recent[1] and os.clock() - recent[1] > 60 do table.remove(recent, 1) end
+			if #recent >= GS.reqLimit then GF.netText = ("paused: %d automatic requests this minute"):format(#recent) return false, "waiting" end
+			local gap = 0.15 - (os.clock() - lastSent)
+			if gap > 0 then task.wait(gap) end
 		end
 		local safe, why = E.safeToCall()
-		if not safe then GF.netText = "requests off: " .. why; elog("request skipped (" .. name .. "): " .. why) return false, why end
-		lastSent = now
-		recent[#recent + 1] = now
-		local ok, a, b = pcall(E.call, name, ...)
+		if not safe then GF.netText = "requests off: " .. why return false, why end
+		lastSent = os.clock()
+		if paced then recent[#recent + 1] = lastSent end
+		local args, res = table.pack(...), nil
+		task.spawn(function() res = table.pack(pcall(E.call, name, table.unpack(args, 1, args.n))) end)
+		while not res and os.clock() - lastSent < 30 do task.wait() end
+		local ok, a, b, c = false, "no answer in 30 s", nil, nil
+		if res then ok, a, b, c = res[1], res[2], res[3], res[4] end
 		if not ok then elog(name .. " failed: " .. tostring(a)) end
 		if paced then
-			if ok and a then backoff[name] = nil
+			if ok and a then backoff[key] = nil
 			else
-				local wait = math.min(((backoff[name] and backoff[name].wait) or 2.5) * 2, 300)
-				backoff[name] = { wait = wait, at = now + wait }
+				local wait = math.min(((backoff[key] and backoff[key].wait) or 2.5) * 2, 300)
+				backoff[key] = { wait = wait, at = os.clock() + wait }
 			end
+			GF.netText = ("%d automatic in the last minute"):format(#recent)
 		end
-		GF.netText = ("%d automatic request%s in the last minute"):format(#recent, #recent == 1 and "" or "s")
-		return ok and a, ok and b or a
+		return ok and a, ok and b or a, ok and c or nil
+	end
+	-- the next step of something already started (load the blueprint just bought...): never held back
+	E.must = function(name, ...)
+		local was = E.manual
+		E.manual = true
+		local a, b = E.request(name, ...)
+		E.manual = was
+		return a, b
 	end
 	GF.queue = function(fn) jobs[#jobs + 1] = fn end
+
+	-- Trips: anything that moves your character goes through here, one at a time, and puts you back afterwards.
+	-- A catch in progress is finished first (E.catching); fishing waits while a trip is wanted.
+	E.trip = function(why, fn)
+		local rootPart, ch = E.root()
+		if E.travelling or not rootPart then return false end
+		if E.catching then E.tripWanted = os.clock() return false end
+		E.travelling, E.tripWanted = why, nil
+		local home = rootPart.CFrame
+		local ok, err = pcall(fn, rootPart, ch)
+		if not ok then elog("trip failed (" .. why .. "): " .. tostring(err)) end
+		if rootPart.Parent then pcall(function() ch:PivotTo(home) end) end
+		E.travelling = nil
+		return ok
+	end
 
 	-- money per second, measured over the last 30 seconds
 	local samples = {}
@@ -1217,12 +1238,12 @@ do
 		return (10 ^ b[2] - 10 ^ a[2]) / (b[1] - a[1])
 	end
 
-	E.ticks = {}                                          -- functions the worker runs every second
-	local alive = true
+	E.ticks = {}                                          -- functions the worker runs twice a second
+	local alive, failing = true, {}
 	task.spawn(function()
+		local lastSample, lastTicks = -10, -10
 		while alive do
-			local now = os.clock()
-			pcall(E.sample, now)
+			if os.clock() - lastSample >= 1 then lastSample = os.clock(); pcall(E.sample, lastSample) end
 			while jobs[1] and alive do
 				local job = table.remove(jobs, 1)
 				E.manual = true
@@ -1230,51 +1251,168 @@ do
 				E.manual = false
 				if not ok then elog("job failed: " .. tostring(err)) end
 			end
-			for _, t in ipairs(E.quiet() and {} or E.ticks) do
-				local ok, err = pcall(t, now)
-				if not ok then elog("auto failed: " .. tostring(err)) end
+			if not E.quiet() and os.clock() - lastTicks >= 0.5 then
+				lastTicks = os.clock()
+				for i, t in ipairs(E.ticks) do
+					if jobs[1] or not alive then break end          -- a button press goes first
+					local ok, err = pcall(t, os.clock())
+					if not ok and failing[i] ~= tostring(err) then failing[i] = tostring(err); elog("auto failed: " .. tostring(err)) end
+				end
 			end
-			task.wait(1)
+			task.wait(0.1)
 		end
 	end)
 	root:add(function() alive = false end)
 end
 
------------------------------------------------------------------------------------------------- farming: reincarnate, blueprint, ascend
+------------------------------------------------------------------------------------------------ farming: reincarnate, rebuild, ascend
 do
-	GS.autoRein, GS.minSkips, GS.loadBp, GS.bpSlot, GS.autoAscend, GS.bpBuy = false, 0, true, 1, false, true
-	GF.reinText, GF.reinCount = "-", 0
+	GS.autoRein, GS.reinSmart, GS.minSkips = false, true, 0
+	GS.loadBp, GS.bpBuy, GS.bpSlot, GS.bpLater, GS.autoAscend = true, true, 1, "", false
+	GF.reinText, GF.reinCount, GF.buildText, GF.planText = "-", 0, "-", "-"
 	local lastTry = -100
+	local lifeStart, lifeSeen, livesWon, farmStart = os.clock(), nil, 0, os.clock()
 	E.canReincarnate = function()
-		local money, price = E.money(), E.price()
-		local lm, lp = E.lg(money), E.lg(price)
+		local price = E.price()
+		local lm, lp = E.lg(E.money()), E.lg(price)
 		return lm ~= nil and lp ~= nil and lm >= lp, price
 	end
+
+	-- When to reincarnate. One reincarnation gives 1 + skips lives, and each extra skip needs 10^9 times more money
+	-- (Progression.SkipRequirement). Smart mode compares lives per second: going now gives (1 + s) lives for this
+	-- life's time; waiting for the next skip gives (2 + s) for that time plus the wait. It waits only while waiting wins.
+	local REBUILD = 8                                     -- seconds a reincarnation and rebuild cost anyway
+	E.shouldReincarnate = function(now)
+		local can, price = E.canReincarnate()
+		if not can then GF.planText = "saving for the next life" return false end
+		local s, cap = E.skips(), E.skipCap()
+		if not GS.reinSmart then
+			local want = math.min(GS.minSkips, cap)
+			GF.planText = s >= want and "going" or ("waiting for %d skips, %d so far"):format(want, s)
+			return s >= want
+		end
+		if s >= cap then GF.planText = cap > 0 and "going: skip cap reached" or "going" return true end
+		local eta = E.eta({ Mantissa = 1, Exponent = E.lg(price) + (E.Prog.SkipRequirement or 9) * (s + 1) })
+		local spent = now - lifeStart + REBUILD
+		if not eta then
+			-- money isn't measured yet (just spent, or standing still): give it 10 s, then go
+			E.noEta = E.noEta or now
+			GF.planText = "measuring your income"
+			return now - E.noEta > 10
+		end
+		E.noEta = nil
+		local worth = eta < spent / (1 + s)
+		GF.planText = worth and ("waiting %s for skip %d"):format(E.duration(eta), s + 1) or ("going: the next skip would take " .. E.duration(eta))
+		return not worth
+	end
+
+	-- What a saved blueprint still needs: its items against what you own. Returns how many are missing, log10 of what
+	-- the money-shop ones cost, and how many of the missing the money shop doesn't sell. nil if it can't be read.
+	local function lgAdd(a, b)
+		if a < b then a, b = b, a end
+		if b == -math.huge or a - b > 15 then return a end
+		return a + math.log10(1 + 10 ^ (b - a))
+	end
+	E.blueprintNeeds = function(slot)
+		local ok, need = pcall(function()
+			local bp = E.Data:GetGroup("Blueprints")[slot]
+			local count = {}
+			E.BaseSave.DecodeBlueprint(bp.Items, function(_, id) id = tostring(id); count[id] = (count[id] or 0) + 1 end)
+			return count
+		end)
+		if not ok or type(need) ~= "table" or not next(need) then return nil end
+		local map = E.Items.GetItemMap()
+		local missing, cost, other = 0, -math.huge, 0
+		for id, n in pairs(need) do
+			local short = n - E.owned(id)
+			if short > 0 then
+				missing += short
+				local it = map[id]
+				local tier = it and E.Tiers and E.Tiers[it.Tier]
+				local c = it and it.Cost ~= nil and type(tier) == "table" and tier.Shop == "Money" and E.lg(it.Cost)
+				if c then cost = lgAdd(cost, c + math.log10(short)) else other += short end
+			end
+		end
+		return missing, cost, other
+	end
+
+	-- Rebuilding. The first blueprint goes down straight away with whatever you can afford, and again once the rest of
+	-- it is affordable. Each later one ("2, 3") replaces it as soon as you can pay for everything it's missing.
+	local build = nil
+	local function stages()
+		local out, seen = { math.floor(GS.bpSlot) }, { [math.floor(GS.bpSlot)] = true }
+		for n in string.gmatch(GS.bpLater, "%d+") do
+			n = tonumber(n)
+			if n >= 1 and n <= 50 and not seen[n] then seen[n] = true; out[#out + 1] = n end
+		end
+		return out
+	end
+	E.startBuild = function() build = { list = stages(), i = 1, tries = 0, at = 0 } end
+	local function load(slot)
+		E.baseBusy = true                                     -- the placer stays off the base meanwhile
+		local t0 = os.clock()
+		while E.placing and os.clock() - t0 < 15 do task.wait(0.05) end
+		if GS.bpBuy then E.must("PurchaseBlueprintItems", slot) end
+		local r = E.must("LoadBlueprint", slot)
+		E.baseBusy = false
+		if type(r) ~= "table" then return r and true or false, r and 0 or nil, nil end
+		return true, tonumber(r.FailureCount) or 0, tonumber(r.Total)
+	end
+	E.buildStep = function(now)
+		if not build or now < build.at or LocalPlayer:GetAttribute("World") ~= nil then return end
+		local slot = build.list[build.i]
+		if not slot then build = nil return end
+		local missing, cost, other = E.blueprintNeeds(slot)
+		local have = E.lg(E.money()) or -math.huge
+		local affordable = missing == nil or not GS.bpBuy or have >= cost
+		-- the first blueprint's first try always goes; everything else waits until it can be paid for
+		if not (affordable or (build.i == 1 and build.tries == 0)) then
+			GF.buildText = ("slot %d: %d missing, saving %s"):format(slot, missing, E.short({ Mantissa = 1, Exponent = cost }))
+			build.at = now + 1
+			return
+		end
+		build.tries += 1
+		local ok, failed, total = load(slot)
+		if ok and (failed == 0 or (missing and other and failed <= other)) then
+			GF.buildText = ("slot %d built"):format(slot) .. (failed > 0 and (", %d items you don't own left out"):format(failed) or "")
+			build.i, build.tries, build.at = build.i + 1, 0, now + 2
+		else
+			GF.buildText = ok and ("slot %d: %s of %s placed"):format(slot, total and tostring(total - failed) or "?", tostring(total or "?")) or ("slot %d didn't load (empty slot?)"):format(slot)
+			build.at = now + math.min(5 * build.tries, 60)
+			if build.tries >= 4 then build.i, build.tries = build.i + 1, 0 end
+		end
+	end
+
 	E.reincarnate = function(why)
 		lastTry = os.clock()
 		local before = E.life()
 		local ok = E.request("Reincarnate")
-		if not ok then GF.reinText = "the game said no"; return false end
+		if not ok then GF.reinText = "the game said no" return false end
 		GF.reinCount += 1
+		local t0 = os.clock()
+		while E.life() == before and os.clock() - t0 < 5 do task.wait(0.1) end
+		livesWon += math.max(E.life() - before, 0)
 		GF.reinText = ("%s: life %s to %s"):format(why, E.short(before), E.short(E.life()))
-		if GS.loadBp then
-			task.wait(2)
-			if GS.bpBuy then E.request("PurchaseBlueprintItems", math.floor(GS.bpSlot)) end
-			local got = E.request("LoadBlueprint", math.floor(GS.bpSlot))
-			GF.reinText ..= got and (", blueprint " .. math.floor(GS.bpSlot) .. " loaded") or ", blueprint didn't load"
-		end
+		E.noEta = nil
+		if GS.loadBp then task.wait(0.5); E.startBuild(); E.buildStep(os.clock()) end
 		return true
 	end
 	table.insert(E.ticks, function(now)
 		if not (E.Data and E.Prog and E.base()) then return end
-		if GS.autoRein and now - lastTry > 6 then
-			local can = E.canReincarnate()
-			if can and E.skips() >= math.min(GS.minSkips, E.skipCap()) then E.reincarnate("auto") end
+		local life = E.life()
+		if life ~= lifeSeen then lifeSeen, lifeStart = life, now end
+		if GS.autoRein and now - lastTry > 4 then
+			-- reincarnating clears your base: never on its own without a saved layout to rebuild from
+			if GS.loadBp and E.BaseSave and not E.blueprintNeeds(math.floor(GS.bpSlot)) then
+				GF.planText = ("save your base to blueprint slot %d first"):format(math.floor(GS.bpSlot))
+			elseif E.shouldReincarnate(now) then E.reincarnate("auto") end
 		end
-		if GS.autoAscend and now - lastTry > 6 and E.life() >= E.ascendPrice() then
+		if GS.loadBp then E.buildStep(now) end
+		if GS.autoAscend and now - lastTry > 4 and E.life() >= E.ascendPrice() then
 			lastTry = now
 			local ok = E.request("Ascend")
 			GF.reinText = ok and ("ascended to " .. E.ascension()) or "ascend refused"
+			if ok and GS.loadBp then E.startBuild() end
 		end
 	end)
 	GF.reincarnateNow = function() GF.queue(function()
@@ -1283,23 +1421,32 @@ do
 	end) end
 	GF.buyBlueprintNow = function() GF.queue(function()
 		local got = E.request("PurchaseBlueprintItems", math.floor(GS.bpSlot))
-		GF.reinText = got and ("bought what blueprint " .. math.floor(GS.bpSlot) .. " was missing") or "nothing bought (nothing missing, or not enough money)"
+		GF.buildText = got and ("bought what blueprint " .. math.floor(GS.bpSlot) .. " was missing") or "nothing bought (nothing missing, or not enough money)"
 	end) end
 	GF.withdrawBase = function() GF.queue(function()
 		local ids = E.baseItemIds()
-		if #ids == 0 then GF.reinText = "nothing on your base to withdraw" return end
+		if #ids == 0 then GF.buildText = "nothing on your base to withdraw" return end
 		local safe, why = E.safeToCall()
-		if not safe then GF.reinText = "requests off: " .. why return end
+		if not safe then GF.buildText = "requests off: " .. why return end
+		build = nil
 		E.Net.send("WithdrawItem", ids)
-		GF.reinText = ("%d item%s withdrawn to your inventory"):format(#ids, #ids == 1 and "" or "s")
+		GF.buildText = ("%d item%s withdrawn to your inventory"):format(#ids, #ids == 1 and "" or "s")
 	end) end
-	GF.loadBlueprintNow = function() GF.queue(function()
-		local got = E.request("LoadBlueprint", math.floor(GS.bpSlot))
-		GF.reinText = got and ("blueprint " .. math.floor(GS.bpSlot) .. " loaded") or "blueprint didn't load (empty slot, or not on your base)"
-	end) end
+	GF.loadBlueprintNow = function() GF.queue(function() E.startBuild(); E.buildStep(os.clock()) end) end
+	GF.needLine = function()
+		local missing, cost, other = E.blueprintNeeds(math.floor(GS.bpSlot))
+		if not missing then return "empty slot" end
+		if missing == 0 then return "you own everything" end
+		return ("%d missing"):format(missing) .. (cost > -math.huge and ("  ·  " .. E.short({ Mantissa = 1, Exponent = cost })) or "") .. (other > 0 and ("  ·  %d not sold"):format(other) or "")
+	end
 	GF.lifeLine = function()
 		if not E.Data then return "-" end
 		return ("Life %s  ·  Ascension %s"):format(E.short(E.life()), E.short(E.ascension()))
+	end
+	GF.livesLine = function()
+		local t = os.clock() - farmStart
+		if livesWon == 0 then return "-" end
+		return ("%d won  ·  %.1f an hour"):format(livesWon, livesWon / t * 3600)
 	end
 	GF.moneyLine = function()
 		local r = E.rate()
@@ -1321,7 +1468,7 @@ end
 
 ------------------------------------------------------------------------------------------------ rewards: daily gift, boxes
 do
-	GS.autoGift, GS.autoBoxes = false, false
+	GS.autoGift, GS.autoBoxes, GS.autoBuyBox, GS.cosmiteKeep = false, false, false, 100
 	GF.rewardText = "-"
 	local giftTry, boxTry = -100, -100
 	E.giftReady = function()
@@ -1347,7 +1494,8 @@ do
 		return out
 	end
 	E.openOne = function()
-		local b = E.boxes()[1]
+		local b
+		for _, x in ipairs(E.boxes()) do if E.manual or E.ready("Unbox", x.name) then b = x; break end end
 		if not b then return false end
 		boxTry = os.clock()
 		local ok = E.request("Unbox", b.name)
@@ -1357,7 +1505,7 @@ do
 	table.insert(E.ticks, function(now)
 		if not (E.Data and E.base()) then return end
 		if GS.autoGift and now - giftTry > 60 and E.giftReady() then E.claimGift() end
-		if GS.autoBoxes and now - boxTry > 3 then E.openOne() end
+		if GS.autoBoxes and now - boxTry > 1 then E.openOne() end
 	end)
 	GF.claimGiftNow = function() GF.queue(function()
 		if not E.giftReady() then GF.rewardText = "today's gift is already claimed" return end
@@ -1365,7 +1513,7 @@ do
 	end) end
 	GF.openAllNow = function() GF.queue(function()
 		local n = 0
-		while n < 100 and E.openOne() do n += 1; task.wait(1.5) end
+		while n < 100 and E.openOne() do n += 1; task.wait(0.4) end
 		GF.rewardText = n == 0 and "no boxes to open" or ("opened %d boxes"):format(n)
 	end) end
 	GF.giftLine = function()
@@ -1555,19 +1703,22 @@ do
 		return out
 	end
 	local lastBuy = -100
+	-- Money upgrades only take up to a tenth of your money while you're saving for a reincarnation
 	E.buyUpgrade = function()
 		for _, u in ipairs(E.upgrades()) do
-			if u.afford and u.allowed then
+			local cheap = E.manual or u.currency ~= "Money" or not GS.autoRein or (E.lg(u.amount) or 0) <= (E.lg(E.money()) or 0) - 1
+			if u.afford and u.allowed and cheap and (E.manual or E.ready("Upgrades", u.id)) then
 				lastBuy = os.clock()
-				local ok = E.request("Upgrades", u.id)
-				GF.upgText = (ok and "bought " or "refused: ") .. u.title .. " " .. (u.level + 1)
+				local ok, why = E.request("Upgrades", u.id)
+				if why ~= "waiting" then GF.upgText = (ok and "bought " or "refused: ") .. u.title .. " " .. (u.level + 1) end
 				return ok
 			end
 		end
 		return false
 	end
 	table.insert(E.ticks, function(now)
-		if GS.autoUpg and E.Upgrades and E.base() and now - lastBuy > 1.5 then E.buyUpgrade() end
+		if not (GS.autoUpg and E.Upgrades and E.base()) or now - lastBuy < 0.5 then return end
+		for _ = 1, 5 do if not E.buyUpgrade() then break end; task.wait(0.1) end
 	end)
 	GF.buyUpgradesNow = function() GF.queue(function()
 		local n = 0
@@ -1688,6 +1839,16 @@ do
 		end
 		GF.boxShopText = n == 0 and "the shop refused (not enough Cosmite?)" or ("bought %d %s"):format(n, GS.boxPick)
 	end) end
+	-- keep buying the picked box while more Cosmite than the reserve is left
+	local lastBox = -100
+	table.insert(E.ticks, function(now)
+		if not GS.autoBuyBox or GS.boxPick == "" or now - lastBox < 1 or not E.ready("PurchaseBox", GS.boxPick) then return end
+		local ok, b = pcall(function() return E.Boxes.GetBoxMap()[GS.boxPick] end)
+		local cost = ok and type(b) == "table" and b.Cost and E.count(b.Cost)
+		if not cost or E.count(E.wallet("Cosmite")) - cost < GS.cosmiteKeep then return end
+		lastBox = now
+		GF.boxShopText = (E.request("PurchaseBox", GS.boxPick) and "bought " or "the shop refused ") .. GS.boxPick
+	end)
 	GF.boxCostLine = function()
 		local ok, b = pcall(function() return E.Boxes.GetBoxMap()[GS.boxPick] end)
 		return ok and type(b) == "table" and b.Cost and (E.short(b.Cost) .. " Cosmite") or "-"
@@ -1698,7 +1859,7 @@ end
 -- Libraries.Recipes: item -> { Recipe = { { item, how many } } }. Craft(item, count) is the craft button.
 -- SalvageAll() is the game's salvage-everything: one of each and anything placed is kept.
 do
-	GS.autoCraft, GS.craftNewOnly, GS.salvageArmed = false, true, false
+	GS.autoCraft, GS.craftNewOnly, GS.craftKeep, GS.salvageArmed, GS.autoSalvage = false, true, true, false, false
 	GF.craftText, GF.salvageText = "-", "-"
 	E.craftable = function()
 		local out = {}
@@ -1707,7 +1868,7 @@ do
 				local n = math.huge
 				for _, need in ipairs(r.Recipe) do
 					local want = tonumber(need[2]) or 1
-					n = math.min(n, math.floor(E.owned(tostring(need[1])) / math.max(want, 1)))
+					n = math.min(n, math.floor((E.owned(tostring(need[1])) - (GS.craftKeep and 1 or 0)) / math.max(want, 1)))
 				end
 				if n >= 1 and n < math.huge and (not GS.craftNewOnly or E.owned(tostring(id)) == 0) then
 					out[#out + 1] = { id = tostring(id), n = n }
@@ -1723,7 +1884,8 @@ do
 	end
 	local lastCraft = -100
 	E.craftOne = function()
-		local c = E.craftable()[1]
+		local c
+		for _, x in ipairs(E.craftable()) do if E.manual or E.ready("Craft", x.id) then c = x; break end end
 		if not c then return false end
 		lastCraft = os.clock()
 		local ok = E.request("Craft", c.id, 1)
@@ -1731,7 +1893,13 @@ do
 		return ok
 	end
 	table.insert(E.ticks, function(now)
-		if GS.autoCraft and E.Recipes and E.base() and now - lastCraft > 2 then E.craftOne() end
+		if GS.autoCraft and E.Recipes and E.base() and now - lastCraft > 1 then E.craftOne() end
+	end)
+	local lastSalvage = -100
+	table.insert(E.ticks, function(now)
+		if not GS.autoSalvage or now - lastSalvage < 120 then return end
+		lastSalvage = now
+		GF.salvageText = E.request("SalvageAll") and "salvaged your spares" or "nothing to salvage"
 	end)
 	GF.craftNow = function() GF.queue(function()
 		local n = 0
@@ -1791,7 +1959,7 @@ do
 		return false
 	end
 	table.insert(E.ticks, function(now)
-		if GS.autoMile and E.Milestones and now - lastTry > 3 then E.claimMilestone(now) end
+		if GS.autoMile and E.Milestones and now - lastTry > 1 then E.claimMilestone(now) end
 	end)
 	GF.claimMilesNow = function() GF.queue(function()
 		local n = 0
@@ -1803,38 +1971,109 @@ end
 
 ------------------------------------------------------------------------------------------------ Christmas: storm gifts, notebook, portal
 do
-	GS.stormGifts, GS.autoHandIn = false, false
+	GS.stormGifts, GS.autoHandIn, GS.autoLost, GS.autoExtras = false, false, false, false
 	GF.eventText = "-"
-	-- storm gifts open by themselves once you're within 7 studs (Storm.lua): visit each, then go back
 	E.stormGifts = function()
 		local f = Workspace:FindFirstChild("GiftStorm")
 		return f and f:GetChildren() or {}
 	end
-	local home, visited = nil, setmetatable({}, { __mode = "k" })
-	local lastVisit, lastHandIn = -100, -100
-	table.insert(E.ticks, function(now)
-		local rootPart, ch = E.root()
-		if GS.stormGifts and rootPart and now - lastVisit > 1.2 then
-			local nextGift
-			for _, g in ipairs(E.stormGifts()) do
-				if not visited[g] or now - visited[g] > 8 then nextGift = g; break end
+	-- Storm gifts. The server announces each one ("Drop", id, where it lands). Enos first asks for it by id from where
+	-- you are, once it has landed; if the server wants you closer, it visits the gifts instead (the game opens one by
+	-- itself within 7 studs), all in one trip, then puts you back.
+	local remote, firstSeen, visited = nil, setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
+	GF.stormCount = 0
+	local function onStorm(kind, id)
+		if kind ~= "Drop" or type(id) ~= "string" or not GS.stormGifts or remote == false then return end
+		task.delay(4.5, function()
+			if remote == false or not GS.stormGifts then return end
+			local ok, r = pcall(E.Net.invoke, "OpenStormGift", id)
+			if ok and type(r) == "table" then
+				remote = true
+				GF.stormCount += 1
+				GF.eventText = ("%d storm gifts opened from afar"):format(GF.stormCount)
+			elseif ok and r ~= "Gone" and remote == nil then
+				remote = false                                    -- too far: visit them
 			end
-			local p = nextGift and E.partOf(nextGift)
-			if p then
-				home = home or rootPart.CFrame
-				visited[nextGift], lastVisit = now, now
-				ch:PivotTo(CFrame.new(p.Position + Vector3.new(0, 3, 0)))
-				GF.eventText = "opening a storm gift"
-			elseif home then
-				ch:PivotTo(home)
-				home = nil
-				GF.eventText = "storm gifts done, back where you were"
+		end)
+	end
+	root:add(function() pcall(E.Net.unlisten, "GiftStorm", onStorm) end)
+	local function landed(now)
+		local out = {}
+		for _, g in ipairs(E.stormGifts()) do
+			firstSeen[g] = firstSeen[g] or now
+			if now - firstSeen[g] > 4.2 and not (visited[g] and now - visited[g] < 6) then out[#out + 1] = g end
+		end
+		return out
+	end
+	E.stormStep = function(now)
+		if E.Net.ok then E.Net.listen("GiftStorm", onStorm) end
+		local list = landed(now)
+		if remote == true or #list == 0 or (remote == nil and now - firstSeen[list[1]] < 7) then return end
+		E.trip("storm gifts", function(_, ch)
+			local until_ = os.clock() + 60
+			while list[1] and os.clock() < until_ and GS.stormGifts do
+				for _, g in ipairs(list) do
+					local p = g.Parent and E.partOf(g)
+					if p then
+						visited[g] = os.clock()
+						GF.eventText = "opening storm gifts"
+						ch:PivotTo(CFrame.new(p.Position + Vector3.new(0, 2, 0)))
+						local t0 = os.clock()
+						while g.Parent and os.clock() - t0 < 0.9 do task.wait() end
+						if not g.Parent or (p.Parent and p.Transparency >= 1) then GF.stormCount += 1 end
+					end
+				end
+				task.wait(0.3)
+				list = landed(os.clock())
+			end
+			GF.eventText = ("storm gifts done (%d so far), back where you were"):format(GF.stormCount)
+		end)
+	end
+
+	-- lost presents: visit each one whose Pick Up prompt is on, pick it up, come back
+	local lostTry = setmetatable({}, { __mode = "k" })
+	E.lostStep = function(now)
+		local todo = {}
+		for _, item in ipairs(E.lost()) do
+			if not (lostTry[item] and now - lostTry[item] < 60) then
+				for _, p in ipairs(item:GetDescendants()) do
+					if p:IsA("ProximityPrompt") and p.Name == "NotebookPrompt" and p.Enabled then todo[#todo + 1] = { item, p }; break end
+				end
 			end
 		end
-		if GS.autoHandIn and now - lastHandIn > 30 and bit32.band(tonumber(E.getU("Winter", "NotebookFound")) or 0, bit32.bnot(tonumber(E.getU("Winter", "NotebookGiven")) or 0)) ~= 0 then
+		if #todo == 0 then return end
+		E.trip("lost presents", function(_, ch)
+			for _, t in ipairs(todo) do
+				local part = E.partOf(t[1])
+				lostTry[t[1]] = os.clock()
+				if part then
+					ch:PivotTo(CFrame.new(part.Position + Vector3.new(0, 4, 0)))
+					task.wait(0.6)
+					E.pickup()
+					task.wait(0.8)
+					GF.lostText = "picked up " .. t[1].Name
+				end
+			end
+		end)
+	end
+
+	local lastHandIn, lastLost, lastExtras = -100, -100, -1e4
+	table.insert(E.ticks, function(now)
+		if GS.stormGifts then E.stormStep(now) end
+		if GS.autoLost and now - lastLost > 5 then lastLost = now; E.lostStep(now) end
+		if GS.autoHandIn and now - lastHandIn > 15 and bit32.band(tonumber(E.getU("Winter", "NotebookFound")) or 0, bit32.bnot(tonumber(E.getU("Winter", "NotebookGiven")) or 0)) ~= 0 then
 			lastHandIn = now
 			local r = E.request("NotebookHandIn")
 			if type(r) == "table" and tonumber(r.Given) and r.Given ~= 0 then GF.eventText = "handed in found presents" end
+		end
+		-- one-time rewards: asked for soon after loading, then every half hour (the server checks each)
+		if GS.autoExtras and now - lastExtras > 1800 then
+			lastExtras = now
+			local got = {}
+			for _, x in ipairs({ { "RedeemCommunity", "group" }, { "ClaimPlus", "Plus" }, { "ClaimReferral", "referral" }, { "WinterCollectionClaim", "collection trophy" } }) do
+				if E.request(x[1]) then got[#got + 1] = x[2] end
+			end
+			if #got > 0 then GF.claimText = "claimed: " .. table.concat(got, ", ") end
 		end
 	end)
 	GF.claimTrophy = function() GF.queue(function()
@@ -1936,6 +2175,8 @@ do
 
 	-- one whole catch; returns a word for the status line
 	E.fishOnce = function()
+		if E.travelling then return "paused: " .. E.travelling end
+		if E.tripWanted and os.clock() - E.tripWanted < 5 then return "paused for a trip" end
 		if not IceFishing then return "the game's fishing library isn't loaded" end
 		if not listen() then return E.Net.ok and "the fishing channel appears once you're in the fishing area" or ("requests off: " .. E.Net.why) end
 		local rootPart, ch = E.root()
@@ -2027,7 +2268,9 @@ do
 	task.spawn(function()
 		while alive do
 			if GS.autoFish then
+				E.catching = not (E.travelling or (E.tripWanted and os.clock() - E.tripWanted < 5)) and water() ~= nil
 				local ok, res = pcall(E.fishOnce)
+				E.catching = false
 				GF.fishText = ok and res or ("fishing error: " .. tostring(res))
 				if not ok then elog("fishing failed: " .. tostring(res)) end
 				pcall(E.fishShop)
@@ -2191,7 +2434,7 @@ do
 	end
 
 	-- reignition
-	GS.reigName = ""
+	GS.reigName, GS.reigKeep = "", false
 	GF.reigText = "-"
 	local function reignitable()
 		local ok, ids = pcall(E.Prog.GetReignitableItems)
@@ -2211,6 +2454,20 @@ do
 		local ok = E.request("Reignite", id)
 		GF.reigText = ok and ("reignited " .. E.nameOf(id)) or "the game refused (slots, Reincarnites or not unlocked yet)"
 	end) end
+
+	-- keep it reignited: again whenever its lives run out
+	local lastReig = -100
+	table.insert(E.ticks, function(now)
+		if not GS.reigKeep or now - lastReig < 10 then return end
+		lastReig = now
+		local id = E.findItem(GS.reigName, reignitable())
+		if not id or not E.ready("Reignite", id) then return end
+		local okL, lives = pcall(E.Prog.GetReignitedLives, LocalPlayer, id)
+		local okC, cur, cost = pcall(E.Prog.CalculateReignitionCost, id, LocalPlayer)
+		if okL and lives <= 0 and okC and E.affords(cur, cost) then
+			GF.reigText = (E.request("Reignite", id) and "reignited " or "the game refused ") .. E.nameOf(id)
+		end
+	end)
 
 	-- Christmas tree ornaments, workshop gifts
 	GS.autoTree, GS.autoPick = false, false
@@ -2301,6 +2558,263 @@ do
 	end)
 end
 
+------------------------------------------------------------------------------------------------ your base: placing, gifts, buttons
+-- Placing. PlaceItem({ { CFrame, Name = item id }, ... }, nil) puts down any number of items in one request; the server
+-- buys shop items you don't own. SellItem({ ids }, nil) sells them. Positions follow the game's own placing grid.
+--   * Placed items count towards the Architect milestone (GameStats.ManualPlaced, up to 50,000), which pays boxes,
+--     Cosmite and an item you can't get elsewhere. The placer puts down a batch of the cheapest shop item on free
+--     squares, sells it and repeats, one answer at a time, and stops at the last step.
+--   * Gift items (SpecialTags.Gift) only open while placed: OpenPlacedGift(placed id). Each copy you own opens once.
+--   * Button items multiply ores by a charge that builds up while you stand on them and drains when you don't. The
+--     client keeps that charge and tells the server (UpdateItemState), so Enos can keep every button charged,
+--     at the same speed as standing on it.
+do
+	GS.placer, GS.placeBatch, GS.openGifts, GS.holdButtons = false, 20, false, false
+	GF.placeText, GF.giftItemText, GF.buttonText = "-", "-", "-"
+	GF.placedCount = 0
+	local RequestItem
+	pcall(function() RequestItem = require(game:GetService("ReplicatedFirst").Client.Libraries.RequestItem) end)
+	local Gifts
+	pcall(function() Gifts = require(ReplicatedStorage.Libraries.Gifts) end)
+	local mainWorld = function() return LocalPlayer:GetAttribute("World") == nil end
+
+	-- an item's main part size, from the model the game's own RequestItem fetches (returning false drops the copy)
+	local sizes, asked = {}, {}
+	E.sizeOf = function(id)
+		if not sizes[id] and RequestItem and not (asked[id] and os.clock() - asked[id] < 20) then
+			asked[id] = os.clock()
+			task.spawn(pcall, RequestItem, id, function(model)
+				local p = model and (model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true))
+				if p then sizes[id] = p.Size end
+				return false
+			end)
+		end
+		local t0 = os.clock()
+		while not sizes[id] and os.clock() - t0 < 5 do task.wait() end
+		return sizes[id]
+	end
+	-- where the game would put it: snapped to the 3-stud grid from the plate's centre, kept on the plate
+	E.snap = function(plate, x, z, size)
+		local sx = x - (x % 3 - size.X % 6 / 2)
+		local sz = z - (z % 3 - size.Z % 6 / 2)
+		return math.clamp(sx, -plate.X / 2 + size.X / 2, plate.X / 2 - size.X / 2),
+			math.clamp(sz, -plate.Z / 2 + size.Z / 2, plate.Z / 2 - size.Z / 2)
+	end
+	local function free(cf, size)
+		local params = OverlapParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { LocalPlayer.Character }
+		for _, p in ipairs(Workspace:GetPartBoundsInBox(cf, size - Vector3.new(0.2, 0.2, 0.2), params)) do
+			if p.CanCollide or p.CanQuery then return false end
+		end
+		return true
+	end
+	-- up to `want` free spots for an item of this size on your base
+	E.freeSpots = function(size, want)
+		local tycoon = E.base()
+		local base = tycoon and tycoon:FindFirstChild("Base")
+		local out = {}
+		if not (base and base:IsA("BasePart")) or base.Size.X < size.X or base.Size.Z < size.Z then return out end
+		local top = base.CFrame * CFrame.new(0, base.Size.Y / 2, 0)
+		local stepX, stepZ = math.max(math.ceil(size.X / 3 - 1e-3), 1) * 3, math.max(math.ceil(size.Z / 3 - 1e-3), 1) * 3
+		local looked, lastX = 0, nil
+		for gx = -base.Size.X / 2 + size.X / 2, base.Size.X / 2 - size.X / 2 + 2.9, stepX do
+			local x = E.snap(base.Size, gx, 0, size)
+			if not lastX or x - lastX >= size.X - 0.01 then
+				lastX = x
+				local lastZ
+				for gz = -base.Size.Z / 2 + size.Z / 2, base.Size.Z / 2 - size.Z / 2 + 2.9, stepZ do
+					local _, z = E.snap(base.Size, 0, gz, size)
+					if not lastZ or z - lastZ >= size.Z - 0.01 then
+						lastZ = z
+						local cf = top * CFrame.new(x, size.Y / 2, z)
+						if free(cf, size) then out[#out + 1] = cf end
+						if #out >= want then return out end
+						looked += 1
+						if looked % 150 == 0 then task.wait() end
+					end
+				end
+			end
+		end
+		return out
+	end
+	-- place one kind of item at each spot; the ids the server gave them
+	E.place = function(id, spots)
+		local entries = {}
+		for i, cf in ipairs(spots) do entries[i] = { CFrame = cf, Name = id } end
+		E.placing = true
+		local a, b, d = E.request("PlaceItem", entries)
+		E.placing = false
+		local ids = {}
+		if type(d) == "table" then for _, r in pairs(d) do if type(r) == "table" and r.Id ~= nil then ids[#ids + 1] = r.Id end end
+		elseif type(a) == "table" then for _, r in pairs(a) do ids[#ids + 1] = type(r) == "table" and r.Id or r end end
+		return ids
+	end
+	local function cheapest()
+		local best, bestL
+		for id, it in pairs(E.Items.GetItemMap()) do
+			local t = type(it) == "table" and E.Tiers[it.Tier]
+			local l = type(t) == "table" and t.Shop == "Money" and it.Cost ~= nil and E.lg(it.Cost)
+			if l and (not bestL or l < bestL) then best, bestL = tostring(id), l end
+		end
+		return best
+	end
+
+	-- the Architect milestone
+	local function placedStat() return math.floor(E.count(E.getU("GameStats", "ManualPlaced"))) end
+	E.placeGoal = function()
+		local feats = E.Milestones and E.Milestones.Architect and E.Milestones.Architect.Feats
+		local last = type(feats) == "table" and feats[#feats]
+		return last and tonumber(last.Requirements[1][3]) or 50000
+	end
+	local spots, spotSize, batchOne, rounds, gainFrom = nil, nil, false, 0, nil
+	E.placeRound = function()
+		if placedStat() >= E.placeGoal() then
+			GS.placer = false
+			if TOGGLES.placer then TOGGLES.placer.set(false) end
+			return "done: the last Architect step is reached", 1
+		end
+		if not mainWorld() then return "paused: only on your main base", 2 end
+		if E.baseBusy then return "paused while your base is rebuilt", 0.5 end
+		local id = cheapest()
+		if not id then return "no shop item to place", 5 end
+		local size = E.sizeOf(id)
+		if not size then return "waiting for the item's model", 2 end
+		local want = batchOne and 1 or math.clamp(math.floor(GS.placeBatch), 1, 50)
+		if not spots or #spots < want or spotSize ~= size then spots, spotSize = E.freeSpots(size, want), size end
+		if #spots == 0 then spots = nil return "no free square on your base", 5 end
+		local use = table.move(spots, 1, math.min(want, #spots), 1, {})
+		if rounds == 0 then gainFrom = placedStat() end
+		local ids = E.place(id, use)
+		if #ids == 0 then spots = nil return "the game refused the spots; looking for others", 1.5 end
+		if #ids < #use then spots = nil end
+		GF.placedCount += #ids
+		if not E.request("SellItem", ids) then E.Net.send("WithdrawItem", ids) end
+		rounds += 1
+		-- if a whole batch only counts as one, go back to single items
+		if rounds == 5 and not batchOne and #use > 1 then
+			task.wait(1)
+			if placedStat() - gainFrom <= 5 then batchOne = true; elog("placer: a batch counts once, placing singly") end
+		end
+		return nil, 0
+	end
+	GF.placeLine = function()
+		return ("%s of %s"):format(E.short(placedStat()), E.short(E.placeGoal()))
+	end
+
+	-- gift items you own and haven't opened yet
+	E.giftItems = function()
+		local out = {}
+		if not Gifts then return out end
+		for id in pairs(E.group("Items")) do
+			local ok, left = pcall(function()
+				if not Gifts.Contents(id) or not Gifts.IsOpen(id, Workspace:GetServerTimeNow()) then return 0 end
+				return Gifts.Left(E.owned(id), E.count(E.getU("GiftsOpened", id)))
+			end)
+			if ok and left >= 1 then out[#out + 1] = { id = id, left = math.floor(left) } end
+		end
+		return out
+	end
+	local giftWait = {}
+	E.openGiftItem = function()
+		for _, g in ipairs(E.giftItems()) do
+			if (giftWait[g.id] or 0) < os.clock() then
+				local folder, placed, mine = E.itemsFolder(), nil, false
+				for _, m in ipairs(folder and folder:GetChildren() or {}) do if m.Name == g.id then placed = m:GetAttribute("Id"); break end end
+				if placed == nil then
+					if not mainWorld() or E.baseBusy then return false end
+					local size = E.sizeOf(g.id)
+					local at = size and E.freeSpots(size, 1) or {}
+					placed, mine = at[1] and E.place(g.id, at)[1], true
+					if placed ~= nil then task.wait(0.3) end
+				end
+				local r = placed ~= nil and E.request("OpenPlacedGift", placed)
+				if mine and placed ~= nil then E.Net.send("WithdrawItem", { placed }) end
+				if type(r) == "table" then GF.giftItemText = "opened " .. E.nameOf(g.id) return true end
+				giftWait[g.id] = os.clock() + 120
+				GF.giftItemText = placed == nil and ("no room to place " .. E.nameOf(g.id)) or ("the game wouldn't open " .. E.nameOf(g.id))
+			end
+		end
+		return false
+	end
+	GF.openGiftsNow = function() GF.queue(function()
+		table.clear(giftWait)
+		local n = 0
+		while n < 100 and E.openGiftItem() do n += 1; task.wait(0.4) end
+		if n > 0 then GF.giftItemText = ("opened %d gift%s"):format(n, n == 1 and "" or "s") elseif #E.giftItems() == 0 then GF.giftItemText = "no unopened gift items" end
+	end) end
+	GF.giftItemLine = function()
+		local n = 0
+		for _, g in ipairs(E.giftItems()) do n += g.left end
+		return n == 0 and "none" or tostring(n)
+	end
+	local lastGift = -100
+	table.insert(E.ticks, function(now)
+		if GS.openGifts and now - lastGift > 2 then lastGift = now; E.openGiftItem() end
+	end)
+
+	-- buttons: { most, charge a second, drain a second } in SpecialTags.Button
+	local buttons, listed, told = {}, -100, setmetatable({}, { __mode = "k" })
+	E.holdStep = function(now)
+		if now - listed > 3 then
+			listed = now
+			table.clear(buttons)
+			local map, folder = E.Items.GetItemMap(), E.itemsFolder()
+			for _, m in ipairs(folder and folder:GetChildren() or {}) do
+				local it = map[m.Name]
+				local b = it and type(it.SpecialTags) == "table" and it.SpecialTags.Button
+				if type(b) == "table" and tonumber(b[1]) and tonumber(b[2]) then buttons[#buttons + 1] = { m, tonumber(b[1]) - 1, tonumber(b[2]) } end
+			end
+		end
+		local full = 0
+		for _, b in ipairs(buttons) do
+			local m, most = b[1], b[2]
+			local id = m.Parent and m:GetAttribute("Id")
+			if id ~= nil and m:GetAttribute("SharedOwner") == nil then
+				m:SetAttribute("RemoteHold", os.clock())                 -- the game's own drain skips a held button
+				local at = tonumber(m:GetAttribute("State")) or 0
+				if at < most then
+					at = math.min(most, at + 0.25 * b[3])
+					E.Net.send("UpdateItemState", id, at)
+					m:SetAttribute("State", at)
+					told[m] = now
+				else
+					full += 1
+					if now - (told[m] or 0) > 15 then told[m] = now; E.Net.send("UpdateItemState", id, most) end
+				end
+			end
+		end
+		GF.buttonText = #buttons == 0 and "none on your base" or ("%d of %d fully charged"):format(full, #buttons)
+	end
+
+	local alive = true
+	task.spawn(function()
+		while alive do
+			if GS.placer and E.Net.ok and not E.quiet() then
+				local ok, text, pause = pcall(E.placeRound)
+				E.placing = false
+				if not ok then elog("placer: " .. tostring(text)); text, pause = "error: " .. tostring(text), 3 end
+				GF.placeText = text or "running"
+				task.wait(pause)
+			else
+				GF.placeText = "off"
+				rounds, spots = 0, nil
+				task.wait(0.3)
+			end
+		end
+	end)
+	task.spawn(function()
+		while alive do
+			if GS.holdButtons and E.Net.ok and E.Items and not E.quiet() then
+				local ok, err = pcall(E.holdStep, os.clock())
+				if not ok then elog("buttons: " .. tostring(err)); task.wait(5) end
+			else GF.buttonText = "off" end
+			task.wait(0.25)
+		end
+	end)
+	root:add(function() alive = false end)
+end
+
 ------------------------------------------------------------------------------------------------ Christmas minigames
 -- The workshop's minigames (Snowball, Shuffle, Sorting) report a log of play when they end: picks, sorts, hits,
 -- each with its time. The server replays that log against the round's seed (Libraries.Minigames schedules) and
@@ -2326,7 +2840,7 @@ do
 	local MAT = { Louie = -1, Robot = 1 }
 
 	-- the running game's object: a table with Rules and a Context naming the game
-	local inst, instAt = nil, -10
+	local inst, instAt, old = nil, -10, setmetatable({}, { __mode = "k" })
 	E.findGame = function()
 		if not getgc then return nil end
 		local ok, objs = pcall(getgc, true)
@@ -2335,7 +2849,7 @@ do
 			if type(t) == "table" then
 				local ctx = rawget(t, "Context")
 				if type(ctx) == "table" and rawget(t, "Rules") ~= nil and type(rawget(ctx, "Clock")) == "function"
-					and table.find(GF.MINIGAMES, rawget(ctx, "Minigame")) and rawget(t, "Janitor") ~= nil then
+					and table.find(GF.MINIGAMES, rawget(ctx, "Minigame")) and rawget(t, "Janitor") ~= nil and not old[t] then
 					return t
 				end
 			end
@@ -2404,7 +2918,7 @@ do
 	end
 	local PLAY = { Shuffle = E.playShuffle, Sorting = E.playSorting, Snowball = E.playSnowball }
 
-	local failed, lastPlaying, lastStart, sawGame = false, false, -100, false
+	local failed, lastPlaying, lastStart, sawGame, sawRun = false, false, -100, false, false
 	root:add(RunService.RenderStepped:Connect(function()
 		if not GS.miniPlay then inst = nil return end
 		local ok, err = pcall(function()
@@ -2416,7 +2930,7 @@ do
 					if TOGGLES.miniAgain then TOGGLES.miniAgain.set(false) end
 					GF.miniText = "the game didn't start a run (out of tickets?); Play Again is off"
 				end
-				inst, lastPlaying, sawGame = nil, false, false
+				inst, lastPlaying, sawGame, sawRun = nil, false, false, false
 				return
 			end
 			lastPlaying = true
@@ -2427,25 +2941,98 @@ do
 				if inst then sawGame = true; GF.miniText = "playing " .. tostring(inst.Context.Minigame) end
 				return
 			end
+			if inst.Running then sawRun = true end
 			local f = PLAY[inst.Context.Minigame]
 			if f then f(inst, inst.Context.Clock()) end
 		end)
 		if not ok and not failed then failed = true; elog("minigame error: " .. tostring(err)); notify("Minigames", tostring(err)) end
 	end))
-	-- play again: a new ticketed run once the last one is over (the server refuses when you're out of tickets)
+	-- Starting a run. The game's own start code has to run on one of the game's threads (its module loading and request
+	-- check both refuse an executor's), so Enos presses the game's MinigamePreview event, which the game handles
+	-- itself. That event only asks for practice runs, so while Enos is the one starting, the start request
+	-- (StartMinigame) is sent with "Ticketed" in its place. Runs you start yourself are left alone.
+	local ticketed, patched, why = false, false, nil
+	local function upsOf(f)
+		local ok, t = pcall(debug.getupvalues, f)
+		return ok and type(t) == "table" and t or {}
+	end
+	local function named(f, n)
+		for _, v in pairs(upsOf(f)) do if type(v) == "function" and debug.info(v, "n") == n then return v end end
+		return nil
+	end
+	local function previewEvent()
+		local ok, e = pcall(function() return RF.Client.Dependencies.OnLoad.Minigames.MinigamePreview end)
+		return ok and typeof(e) == "Instance" and e:IsA("BindableEvent") and e or nil
+	end
+	local function patch()
+		if patched then return true end
+		if not E.Net.ok then return false, E.Net.why end
+		if not debug.setupvalue then return false, "your executor has no debug.setupvalue" end
+		if not (E.Minigame and previewEvent()) then return false, "the game's minigames aren't loaded" end
+		local run = named(E.Minigame.Play, "Run")
+		local once = run and named(run, "RunOnce")
+		if not once then return false, "the game's start code wasn't found" end
+		local want = E.sha256("$StartMinigame")
+		for i, v in pairs(upsOf(once)) do
+			local id = type(v) == "table" and rawget(v, "ID")
+			if type(id) == "buffer" and buffer.tostring(id) == want then
+				local mine = { Invoke = function(_, name, mode) return E.Net.invoke("StartMinigame", name, ticketed and "Ticketed" or mode) end }
+				if not pcall(debug.setupvalue, once, i, mine) or upsOf(once)[i] ~= mine then return false, "the start request couldn't be changed" end
+				root:add(function() pcall(debug.setupvalue, once, i, v) end)
+				patched = true
+				return true
+			end
+		end
+		return false, "the start request wasn't found"
+	end
 	GF.miniStart = function()
 		if not (E.Minigame and E.Minigame.Play) then GF.miniText = "the game's minigame module isn't loaded" return end
 		if E.Minigame.IsPlaying() then GF.miniText = "a minigame is already running" return end
-		-- Play runs the game's own start code on this thread, and its requests go through the Communicator's caller
-		-- check. Only when that check would pass here (see E.threadCanRequire); otherwise you start it, Enos plays.
-		if E.threadCanRequire ~= true then GF.miniText = "start the minigame yourself: Enos plays it once it's running" return end
 		lastStart = os.clock()
-		GF.miniText = E.Minigame.Play(GS.miniGame, "Ticketed") and ("starting " .. GS.miniGame) or "the game won't start it right now"
-	end
-	table.insert(E.ticks, function()
-		if GS.miniPlay and GS.miniAgain and E.threadCanRequire == true and E.Minigame and not E.Minigame.IsPlaying() and os.clock() - lastStart > 12 then
-			pcall(GF.miniStart)
+		local ok, reason = patch()
+		if ok then
+			ticketed = true
+			previewEvent():Fire(GS.miniGame)
+			task.wait(0.2)
+			local going = E.Minigame.IsPlaying()
+			if not going then ticketed = false end
+			GF.miniText = going and ("starting " .. GS.miniGame) or "the game won't start it right now"
+			return
 		end
+		if reason ~= why then why = reason; elog("minigame start: " .. tostring(reason)) end
+		GF.miniText = "start the minigame yourself, Enos plays it (" .. tostring(reason) .. ")"
+	end
+	-- the results card waits for Play again or Leave: press Play again while that's switched on
+	local function pressAgain()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		for _, b in ipairs(pg and pg:GetDescendants() or {}) do
+			if b.Name == "Play again" and b:IsA("GuiButton") and b.Visible then
+				if firesignal then return (pcall(firesignal, b.Activated)) end
+				if getconnections then
+					local ok = false
+					for _, c in ipairs(getconnections(b.Activated)) do ok = pcall(function() c:Fire() end) or ok end
+					return ok
+				end
+			end
+		end
+		return false
+	end
+	local lastPress = -10
+	table.insert(E.ticks, function(now)
+		if not E.Minigame then return end
+		local playing = E.Minigame.IsPlaying()
+		if not playing and now - lastStart > 3 then ticketed = false end
+		if not (GS.miniPlay and GS.miniAgain) then return end
+		if playing then
+			if inst and not inst.Running and sawRun and now - lastPress > 3 then
+				if pressAgain() then
+					lastPress = now
+					old[inst], inst, sawRun = true, nil, false
+					GF.miniRuns += 1
+					GF.miniText = "run finished, playing again"
+				end
+			end
+		elseif now - lastStart > 12 then pcall(GF.miniStart) end
 	end)
 	GF.miniLine = function()
 		if not getgc then return "your executor has no getgc" end
@@ -2606,6 +3193,52 @@ do
 	end)
 end
 
+------------------------------------------------------------------------------------------------ autopilot
+-- One switch for everything that earns without costing you something you'd miss. Left for you to switch on: ascending
+-- (resets your lives), salvage, rerolls and reigniting, spending Cosmite, wishes, and minigames (they take the screen).
+do
+	GS.autopilot, GS.autoSet = false, ""
+	local LIST = { "autoRein", "reinSmart", "loadBp", "bpBuy", "autoChoice", "autoUpg", "upgMoney", "upgRein", "autoGift", "autoBoxes", "crates",
+		"autoMile", "autoCraft", "craftNewOnly", "holdButtons", "openGifts", "placer", "autoGiftMile", "autoExtras", "stormGifts", "autoLost",
+		"autoHandIn", "autoTree", "autoPick", "autoAppraise", "autoCheerShop", "autoFish", "fishGo", "fishSell", "fishUpg", "fishRod" }
+	GF.setAutopilot = function(v)
+		GS.autopilot = v
+		if v then
+			local changed = {}
+			for _, k in ipairs(LIST) do
+				if GS[k] == false then
+					GS[k] = true
+					changed[#changed + 1] = k
+					if TOGGLES[k] then TOGGLES[k].set(true) end
+				end
+			end
+			GS.autoSet = table.concat(changed, ",")
+		else
+			-- switch off what it switched on; anything you had on before stays on
+			for k in string.gmatch(GS.autoSet, "[^,]+") do
+				if type(GS[k]) == "boolean" then
+					GS[k] = false
+					if TOGGLES[k] then TOGGLES[k].set(false) end
+				end
+			end
+			GS.autoSet = ""
+		end
+		if GF.markDirty then GF.markDirty() end
+	end
+	GF.autoLine = function()
+		local on = 0
+		for _, k in ipairs(LIST) do if GS[k] then on += 1 end end
+		return ("%d of %d on"):format(on, #LIST)
+	end
+	GF.doingLine = function()
+		if E.quiet() then return "starting in a moment" end
+		if E.travelling then return "away: " .. E.travelling end
+		if E.baseBusy then return "rebuilding your base" end
+		if GS.autoRein then return GF.planText end
+		return GS.autopilot and "running" or "off"
+	end
+end
+
 ------------------------------------------------------------------------------------------------ click tracer
 -- For the first 40 clicks after loading, the session log gets what was under the mouse: the topmost objects in the
 -- game's screens (PlayerGui) and in Enos's (CoreGui), whether the game said it had handled the click, and whether
@@ -2655,15 +3288,19 @@ do
 		line("Game libraries", ready == "ready", ready)
 		local safe, why = E.safeToCall()
 		line("Game requests", safe, safe and "sent directly (the game's caller check is never run)" or why)
-		line("Game code from Enos", E.threadCanRequire == true, E.threadCanRequire and "can send (minigame start works)"
-			or "can't send from Enos's threads: start minigames yourself, Enos still plays them")
+		local missing = E.blueprintNeeds and E.blueprintNeeds(math.floor(GS.bpSlot))
+		line("Blueprint", missing ~= nil, missing and ("slot " .. math.floor(GS.bpSlot) .. " is saved") or ("slot " .. math.floor(GS.bpSlot) .. " is empty: save your layout in the game's Blueprints menu"))
 		local okData, loaded = pcall(function() return E.Data and E.Data:IsLoaded() end)
 		line("Your data", okData and loaded == true, okData and loaded and "loaded" or "not loaded yet")
 		line("Your base", E.base() ~= nil, E.base() and E.base().Name or "the game hasn't given you a base")
 		local world = LocalPlayer:GetAttribute("World")
 		line("World", true, world and tostring(world) or "main world")
-		line("Executor", getgc ~= nil and firetouchinterest ~= nil,
-			("getgc %s, firetouchinterest %s"):format(getgc and "yes" or "NO", firetouchinterest and "yes" or "NO"))
+		local lacks = {}
+		for _, f in ipairs({ { "getgc", getgc }, { "firetouchinterest", firetouchinterest }, { "fireproximityprompt", fireproximityprompt },
+			{ "getconnections", getconnections }, { "debug.setupvalue", debug.setupvalue } }) do
+			if not f[2] then lacks[#lacks + 1] = f[1] end
+		end
+		line("Executor", #lacks == 0, #lacks == 0 and "has everything Enos uses" or ("no " .. table.concat(lacks, ", ")))
 		local net = E.fishNet and E.fishNet()
 		line("Fishing channel", net == true, net and "found" or (E.Net.ok and "appears once you're in the fishing area" or E.Net.why))
 		line("Fishing rod", E.rod and E.rod() ~= nil, E.rod and E.rod() and "in your backpack" or "none: the tackle shop by the ice hole gives one")
@@ -2957,9 +3594,52 @@ end
 
 ------------------------------------------------------------------------------------------------ misc
 do
-	GS.autoSave = true
+	GS.autoSave, GS.antiAfk, GS.autoRejoin, GS.reload = true, true, true, true
+	-- Idle: Roblox kicks after 20 minutes without input, and the game's own Anti-Afk script reports you after 14.
+	-- A fake click handles the first; telling that script's input handler "there was input" handles the second.
+	local VirtualUser = ref(game:GetService("VirtualUser"))
+	root:add(LocalPlayer.Idled:Connect(function()
+		if GS.antiAfk then pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new()) end) end
+	end))
+	local awake, lastAwake = nil, -100
+	table.insert(E.ticks, function(now)
+		if not GS.antiAfk or not getconnections or now - lastAwake < 60 then return end
+		lastAwake = now
+		if not awake then
+			for _, c in ipairs(getconnections(UIS.InputBegan)) do
+				local ok, f = pcall(function() return c.Function end)
+				if ok and type(f) == "function" and string.find(debug.info(f, "s") or "", "Anti-Afk", 1, true) then awake = f; break end
+			end
+		end
+		if awake then pcall(awake) end
+	end)
 	local TeleportService = ref(game:GetService("TeleportService"))
 	GF.rejoin = function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end
+	-- dropped from the server: rejoin. Moved or rejoined for any reason: load Enos again on the other side.
+	local queueTeleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+	GF.canReload = queueTeleport ~= nil
+	local queued = false
+	root:add(LocalPlayer.OnTeleport:Connect(function()
+		if GS.reload and queueTeleport and not queued then
+			queued = true
+			pcall(GF.saveConfig)
+			pcall(queueTeleport, [[loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))()]])
+		end
+	end))
+	local rejoining = false
+	root:add(game:GetService("GuiService").ErrorMessageChanged:Connect(function(msg)
+		if not GS.autoRejoin or rejoining or not msg or msg == "" then return end
+		rejoining = true
+		elog("disconnected: " .. tostring(msg))
+		task.spawn(function()
+			while GS.autoRejoin do
+				task.wait(8)
+				pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
+				task.wait(20)
+			end
+			rejoining = false
+		end)
+	end))
 	GF.serverHop = function()
 		local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100"):format(game.PlaceId)
 		local data = HttpService:JSONDecode(game:HttpGet(url))
@@ -3171,29 +3851,40 @@ end
 
 -- Farm: reincarnating, blueprints, ascending
 local function buildFarm(cols)
+	local ap = Card(cols[1], "Autopilot", 0)
+	ToggleRow(ap, 1, true, "Automate Everything", "Switches on everything that earns, on every tab", GS.autopilot, GF.setAutopilot, "autopilot")
+	StatusRow(ap, 2, false, "Features", 1, GF.autoLine)
+	StatusRow(ap, 3, false, "Doing", 0.5, GF.doingLine)
+	SubLabel(ap, 4, "Left to you: ascending, salvage, rerolls, reigniting, spending Cosmite, wishes and minigames. Switching it off only switches off what it switched on.")
+
 	local s = Card(cols[1], "Your Progress", 1)
 	StatusRow(s, 1, true, "Life", 1, GF.lifeLine)
 	StatusRow(s, 2, false, "Money", 1, GF.moneyLine)
 	StatusRow(s, 3, false, "Reincarnation", 1, GF.priceLine)
 	StatusRow(s, 4, false, "Ascension", 2, GF.ascendLine)
-	StatusRow(s, 5, false, "Ores on Your Base", 1, GF.oreLine)
-	StatusRow(s, 6, false, "Game Link", 5, GF.ready)
+	StatusRow(s, 5, false, "Lives This Session", 1, GF.livesLine)
+	StatusRow(s, 6, false, "Ores on Your Base", 1, GF.oreLine)
+	StatusRow(s, 7, false, "Game Link", 5, GF.ready)
 
 	local r = Card(cols[1], "Auto Reincarnate", 2)
-	Flag(r, 1, true, "Auto Reincarnate", "As soon as you can afford it", "autoRein")
-	Num(r, 2, false, { "Wait to Skip (lives)", 0, 50, GS.minSkips, "", 0 }, "minSkips")
-	StatusRow(r, 3, false, "Most You Can Skip", 5, GF.skipCapLine)
-	ButtonRow(r, 4, { { "Reincarnate Now", "rotate-ccw", true, GF.reincarnateNow } })
-	StatusRow(r, 5, false, "Last", 0.5, function() return GF.reinText end)
-	SubLabel(r, 6, "Waiting lets money pile up past the price, so one reincarnation skips several lives.")
+	Flag(r, 1, true, "Auto Reincarnate", "Reincarnate on its own", "autoRein")
+	Flag(r, 2, false, "Smart Timing", "Wait for another skip only while that wins more lives an hour", "reinSmart")
+	Num(r, 3, false, { "Skips to Wait For (Smart off)", 0, 50, GS.minSkips, "", 0 }, "minSkips")
+	StatusRow(r, 4, false, "Most You Can Skip", 5, GF.skipCapLine)
+	StatusRow(r, 5, false, "Plan", 0.5, function() return GF.planText end)
+	ButtonRow(r, 6, { { "Reincarnate Now", "rotate-ccw", true, GF.reincarnateNow } })
+	StatusRow(r, 7, false, "Last", 0.5, function() return GF.reinText end)
 
 	local b = Card(cols[2], "Rebuild After", 1)
 	Flag(b, 1, true, "Load a Blueprint", "Rebuild your base right after reincarnating", "loadBp")
 	Flag(b, 2, false, "Buy What's Missing", "Buy the blueprint's missing shop items first", "bpBuy")
-	Num(b, 3, false, { "Blueprint Slot", 1, 10, GS.bpSlot, "", 0 }, "bpSlot")
-	ButtonRow(b, 4, { { "Load It", "undo-2", true, GF.loadBlueprintNow }, { "Buy Missing", "tag", false, GF.buyBlueprintNow } })
-	ButtonRow(b, 5, { { "Withdraw Whole Base", "log-out", false, GF.withdrawBase } })
-	SubLabel(b, 6, "Save your layout in the game's Blueprints menu first. Withdraw puts every placed item back in your inventory.")
+	Num(b, 3, false, { "First Blueprint (slot)", 1, 10, GS.bpSlot, "", 0 }, "bpSlot")
+	InputRow(b, 4, false, "Then, Once Affordable", "Bigger layouts in order, e.g. 2, 3", GS.bpLater, "none", function(t) GS.bpLater = t end)
+	StatusRow(b, 5, false, "First One Needs", 2, GF.needLine)
+	StatusRow(b, 6, false, "Now", 0.5, function() return GF.buildText end)
+	ButtonRow(b, 7, { { "Build Now", "undo-2", true, GF.loadBlueprintNow }, { "Buy Missing", "tag", false, GF.buyBlueprintNow } })
+	ButtonRow(b, 8, { { "Withdraw Whole Base", "log-out", false, GF.withdrawBase } })
+	SubLabel(b, 9, "Save your layouts in the game's Blueprints menu first. Enos places what you can afford, then fills in the rest as money comes in. Withdraw puts every placed item back in your inventory.")
 
 	local a = Card(cols[2], "Ascend", 2)
 	Flag(a, 1, true, "Auto Ascend", "Ascend once you have enough lives", "autoAscend")
@@ -3251,13 +3942,15 @@ local function buildShop(cols)
 	StatusRow(x, 2, false, "Price", 1, GF.boxCostLine)
 	Num(x, 3, false, { "How Many", 1, 50, GS.boxQty, "", 0 }, "boxQty")
 	ButtonRow(x, 4, { { "Buy Boxes", "tag", true, GF.buyBoxes } })
-	StatusRow(x, 5, false, "Last", 0.5, function() return GF.boxShopText end)
+	Flag(x, 5, false, "Keep Buying", "Buy this box whenever Cosmite is above the reserve", "autoBuyBox")
+	Num(x, 6, false, { "Cosmite to Keep", 0, 5000, GS.cosmiteKeep, "", 0 }, "cosmiteKeep")
+	StatusRow(x, 7, false, "Last", 0.5, function() return GF.boxShopText end)
 end
 
 -- Items: boxes you own, crafting, salvage
 local function buildItems(cols)
 	local x = Card(cols[1], "Boxes", 1)
-	Flag(x, 1, true, "Auto Open", "Open boxes you own, one every few seconds", "autoBoxes")
+	Flag(x, 1, true, "Auto Open", "Open every box you own", "autoBoxes")
 	ButtonRow(x, 2, { { "Open All Now", "check", true, GF.openAllNow } })
 	StatusRow(x, 3, false, "Boxes Owned", 2, GF.boxLine)
 	StatusRow(x, 4, false, "Last", 0.5, function() return GF.rewardText end)
@@ -3265,15 +3958,27 @@ local function buildItems(cols)
 	local c = Card(cols[1], "Crafting", 2)
 	Flag(c, 1, true, "Auto Craft", "Craft whatever your materials allow", "autoCraft")
 	Flag(c, 2, false, "Only New Items", "Skip things you already own", "craftNewOnly")
-	ButtonRow(c, 3, { { "Craft All Now", "check", false, GF.craftNow } })
-	StatusRow(c, 4, false, "Craftable", 2, GF.craftLine)
-	StatusRow(c, 5, false, "Last", 0.5, function() return GF.craftText end)
+	Flag(c, 3, false, "Keep One of Each", "Never use your last copy of a material", "craftKeep")
+	ButtonRow(c, 4, { { "Craft All Now", "check", false, GF.craftNow } })
+	StatusRow(c, 5, false, "Craftable", 2, GF.craftLine)
+	StatusRow(c, 6, false, "Last", 0.5, function() return GF.craftText end)
+
+	local gi = Card(cols[1], "Gift Items", 4)
+	Flag(gi, 1, true, "Auto Open", "Place each unopened gift item, open it, take it back", "openGifts")
+	StatusRow(gi, 2, false, "Unopened", 2, GF.giftItemLine)
+	ButtonRow(gi, 3, { { "Open Them Now", "check", false, GF.openGiftsNow } })
+	StatusRow(gi, 4, false, "Last", 0.5, function() return GF.giftItemText end)
+
+	local bt = Card(cols[2], "Button Items", 3)
+	Flag(bt, 1, true, "Keep Them Charged", "Every button on your base at once, as if you stood on it", "holdButtons")
+	StatusRow(bt, 2, false, "Buttons", 0.5, function() return GF.buttonText end)
 
 	local s = Card(cols[2], "Salvage", 1)
 	Flag(s, 1, true, "Allow Salvage", "Switch on, then press the button; it switches off again", "salvageArmed")
 	ButtonRow(s, 2, { { "Salvage Everything", "trash-2", false, GF.salvageAll } })
-	StatusRow(s, 3, false, "Last", 0.5, function() return GF.salvageText end)
-	SubLabel(s, 4, "The game's own salvage-all: one of each item and anything placed is kept, and ascension-proof items aren't touched.")
+	Flag(s, 3, false, "Auto Salvage", "Salvage your spares every two minutes", "autoSalvage")
+	StatusRow(s, 4, false, "Last", 0.5, function() return GF.salvageText end)
+	SubLabel(s, 5, "The game's own salvage-all: one of each item and anything placed is kept, and ascension-proof items aren't touched.")
 
 	local r = Card(cols[1], "Reroll Hunter", 3)
 	InputRow(r, 1, true, "Reroll", "The held item to spend", GS.rerollFrom, "Item name", function(t) GS.rerollFrom = t end)
@@ -3287,8 +3992,9 @@ local function buildItems(cols)
 	InputRow(g, 1, true, "Item", "A reignitable item, whole or part of its name", GS.reigName, "Item name", function(t) GS.reigName = t end)
 	StatusRow(g, 2, false, "Cost & Odds", 1, GF.reigLine)
 	ButtonRow(g, 3, { { "Reignite", "check", true, GF.reignite } })
-	StatusRow(g, 4, false, "Last", 0.5, function() return GF.reigText end)
-	SubLabel(g, 5, "Puts the item back in your reincarnation pool for some lives. Uses a reignition slot from the upgrade tree.")
+	Flag(g, 4, false, "Keep It Reignited", "Again whenever its lives run out", "reigKeep")
+	StatusRow(g, 5, false, "Last", 0.5, function() return GF.reigText end)
+	SubLabel(g, 6, "Puts the item back in your reincarnation pool for some lives. Uses a reignition slot from the upgrade tree.")
 end
 
 -- Rewards: gift, milestones, crates, codes
@@ -3304,6 +4010,13 @@ local function buildRewards(cols)
 	StatusRow(m, 3, false, "Ready", 2, GF.mileLine)
 	StatusRow(m, 4, false, "Last", 0.5, function() return GF.mileText end)
 
+	local pl = Card(cols[2], "Architect Milestone", 3)
+	Flag(pl, 1, true, "Place & Sell", "Places the cheapest item in batches and sells it again", "placer")
+	Num(pl, 2, false, { "Items per Batch", 1, 50, GS.placeBatch, "", 0 }, "placeBatch")
+	StatusRow(pl, 3, false, "Items Placed", 1, GF.placeLine)
+	StatusRow(pl, 4, false, "Now", 0.5, function() return GF.placeText end)
+	SubLabel(pl, 5, "Placed items count towards a milestone that pays boxes, Cosmite and an item of its own. It uses free squares, waits while your base is rebuilt and stops at the last step.")
+
 	local c = Card(cols[2], "Crates", 1)
 	Flag(c, 1, true, "Auto Collect", "Every crate and lucky block that drops, wherever it lands", "crates")
 	StatusRow(c, 2, false, "Collected", 1, function() return tostring(GF.crateCount) end)
@@ -3317,9 +4030,10 @@ local function buildRewards(cols)
 
 	local x = Card(cols[1], "More Rewards", 3)
 	Flag(x, 1, true, "Auto Gifting Milestones", "Claim each gifting milestone you've reached", "autoGiftMile")
-	ButtonRow(x, 2, { { "Claim Group, Plus & Referral", "check", false, GF.claimExtras } })
-	StatusRow(x, 3, false, "Last", 0.5, function() return GF.claimText end)
-	SubLabel(x, 4, "The server checks each one (group membership, Plus, referrals); anything you don't qualify for is just refused.")
+	Flag(x, 2, false, "Auto Group, Plus & Referral", "Try them now and every half hour", "autoExtras")
+	ButtonRow(x, 3, { { "Claim Group, Plus & Referral", "check", false, GF.claimExtras } })
+	StatusRow(x, 4, false, "Last", 0.5, function() return GF.claimText end)
+	SubLabel(x, 5, "The server checks each one (group membership, Plus, referrals); anything you don't qualify for is just refused.")
 end
 
 -- Event: Christmas
@@ -3331,15 +4045,16 @@ local function buildEvent(cols)
 	Flag(m, 4, false, "Wisps", "Notebook wisps", "markWisps")
 
 	local s = Card(cols[1], "Gift Storm", 2)
-	Flag(s, 1, true, "Collect Storm Gifts", "Visit every storm gift, then go back", "stormGifts")
+	Flag(s, 1, true, "Collect Storm Gifts", "Open every gift of a storm, then go back", "stormGifts")
 	StatusRow(s, 2, false, "Gifts Out", 1, GF.stormLine)
 
 	local l = Card(cols[2], "Lost Items", 1)
 	StatusRow(l, 1, true, "In This World", 1, GF.lostLine)
 	Flag(l, 2, false, "Auto Pick Up", "Press Pick Up for you when one is in reach", "autoPickup")
-	Flag(l, 3, false, "Auto Hand In", "Give found presents to the notebook", "autoHandIn")
-	ButtonRow(l, 4, { { "Go to Nearest", "play", true, GF.goLost }, { "Hand In", "check", false, GF.handInNow } })
-	StatusRow(l, 5, false, "Last", 0.5, function() return GF.lostText end)
+	Flag(l, 3, false, "Auto Find", "Go to each one in this world, pick it up, come back", "autoLost")
+	Flag(l, 4, false, "Auto Hand In", "Give found presents to the notebook", "autoHandIn")
+	ButtonRow(l, 5, { { "Go to Nearest", "play", true, GF.goLost }, { "Hand In", "check", false, GF.handInNow } })
+	StatusRow(l, 6, false, "Last", 0.5, function() return GF.lostText end)
 
 	local f = Card(cols[1], "Ice Fishing", 3)
 	Flag(f, 1, true, "Auto Fish", "Cast, hook and play every note on time, again and again", "autoFish")
@@ -3370,7 +4085,7 @@ local function buildEvent(cols)
 	local g = Card(cols[2], "Minigames", 4)
 	Flag(g, 1, true, "Auto Play", "Plays Shuffle, Sorting and Snowball for you when one is running", "miniPlay")
 	DropRow(g, 2, false, "Game", GF.MINIGAMES, GS.miniGame, function(v) GS.miniGame = v end, 140)
-	Flag(g, 3, false, "Play Again", "Start the next ticketed run when one ends; turns off when the game refuses", "miniAgain")
+	Flag(g, 3, false, "Play Again", "Press Play again after each ticketed run; off when the game refuses", "miniAgain")
 	ButtonRow(g, 4, { { "Start", "play", true, function() GF.queue(GF.miniStart) end } })
 	StatusRow(g, 5, false, "Now", 0.5, GF.miniLine)
 	SubLabel(g, 6, "It plays through the game's own controls with a person's reaction times, so the run log is real and the server accepts it.")
@@ -3439,7 +4154,7 @@ local function buildMisc(cols)
 	local ck = Card(cols[2], "Check Everything", 3)
 	ButtonRow(ck, 1, { { "Check Everything", "check", true, GF.runCheck }, { "Test Connection", "activity", false, GF.testConnection } })
 	StatusRow(ck, 2, false, "Result", 0.5, function() return GF.checkText end)
-	for i, name in ipairs({ "Game libraries", "Game requests", "Game code", "Your data", "Your base", "World", "Executor",
+	for i, name in ipairs({ "Game libraries", "Game requests", "Blueprint", "Your data", "Your base", "World", "Executor",
 		"Fishing channel", "Fishing rod", "Ice hole", "Minigames", "Christmas event", "Requests sent" }) do
 		StatusRow(ck, 2 + i, false, name, 1, GF.checkLine(i))
 	end
@@ -3459,6 +4174,12 @@ local function buildMisc(cols)
 	local sv = Card(cols[2], "Server", 2)
 	ButtonRow(sv, 1, { { "Rejoin", "rotate-ccw", false, GF.rejoin }, { "Server Hop", "server", true, GF.serverHop } })
 
+	local af = Card(cols[1], "Away From Keyboard", 3)
+	Flag(af, 1, true, "Anti-AFK", "Stops the idle kick and the game's own idle report", "antiAfk")
+	Flag(af, 2, false, "Auto Rejoin", "Rejoin when you're disconnected", "autoRejoin")
+	Flag(af, 3, false, "Reload Enos", GF.canReload and "Load Enos again after a rejoin or server move" or "Your executor can't run scripts after a teleport", "reload")
+	Num(af, 4, false, { "Automatic Requests a Minute", 20, 300, GS.reqLimit, "", 0 }, "reqLimit")
+
 	local cf = Card(cols[2], "Settings", 3)
 	ButtonRow(cf, 1, { { "Save", "save", true, GF.saveConfig }, { "Load", "undo-2", false, function() GF.loadConfig(false) end } })
 	Flag(cf, 2, false, "Auto-save", "Save every change automatically", "autoSave")
@@ -3467,10 +4188,10 @@ end
 
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
-	{ id = "farm", icon = "activity", name = "Farm", desc = "Reincarnate on its own, keep the best card, rebuild from a blueprint, and ascend.", build = buildFarm },
+	{ id = "farm", icon = "activity", name = "Farm", desc = "Automate everything, or just reincarnating, rebuilding and ascending.", build = buildFarm },
 	{ id = "upgrades", icon = "gauge", name = "Upgrades", desc = "Buy the upgrade tree as fast as you can afford it.", build = buildUpgrades },
 	{ id = "shop", icon = "tag", name = "Shop", desc = "Buy items and boxes, and see every currency you hold.", build = buildShop },
-	{ id = "items", icon = "square", name = "Items", desc = "Open boxes, craft, salvage, reroll and reignite.", build = buildItems },
+	{ id = "items", icon = "square", name = "Items", desc = "Boxes, gift items, crafting, salvage, buttons, reroll and reignite.", build = buildItems },
 	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily gift, milestones, crates, codes and other claims.", build = buildRewards },
 	{ id = "event", icon = "scan", name = "Event", desc = "The Christmas event: markers, gift storm, lost presents, ice fishing, minigames, ornaments, appraisal, Cheer shop, North Star and wishes.", build = buildEvent },
 	{ id = "travel", icon = "play", name = "Travel", desc = "Teleport to any base or named spot.", build = buildTravel },
