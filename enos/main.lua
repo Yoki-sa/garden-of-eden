@@ -7552,12 +7552,29 @@ do
 	local KILLERS = { Fire = true, Poison = true, Overload = true }
 	local watch = { live = {}, done = 0, lost = 0, by = {}, from = 0, from_ = {} }      -- from_: the same for each dropper
 	local function resetOres() watch.live, watch.done, watch.lost, watch.by, watch.from, watch.mine, watch.from_ = {}, 0, 0, {}, os.clock(), nil, {} end
+	watch.stat = { packets = 0, spawned = 0, mine = 0, gone = 0, from = {}, samples = {} }
+	-- should the game ever name droppers by something other than their Id: look for what it does use, once
+	local function learnNames()
+		local stat, folder = watch.stat, E.itemsFolder()
+		if watch.alias or not folder then return end
+		watch.alias = {}
+		local wanted = {}
+		for id in pairs(stat.from) do wanted[tostring(id)] = true end
+		for _, m in ipairs(folder:GetChildren()) do
+			local uid = m:GetAttribute("Id")
+			local ok, all = pcall(function() return m:GetAttributes() end)
+			for k, v in pairs(ok and type(all) == "table" and all or {}) do
+				if k ~= "Id" and uid ~= nil and wanted[tostring(v)] then watch.alias[tostring(v)] = tostring(uid) end
+			end
+		end
+	end
 	local function isMine(dropper)
 		if not watch.mine or os.clock() - watch.mineAt > 5 then
 			watch.mine, watch.mineAt = {}, os.clock()
 			for _, id in ipairs(E.baseItemIds()) do watch.mine[tostring(id)] = true end
 		end
-		return watch.mine[tostring(dropper)] == true
+		local name = tostring(dropper)
+		return watch.mine[name] == true or watch.alias ~= nil and watch.alias[name] ~= nil
 	end
 	local function readOres(b)
 		local len, at = buffer.len(b), 0
@@ -7571,7 +7588,12 @@ do
 		for _ = 1, n do
 			local id, from = u32(), u32()
 			if sim then at += 3 end
+			local stat = watch.stat
+			stat.spawned += 1
+			if stat.n == nil or stat.n < 40 then if stat.from[from] == nil then stat.n = (stat.n or 0) + 1 end stat.from[from] = true end
 			if isMine(from) then
+				stat.mine += 1
+				if watch.alias and watch.alias[tostring(from)] then from = watch.alias[tostring(from)] end
 				watch.live[id] = { from = from, on = {} }
 				local rec = watch.rec
 				if rec and rec.n < rec.most and (rec.per[from] or 0) < rec.each then
@@ -7596,7 +7618,7 @@ do
 				if seen and m > 0 and #seen.log < 400 then seen.log[#seen.log + 1] = { math.floor((os.clock() - seen.at) * 100 + 0.5) / 100, math.floor((math.log10(m) + x) * 1e4 + 0.5) / 1e4 } end
 				if sim then at += 2 end
 			end
-			if bit32.btest(f, 2) then at += 4; if ore then ore.sold = true end if seen then seen.sold = math.floor((os.clock() - seen.at) * 100 + 0.5) / 100 end end
+			if bit32.btest(f, 2) then at += 4; if ore then ore.sold = true end if seen then seen.sold = math.floor((os.clock() - seen.at) * 100 + 0.5) / 100 seen.gone = seen.sold watch.rec.ores[oid] = nil watch.rec.done += 1 end end
 			if bit32.btest(f, 4) then at += 8 end
 			if bit32.btest(f, 8) then
 				for _ = 1, u8() do
@@ -7641,9 +7663,16 @@ do
 			end
 		end
 	end
-	local function onOres(b)
-		if typeof(b) ~= "buffer" then return end
+	local function onOres(...)
+		local b, stat = nil, watch.stat
+		stat.packets += 1
+		for i = 1, select("#", ...) do local v = select(i, ...) if typeof(v) == "buffer" then b = v break end end
+		if not b then stat.shape = typeof((...)) return end
+		if watch.rec and #stat.samples < 6 and buffer.len(b) <= 1500 then
+			stat.samples[#stat.samples + 1] = (string.gsub(buffer.tostring(b), ".", function(c) return string.format("%02x", string.byte(c)) end))
+		end
 		local ok, err = pcall(readOres, b)
+		if not ok then stat.err = tostring(err) end
 		if not ok and not watch.failed then watch.failed = true; elog("builder: ore packets: " .. tostring(err)) end
 	end
 	-- share of your ores that were destroyed, and by what; nil until enough have finished
@@ -7990,10 +8019,25 @@ do
 		local J = P.glance(list)
 		local rec = { ores = {}, n = 0, done = 0, per = {}, most = 40, each = math.max(math.ceil(40 / drops), 2) }
 		watch.rec = rec
+		local had = { packets = watch.stat.packets, spawned = watch.stat.spawned }
+		watch.stat.samples, watch.stat.err, watch.stat.shape, watch.stat.from, watch.stat.n, why = {}, nil, nil, {}, 0, nil
+		if watch.alias and next(watch.alias) == nil then watch.alias = nil end
 		local t0, stop = os.clock(), math.clamp((J.time or 60) * 2 + 60, 90, 900)
 		local changed = false
-		while os.clock() - t0 < stop and rec.done < rec.most and not changed do
-			GF.measureText = ("watching: %d of %d ores through"):format(rec.done, rec.most)
+		while os.clock() - t0 < stop and rec.done < rec.most and not changed and not (rec.done >= 12 and os.clock() - t0 > (J.time or 60) * 1.3 + 30) do
+			local waited, stat = os.clock() - t0, watch.stat
+			if rec.n > 0 then GF.measureText = ("%d on the way, %d of %d through (about %s each)"):format(rec.n - rec.done, rec.done, rec.most, E.duration(J.time or 60))
+			elseif waited < 12 then GF.measureText = "waiting for the next ore to drop"
+			else
+				if stat.spawned - had.spawned > 20 then learnNames() end
+				why = stat.packets == had.packets and (E.Net.has and not E.Net.has("OreDelta") and "the game has no ore channel" or "no ore messages from the game")
+					or stat.shape and "ore messages in a shape I don't know: " .. tostring(stat.shape)
+					or stat.err and "can't read the ore messages: " .. tostring(stat.err)
+					or stat.spawned == had.spawned and "messages arrive, but no new ores: are your droppers running?"
+					or ("%d ores seen, none from your droppers"):format(stat.spawned - had.spawned)
+				GF.measureText = why
+				if waited > 45 then break end
+			end
 			task.wait(1)
 			local now = 0
 			for _, e in ipairs(E.readBase()) do now += e.x * 7 + e.z * 13 + e.r + (tonumber(e.id) or 0) * 0.37 end
@@ -8010,7 +8054,24 @@ do
 				ores[#ores + 1] = { from = o.from, log = o.log, fx = o.fx, sold = o.sold, gone = o.gone }
 			end
 		end
-		if #ores < 3 or #gaps == 0 then GF.measureText = changed and "the base changed while measuring" or "no ores came through" return false end
+		if #ores < 3 or #gaps == 0 then
+			if changed then GF.measureText = "the base changed while measuring" return false end
+			-- what did arrive, so the reason can be found: a few raw ore messages and the numbers on both sides
+			local from, stat = {}, watch.stat
+			for id in pairs(stat.from) do from[#from + 1] = id end
+			local keys = {}
+			local folder = E.itemsFolder()
+			local first = folder and folder:GetChildren()[1]
+			pcall(function() for k, v in pairs(first and first:GetAttributes() or {}) do keys[#keys + 1] = k .. "=" .. typeof(v) end end)
+			pcall(function()
+				folders()
+				measuredLines[#measuredLines + 1] = HttpService:JSONEncode({ kind = "orefail", version = game.PlaceVersion, why = why or "no ores came through", packets = stat.packets - had.packets, spawned = stat.spawned - had.spawned,
+					mine = stat.mine, seen = rec.n, through = rec.done, sold = #gaps, ores = table.move(rec.all or {}, 1, math.min(rec.n, 4), 1, {}), shape = stat.shape, err = stat.err, samples = stat.samples, from = from, ids = E.baseItemIds(), keys = keys, time = J.time, waited = os.clock() - t0 })
+				writefile(MEASURED, table.concat(measuredLines, "\n"))
+			end)
+			GF.measureText = (why or ("%d ores followed, only %d got through"):format(rec.n, rec.done)) .. "  ·  details saved"
+			return false
+		end
 		table.sort(gaps)
 		local gap = gaps[#gaps // 2 + 1]
 		E.oreGap = gap
