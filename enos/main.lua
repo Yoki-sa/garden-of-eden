@@ -1932,14 +1932,80 @@ end
 do
 	GS.autoCraft, GS.craftNewOnly, GS.craftKeep, GS.salvageArmed, GS.autoSalvage = false, true, true, false, false
 	GF.craftText, GF.salvageText = "-", "-"
+	-- Crafts you want, in the order you picked them: "id:how many you'll have then, ..." (kept as text, so it's saved with the rest)
+	GS.craftWant, GS.craftRare = "", 500
+	GF.wantText = "-"
+	E.wanted = function()
+		local out = {}
+		for id, n in string.gmatch(GS.craftWant, "([^:,]+):(%d+)") do out[#out + 1] = { id = id, target = tonumber(n) } end
+		return out
+	end
+	local function setWanted(list)
+		local t = {}
+		for i, w in ipairs(list) do t[i] = ("%s:%d"):format(w.id, w.target) end
+		GS.craftWant = table.concat(t, ",")
+		if GF.markDirty then GF.markDirty() end
+	end
+	E.toggleWanted = function(id)
+		local list = E.wanted()
+		for i, w in ipairs(list) do if w.id == id then table.remove(list, i) setWanted(list) return false end end
+		list[#list + 1] = { id = id, target = E.owned(id) + 1 }        -- one more than there is now
+		setWanted(list)
+		return true
+	end
+	local function recipeOf(id)
+		local r = E.Recipes and (E.Recipes[id] or E.Recipes[tonumber(id)])
+		return type(r) == "table" and type(r.Recipe) == "table" and #r.Recipe > 0 and r.Recipe or nil
+	end
+	-- What the wanted crafts take, the first one first: what's set aside for them (held), what's missing and for whom (lack), and what can
+	-- be crafted towards them in order, the parts before what they go into (todo).
+	E.craftPlan = function()
+		local plan = { held = {}, lack = {}, todo = {}, goals = {} }
+		local stock = {}
+		local function get(id, n, goal, path, depth)
+			if stock[id] == nil then stock[id] = E.owned(id) end
+			if depth > 0 then
+				local use = math.min(stock[id], n)
+				stock[id] -= use
+				plan.held[id] = (plan.held[id] or 0) + use
+				n -= use
+			end
+			if n <= 0 then return true end
+			local r = recipeOf(id)
+			if not r or path[id] or depth > 8 then
+				local l = plan.lack[id]
+				if not l then l = { n = 0, goal = goal.id, rank = goal.rank } plan.lack[id] = l end
+				l.n += n
+				goal.lack[#goal.lack + 1] = { id = id, n = n }
+				return false
+			end
+			path[id] = true
+			local whole = true
+			for _, need in ipairs(r) do
+				if not get(tostring(need[1]), math.max(tonumber(need[2]) or 1, 1) * n, goal, path, depth + 1) then whole = false end
+			end
+			path[id] = nil
+			if whole then plan.todo[#plan.todo + 1] = { id = id, goal = goal.id } end
+			return whole
+		end
+		for i, w in ipairs(E.wanted()) do
+			if E.owned(w.id) < w.target then
+				local goal = { id = w.id, rank = i, lack = {} }
+				plan.goals[#plan.goals + 1] = goal
+				get(w.id, 1, goal, {}, 0)
+			end
+		end
+		return plan
+	end
 	E.craftable = function()
 		local out = {}
+		local held = E.craftPlan().held                         -- what a wanted craft needs isn't there for the others
 		for id, r in pairs(E.Recipes or {}) do
 			if type(r) == "table" and type(r.Recipe) == "table" and #r.Recipe > 0 then
 				local n = math.huge
 				for _, need in ipairs(r.Recipe) do
 					local want = tonumber(need[2]) or 1
-					n = math.min(n, math.floor((E.owned(tostring(need[1])) - (GS.craftKeep and 1 or 0)) / math.max(want, 1)))
+					n = math.min(n, math.floor((E.owned(tostring(need[1])) - math.max(GS.craftKeep and 1 or 0, held[tostring(need[1])] or 0)) / math.max(want, 1)))
 				end
 				if n >= 1 and n < math.huge and (not GS.craftNewOnly or E.owned(tostring(id)) == 0) then
 					out[#out + 1] = { id = tostring(id), n = n }
@@ -1953,8 +2019,78 @@ do
 		local ok, map = pcall(function() return E.Items.GetItemMap() end)
 		return ok and type(map) == "table" and map[id] and tostring(map[id].Name) or id
 	end
-	local lastCraft = -100
+	local lastCraft, lastBuy = -100, -100
+	-- one step towards the wanted crafts: true when something was done
+	local function wantedStep()
+		local plan = E.craftPlan()
+		local list, done = E.wanted(), nil
+		for i = #list, 1, -1 do if E.owned(list[i].id) >= list[i].target then done = list[i].id table.remove(list, i) end end
+		if done then setWanted(list) GF.wantText = "got " .. name(done) end
+		for _, x in ipairs(plan.todo) do
+			local r, now = recipeOf(x.id), true
+			for _, need in ipairs(r) do if E.owned(tostring(need[1])) < math.max(tonumber(need[2]) or 1, 1) then now = false end end
+			if now and (E.manual or E.ready("Craft", x.id)) then
+				lastCraft = os.clock()
+				local ok = E.request("Craft", x.id, 1)
+				GF.craftText = (ok and "crafted " or "couldn't craft ") .. name(x.id) .. (x.goal ~= x.id and " for " .. name(x.goal) or "")
+				return ok and true or false
+			end
+		end
+		-- parts the money shop sells are bought, as long as they cost next to nothing
+		if os.clock() - lastBuy > 5 then
+			local map = E.Items.GetItemMap()
+			for id, l in pairs(plan.lack) do
+				local it = map[id] or map[tonumber(id)]
+				local tier = it and E.Tiers and E.Tiers[it.Tier]
+				if it and it.Cost ~= nil and type(tier) == "table" and tier.Shop == "Money" and E.affords("Money", it.Cost, l.n * 20) and (E.manual or E.ready("BuyItems")) then
+					lastBuy = os.clock()
+					if E.request("BuyItems", { [id] = l.n }) then GF.craftText = ("bought %d %s for %s"):format(l.n, name(id), name(l.goal)) return true end
+				end
+			end
+		end
+		return false
+	end
+	GF.wantLine = function()
+		local goals = E.craftPlan().goals
+		if #goals == 0 then return GS.craftWant == "" and "pick something from the list" or GF.wantText end
+		local out = {}
+		for i = 1, math.min(#goals, 3) do
+			local t = {}
+			for k = 1, math.min(#goals[i].lack, 4) do t[k] = ("%d %s"):format(goals[i].lack[k].n, name(goals[i].lack[k].id)) end
+			if #goals[i].lack > 4 then t[#t + 1] = ("%d more"):format(#goals[i].lack - 4) end
+			out[i] = name(goals[i].id) .. ": " .. (#t > 0 and "needs " .. table.concat(t, ", ") or "ready to craft")
+		end
+		if #goals > 3 then out[#out + 1] = ("and %d more"):format(#goals - 3) end
+		return table.concat(out, "\n")
+	end
+	GF.clearWanted = function() setWanted({}) GF.wantText = "-" end
+	-- everything that can be crafted, for the list in the window: { id, name, at = place among the wanted, have, of }
+	GF.craftList = function()
+		local map, place, out = E.Items.GetItemMap(), {}, {}
+		for i, w in ipairs(E.wanted()) do place[w.id] = i end
+		for id in pairs(E.Recipes or {}) do
+			id = tostring(id)
+			local r, it = recipeOf(id), map[id] or map[tonumber(id)]
+			if r and it then
+				local have, of = 0, 0
+				for _, need in ipairs(r) do
+					local want = math.max(tonumber(need[2]) or 1, 1)
+					have += math.min(E.owned(tostring(need[1])), want)
+					of += want
+				end
+				out[#out + 1] = { id = id, name = tostring(it.Name or id), at = place[id], have = have, of = of, own = E.owned(id) }
+			end
+		end
+		table.sort(out, function(a, b)
+			if (a.at or 1e9) ~= (b.at or 1e9) then return (a.at or 1e9) < (b.at or 1e9) end
+			local x, y = a.have / math.max(a.of, 1), b.have / math.max(b.of, 1)
+			if x ~= y then return x > y end
+			return a.name < b.name
+		end)
+		return out
+	end
 	E.craftOne = function()
+		if wantedStep() then return true end
 		local c
 		for _, x in ipairs(E.craftable()) do if E.manual or E.ready("Craft", x.id) then c = x; break end end
 		if not c then return false end
@@ -1969,6 +2105,7 @@ do
 	local lastSalvage = -100
 	table.insert(E.ticks, function(now)
 		if not GS.autoSalvage or now - lastSalvage < 120 then return end
+		if #E.craftPlan().goals > 0 then GF.salvageText = "paused: your wanted crafts may need those spares" return end
 		lastSalvage = now
 		GF.salvageText = E.request("SalvageAll") and "salvaged your spares" or "nothing to salvage"
 	end)
@@ -2516,12 +2653,48 @@ do
 	GS.autoChoice = false
 	GF.choiceText = "-"
 	local lastChoice = -10
-	E.claimChoice = function()
-		local ids = E.itemsIn(E.group("Choices"))
+	-- how rare an item is when you reincarnate: 1 in how many. nil if it isn't among what you can get
+	local odds, oddsAt = {}, -1e4
+	E.oddsOf = function(id)
+		if os.clock() - oddsAt > 60 then
+			odds, oddsAt = {}, os.clock()
+			local ok, pool = pcall(E.Prog.GetItemPool, LocalPlayer, nil, nil, nil, true)
+			if ok and type(pool) == "table" and type(pool.ItemRarities) == "table" and pool.Total and pool.Total > 0 then
+				for k, w in pairs(pool.ItemRarities) do if w > 0 then odds[tostring(k)] = pool.Total / w end end
+			end
+		end
+		return odds[tostring(id)]
+	end
+	local function shiny(id)
+		local it = map()[id]
+		local tier = it and E.Tiers and E.Tiers[it.Tier]
+		return it ~= nil and (it.Origin ~= nil or type(tier) == "table" and string.find(tostring(tier.Name), "Shiny") ~= nil)
+	end
+	-- Which of these to take (`ids`, best last). With Auto Craft on and crafts you want, what they still need comes first; only a
+	-- shiny or a really rare one goes before that. Returns it, why, and whether a wanted craft needs it.
+	E.bestOf = function(ids)
 		local best = ids[#ids]
-		if not best then return false end
+		if not (best and GS.autoCraft and E.craftPlan and GS.craftWant ~= "") then return best end
+		for i = #ids, 1, -1 do if shiny(ids[i]) then return ids[i], "it's shiny" end end
+		local rare, how
+		for _, id in ipairs(ids) do
+			local o = E.oddsOf(id)
+			if o and o >= GS.craftRare and (not how or o >= how) then rare, how = id, o end
+		end
+		if rare then return rare, "1 in " .. E.short(how) end
+		local lack, need, rank = E.craftPlan().lack, nil, math.huge
+		for _, id in ipairs(ids) do
+			local l = lack[tostring(id)]
+			if l and l.rank < rank then need, rank = id, l.rank end
+		end
+		if need then return need, "for " .. E.nameOf(lack[tostring(need)].goal), true end
+		return best
+	end
+	E.claimChoice = function(onlyNeeded)
+		local best, why, needed = E.bestOf(E.itemsIn(E.group("Choices")))
+		if not best or onlyNeeded and not needed then return false end
 		local ok = E.request("ClaimItem", best)
-		GF.choiceText = (ok and "kept " or "the game refused ") .. E.nameOf(best)
+		GF.choiceText = (ok and "kept " or "the game refused ") .. E.nameOf(best) .. (why and "  ·  " .. why or "")
 		return ok
 	end
 	GF.choiceLine = function()
@@ -2558,7 +2731,7 @@ do
 		local offered = E.itemsIn(E.group("Reroll"))
 		if #offered > 0 then
 			local want = GS.rerollWant ~= "" and E.findItem(GS.rerollWant, offered)
-			if GS.rerollWant == "" then want = offered[#offered] end
+			if GS.rerollWant == "" then want = E.bestOf(offered) end
 			if want then
 				local ok = E.request("ClaimRerollItem", want)
 				stop(ok and ("got %s after %d rolls, %d Reincarnites"):format(E.nameOf(want), tries, spent) or "the game refused the claim")
@@ -2709,7 +2882,8 @@ do
 	end) end
 
 	table.insert(E.ticks, function(now)
-		if GS.autoChoice and now - lastChoice > 3 then lastChoice = now; E.claimChoice() end
+		-- (a piece a wanted craft needs is kept even without Auto Keep the Best; a shiny or rare one next to it is then left to you)
+		if (GS.autoChoice or GS.autoCraft and GS.craftWant ~= "") and now - lastChoice > 3 then lastChoice = now; E.claimChoice(not GS.autoChoice) end
 		if GS.rerollOn then E.rerollStep() end
 		if GS.autoPick then E.pickStep() end
 		if (GS.autoTree or GS.autoGiftMile) and now - lastTree > 60 then
@@ -3599,6 +3773,7 @@ E.effects = function(X)
 	-- how careful to be: X.safe = the part of its time a deadly effect is trusted to leave an ore (0.7: a 10 s fire has to be
 	-- out, or the ore sold, within 7); X.again = items keep doing harm after their limit is used up, though no more good
 	local SAFE = X.safe or 1
+	local function trust(name) return SAFE < 1 and X.wary and X.wary[name] and math.min(SAFE, X.wary[name]) or SAFE end
 	local function lg10(n) n = tonumber(n) return n and n > 0 and math.log10(n) or 0 end
 	local function lgAdd(a, b)
 		if a < b then a, b = b, a end
@@ -3612,24 +3787,24 @@ E.effects = function(X)
 	-- only looks, or only matters to other things
 	local NOTHING = {} for _, k in ipairs({ "Color", "Material", "Shape", "Sparkling", "Starburst", "Plasma", "Coal", "Value Scanner", "Tag Scanner",
 		"Item Grant", "Shiny Odds", "Golden Goose", "Luminium", "Resource", "Mass Force", "Pretty Pink Princess", "Phoenix Flame",
-		"Cornered", "Cauldron Brew", "Anvils", "Directional", "Turn", "Ramp", "Gate", "Random Conveyor Speed", "Set Item Directional Velocity",
-		"Add Item Directional Velocity", "Initial Velocity", "Ore Filter", "Lap Counter", "Sender", "Receiver", "Soul Toll", "Static Specials", "Resize", "Prismatic", "Purity Visual", "Tag" }) do NOTHING[k] = true end
+		"Cornered", "Cauldron Brew", "Directional", "Turn", "Ramp", "Gate", "Random Conveyor Speed", "Set Item Directional Velocity",
+		"Add Item Directional Velocity", "Initial Velocity", "Ore Filter", "Lap Counter", "Sender", "Receiver", "Static Specials", "Resize", "Prismatic", "Purity Visual", "Tag" }) do NOTHING[k] = true end
 	-- can't be planned for, and why
 	local NEVER = { ["Axis of Time"] = "sends ores back in time", Condition = "only works during its event",
-		["Mysterious Collisions"] = "puts up invisible walls", ["Spider Spires"] = "holds one ore at a time", ["Ring of Swords"] = "does something different each time",
-		Amalgamate = "depends on its neighbours", ["Ore Stopper"] = "holds ores", Vehicle = "not a machine", Gift = "not a machine" }
+		["Mysterious Collisions"] = "puts up invisible walls", ["Spider Spires"] = "only works on one ore at a time", ["Ring of Swords"] = "does something different each time",
+		["Ore Stopper"] = "holds ores", Vehicle = "not a machine", Gift = "not a machine" }
 
 	-- worked out below; anything the game adds later is left alone until it's understood
 	local KNOWN = {} for _, k in ipairs({ "Attribute Process Reaction", "Base Multiplier", "Base Upgrade", "Blood Consumption", "Button", "Chance",
 		"Cheaty Roulette", "Cleanse", "Dedicated", "Delay", "Delayed Fortification", "Delayed Multiply", "Destroy Chance", "Destruction Immunity",
 		"Duplicate Ore", "Effect Affinity", "Effect Applications", "Effect Immunity", "Effect Reaction", "Effect Tag Count Reaction", "Empower", "Fire",
 		"Fish Scaling", "Flawless Scaling", "Freeze", "Fright", "Gift", "Gift Scaling", "Glitch", "Growth", "Hungry Pyre", "Item Age Reaction",
-		"Knock Scaling", "Multiple Effect Affinities", "Multiple Effect Immunities", "Multiple Effect Reactions", "Multiple Tag Reactions", "Multiply",
+		"Knock Scaling", "Multiple Effect Affinities", "Multiple Effect Immunities", "Amalgamate", "Multiple Effect Reactions", "Multiple Tag Reactions", "Multiply",
 		"Noodle Bites", "Overflow", "Overload", "Pass Scaling", "Placement Roll", "Poison", "Ramping Multiplier", "Ramping Multiplier Until Upgrade",
 		"Random Application", "Random Multiplier", "Robux Scaling", "Rollback", "Rougher Times", "Sacrifice", "Scale", "Shadowflame", "Skeletal Imbuement",
 		"Skill Scaling", "Smartypants", "Static Shock", "Stepped Upgrades", "Stuffing Scaling", "Tag Count Reaction", "Tag Death Chance", "Tag Reaction",
 		"Tailwind", "Time Reaction", "Density Change", "Density Reaction", "Compression", "Random Base Upgrade", "Collection Reaction", "Transparency", "Rekindled",
-		"Life Link", "Marked for Death", "Clear Applications", "Unique Fish Scaling", "Vehicle", "Weaken", "Windless Boost", "Wish Scaling" }) do KNOWN[k] = true end
+		"Life Link", "Marked for Death", "Clear Applications", "Soul Toll", "Anvils", "Unique Fish Scaling", "Vehicle", "Weaken", "Windless Boost", "Wish Scaling" }) do KNOWN[k] = true end
 
 	-- an item's effects for one of its upgrade zones: { name, values } with shiny bonuses worked in
 	local lists = {}
@@ -3667,7 +3842,8 @@ E.effects = function(X)
 		if name == "Random Base Upgrade" then return tonumber(a[1]) or 1 end
 		-- one ore is linked and the others give it a part of their value: not lost for good, but counted as gone
 		if name == "Life Link" then return 1 - math.clamp(((tonumber(a[2]) or 0.2) + (tonumber(a[3]) or 0.1)) / 2, 0, 0.9) end
-		if name == "Marked for Death" then return 1 - math.clamp(tonumber(a[2]) or 0, 0, 0.9) end
+		if name == "Amalgamate" then return 1 end                                                     -- borrows its neighbours' effects: not counted on
+		if name == "Anvils" then return (X.age or 1800) >= 60 and tonumber(a[1]) or 1 end            -- at its most after a few dozen ores
 		if name == "Collection Reaction" then return math.max((tonumber(a[1]) or 1) * (X.collection or 0), 0.01) end      -- x times the share of the collection you have
 		if name == "Rekindled" then return X.phoenix or 1 end                                        -- Reignited items, with a Reignition standing
 		if X.scaling then
@@ -3675,6 +3851,13 @@ E.effects = function(X)
 			if ok and tonumber(m) and m > 0 then return m end
 		end
 		return nil
+	end
+	-- several effects in one: { { name, arguments }, ... }
+	local function parts(name, a)
+		if name ~= "Multiple Applications" then return { { name, tab(a) } } end
+		local out = {}
+		for _, v in pairs(tab(a)) do v = tab(v) if v[1] then out[#out + 1] = { v[1], tab(v[2]) } end end
+		return out
 	end
 	local DEADLY = { Fire = true, Overload = true, Poison = true }
 	local HARMS = { Fire = true, Overload = true, Poison = true, Weaken = true, Delay = true, ["Noodle Bites"] = true, ["Destroy Chance"] = true, ["Tag Death Chance"] = true,
@@ -3720,12 +3903,18 @@ E.effects = function(X)
 							local p = name == "Chance" and (tonumber(c[1]) or 0) or 1
 							total += p
 							local x = c[2] == "Multiply" and tonumber(tab(c[3])[1]) or nil
-							if x then avg += p * x else easy = false; if HARMS[c[2]] then k.harm = true end end
+							if x then avg += p * x else
+								easy = false
+								for _, y in ipairs(parts(c[2], c[3])) do if HARMS[y[1]] then k.harm = true end end
+							end
 						end
 						if easy and total > 0 then k.easy = k.easy or {}; k.easy[name] = true; more(math.log10(name == "Chance" and math.max(avg + math.max(1 - total, 0), 1e-9) or avg / total)) else k.order = true end
 					else
 						k.order = true
 						if HARMS[name] then k.harm = true end
+						if name == "Placement Roll" then
+							for _, r in pairs(a) do for _, v in pairs(tab(tab(r)[2])) do if HARMS[tab(v)[1]] then k.harm = true end end end
+						end
 						if CURES[name] then k.cure = true end
 					end
 				end
@@ -3741,13 +3930,20 @@ E.effects = function(X)
 		return k
 	end
 
+	-- every effect it can put on an ore, however deep it's tucked away
 	F.gives = function(id)
 		local out = {}
+		local function deep(a, depth)
+			for _, v in pairs(tab(a)) do
+				if type(v) == "string" then out[v] = true elseif type(v) == "table" and depth < 6 then deep(v, depth + 1) end
+			end
+		end
 		for z = 0, 8 do if z == 0 or map[id]["SpecialTags" .. z] then
 			for _, x in ipairs(effectsOf(id, z > 0 and z or nil)) do
 				local name, a = x[1], x[2]
 				if name == "Delay" then out[tostring(a[2])] = true
-				elseif name == "Chance" or name == "Random Application" or name == "Effect Applications" then for _, c in pairs(a) do c = tab(c) if c[2] then out[tostring(c[2])] = true end end
+				elseif name == "Chance" or name == "Random Application" or name == "Placement Roll" then deep(a, 0)
+				elseif name == "Effect Applications" then for _, c in pairs(a) do c = tab(c) if c[2] then out[tostring(c[2])] = true end end
 				else out[name] = true end
 			end
 		end end
@@ -3844,42 +4040,49 @@ E.effects = function(X)
 			o.t = at
 			if late then
 				local l = table.remove(o.late, late)
-				if l.m then o.v += l.m else put(o, l.what, l.by, l.args, l.sure) end
+				if l.m then o.v += l.m else put(o, l.what, l.by, l.args, l.sure, l.p) end
 			elseif key then
 				local e = o.fx[key]
 				o.fx[key] = nil
-				if e.kill then strike(o, e.name, e.by) end
+				if e.kill then strike(o, e.name, e.by, e.p) end
 			else break end
 		end
 	end
 	F.advance = advance
 
 	local TIMED = { Empower = 1, Growth = 1, Weaken = 1, Overload = 1, Poison = 1, Shadowflame = 1, ["Skeletal Imbuement"] = 1, ["Static Shock"] = 1 }
-	-- an effect is put on the ore
-	put = function(o, name, by, a, sure)
-		a = tab(a)
-		for _, l in ipairs(o.like) do if l.name == name and l.n > 0 and l.ends >= o.t then o.v += l.m; l.n -= 1 end end
+	local function share(p, m) return p >= 0.999 and lg10(m) or lg10(1 - p + p * (tonumber(m) or 1)) end
+	-- an effect is put on the ore (p: on that share of the ores)
+	put = function(o, name, by, a, sure, p)
+		a, p = tab(a), p or 1
+		for _, l in ipairs(o.like) do if l.name == name and l.n > 0 and l.ends >= o.t then o.v += share(p, 10 ^ l.m); l.n -= p end end
 		local im = o.immune[name]
 		if im and im.n > 0 and im.ends >= (sure or o.t) then
-			im.n -= 1
+			im.n -= p
 			if DEADLY[name] or name == "Destroy" then o.notes[#o.notes + 1] = { by, name, "immunity" } end
 			return
 		end
-		if name == "Multiply" then o.v += lg10(a[1]) return end
-		if name == "Destroy" then strike(o, "Destroy", by) return end
+		if name == "Multiply" then o.v += share(p, a[1]) return end
+		if name == "Destroy" then strike(o, "Destroy", by, p) return end
 		if name == "Fire" then
 			local pyre = o.pyre
 			if pyre and pyre.n > 0 and pyre.ends >= (sure or o.t) then
-				o.v += pyre.m
-				pyre.n -= 1
+				o.v += share(p, 10 ^ pyre.m)
+				pyre.n -= p
 				o.notes[#o.notes + 1] = { by, name, "Hungry Pyre" }
 				return
 			end
-			if active(o, "Growth") then strike(o, "Fire", by) return end
-			if active(o, "Fire") then return end
+			if active(o, "Growth") then strike(o, "Fire", by, p) return end
+			do
+				local on = active(o, "Fire")
+				if on then                                               -- burning already; more of them now, if it was only some
+					if on.p then on.p = on.p + p - on.p * p if on.p >= 0.999 then on.p = nil end end
+					return
+				end
+			end
 			local dur = tonumber(a[1]) or 5
 			o.tags += math.floor(dur / 2)
-			o.fx.Fire = { name = "Fire", by = by, m = 0, done = 1, from = o.t, dur = dur, ends = o.t + dur * SAFE, kill = true, sure = sure }
+			o.fx.Fire = { name = "Fire", by = by, m = 0, done = 1, from = o.t, dur = dur, ends = o.t + dur * trust("Fire"), kill = true, sure = sure, p = p < 0.999 and p or nil }
 			return
 		end
 		if TIMED[name] then
@@ -3897,7 +4100,7 @@ E.effects = function(X)
 			o.tags += dur
 			local kill = name == "Overload" or name == "Poison"
 			if o.barren and m > 1 then m = 1 end
-			o.fx[key] = { name = name, by = by, m = lg10(m), done = 0, from = o.t + wait, dur = dur, ends = o.t + (wait + dur) * (kill and SAFE or 1), kill = kill, sure = sure }
+			o.fx[key] = { name = name, by = by, p = p < 0.999 and p or nil, m = share(p, m), done = 0, from = o.t + wait, dur = dur, ends = o.t + (wait + dur) * (kill and trust(name) or 1), kill = kill, sure = sure }
 		end
 	end
 
@@ -3917,31 +4120,32 @@ E.effects = function(X)
 	local function answer(o, name)
 		for _, l in ipairs(o.like) do if l.name == name and l.n > 0 and l.ends >= o.t then o.v += l.m; l.n -= 1 end end
 	end
-	local function outcomes(o, id, list, chance)                 -- one of several things happens: an average of them
+	-- One of several things happens. What it's worth counts as the average; what does harm is put on that share of the ores, so that a
+	-- cure, an immunity or a quick sale saves them just like any others.
+	local function outcomes(o, id, list, chance, only)
 		local total = 0
 		for _, c in pairs(list) do total += chance and (tonumber(tab(c)[1]) or 0) or 1 end
 		if total <= 0 then return end
-		local avg, sure = math.max(1 - total, 0), nil
-		if not chance then avg = 0 end
+		local avg, harm = chance and math.max(1 - total, 0) or 0, nil
 		for _, c in pairs(list) do
 			c = tab(c)
 			local p = chance and (tonumber(c[1]) or 0) or 1 / total
-			local name, a = c[2], tab(c[3])
 			local m = 1
-			if name == "Multiply" or name == "Empower" or name == "Growth" then m = tonumber(a[1]) or 1
-			elseif name == "Random Multiplier" then m = ((tonumber(a[1]) or 1) + (tonumber(a[2]) or 1)) / 2
-			elseif name == "Multiple Applications" then for _, v in pairs(a) do v = tab(v) if v[1] == "Multiply" or v[1] == "Empower" then m *= tonumber(tab(v[2])[1]) or 1 end end
-			elseif HARMS[name] then
-				if p > 0.5 then sure = { name, a } else
-					-- some ores get it: count those as lost unless the ore is protected
-					local im = o.immune[name]
-					if not (im and im.n > 0 and im.ends >= o.t) and not (name == "Fire" and o.pyre and o.pyre.n > 0) then strike(o, name, id, p) end
-				end
+			for _, x in ipairs(parts(c[2], c[3])) do
+				local name, a = x[1], x[2]
+				if name == "Multiply" or name == "Empower" or name == "Growth" then m *= tonumber(a[1]) or 1
+				elseif name == "Random Multiplier" then m *= ((tonumber(a[1]) or 1) + (tonumber(a[2]) or 1)) / 2
+				elseif HARMS[name] or name == "Destroy" or p > 0.999 then harm = harm or {}; harm[#harm + 1] = { name, a, p } end
 			end
 			avg += p * m
 		end
-		if avg > 0 then o.v += math.log10(avg) end
-		if sure then apply(o, id, sure[1], sure[2]) end
+		if avg > 0 and not only then o.v += math.log10(avg) end
+		for _, h in ipairs(harm or {}) do
+			if o.dead then return end
+			if TIMED[h[1]] or h[1] == "Fire" or h[1] == "Destroy" then put(o, h[1], id, h[2], nil, h[3])
+			elseif h[1] == "Destroy Chance" then strike(o, h[1], id, h[3] * math.clamp(tonumber(h[2][1]) or 0, 0, 1))
+			elseif h[3] > 0.999 and not only then apply(o, id, h[1], h[2]) end
+		end
 	end
 	-- something that was still to come (a Destroy with a fuse) is taken back
 	local function unlate(o, name, how)
@@ -3955,7 +4159,7 @@ E.effects = function(X)
 	end
 	local function immunity(o, name, dur, n)
 		local im = o.immune[name]
-		o.immune[name] = { n = tonumber(n) or INF, ends = o.t + (tonumber(dur) or INF) * SAFE }
+		o.immune[name] = { n = tonumber(n) or INF, ends = o.t + (tonumber(dur) or INF) * trust(name) }
 		if im and im.n == INF and im.ends == INF then o.immune[name] = im end
 		if active(o, name) then remove(o, name, "immunity"); o.immune[name].n -= 1 end
 	end
@@ -3966,13 +4170,12 @@ E.effects = function(X)
 		if NOTHING[name] or NEVER[name] then return end
 		if name == "Tag Reaction" then if had(o, a[2], a[3]) then o.v += lg10(a[1]) end
 		elseif name == "Multiple Tag Reactions" then for _, r in pairs(a) do r = tab(r) if r[2] and had(o, r[2], r[3]) then o.v += lg10(r[1]) end end
-		elseif name == "Effect Reaction" then if active(o, a[2]) then o.v += lg10(a[1]) end
-		elseif name == "Multiple Effect Reactions" then for _, r in pairs(a) do r = tab(r) if r[2] and active(o, r[2]) then o.v += lg10(r[1]) end end
+		elseif name == "Effect Reaction" then local e = active(o, a[2]) if e then o.v += share(e.p or 1, a[1]) end
+		elseif name == "Multiple Effect Reactions" then for _, r in pairs(a) do r = tab(r) local e = r[2] and active(o, r[2]) if e then o.v += share(e.p or 1, r[1]) end end
 		elseif name == "Tag Count Reaction" then o.v += lg10(climb(o.n, a))
 		elseif name == "Effect Tag Count Reaction" then o.v += lg10(climb(o.tags, a))
-		elseif name == "Attribute Process Reaction" then
-			local stacks = a[2] == "Shield" and o.shield or 0
-			o.v += lg10(1 + ((tonumber(a[1]) or 1) - 1) * math.min(stacks / math.max(tonumber(a[3]) or 1, 1e-9), 1))
+		elseif name == "Attribute Process Reaction" then o.owed = o.owed or {}; o.owed[id] = a      -- paid when it's sold
+		elseif name == "Soul Toll" then o.toll = o.toll or {}; o.toll[id] = lg10(a[1])              -- so is this, once enough ores have died
 		elseif name == "Blood Consumption" then
 			local any = false
 			for _, h in ipairs(HARMFUL) do if active(o, h) then remove(o, h, "Blood Consumption"); any = true end end
@@ -4004,13 +4207,15 @@ E.effects = function(X)
 			o.fx.Fire = nil
 			immunity(o, "Fire", a[1], a[2])
 			o.fx.Fire = burning
+			local long = tonumber(a[1]) or 5
+			o.fx.Freeze = { name = "Freeze", by = id, m = 0, done = 1, from = o.t, dur = long, ends = o.t + long }      -- some items react to it
 		elseif name == "Hungry Pyre" then
 			o.pyre = { m = lg10(a[1]), n = tonumber(a[2]) or 1, ends = o.t + (tonumber(a[3]) or INF) * SAFE }
 			if active(o, "Fire") then remove(o, "Fire", "Hungry Pyre"); o.v += o.pyre.m; o.pyre.n -= 1 end
 		elseif name == "Delayed Multiply" then o.late[#o.late + 1] = { at = o.t + (tonumber(a[2]) or 10), m = lg10(a[1]), by = id }
 		elseif name == "Delay" then
 			local wait = tonumber(a[1]) or 0
-			if wait <= 0 then put(o, a[2], id, { a[3] }) else o.late[#o.late + 1] = { at = o.t + wait * ((a[2] == "Destroy" or HARMS[a[2]]) and SAFE or 1), what = a[2], args = { a[3] }, by = id, sure = SAFE < 1 and HARMS[a[2]] and o.t + wait or nil } end
+			if wait <= 0 then put(o, a[2], id, { a[3] }) else o.late[#o.late + 1] = { at = o.t + wait * ((a[2] == "Destroy" or HARMS[a[2]]) and trust(a[2]) or 1), what = a[2], args = { a[3] }, by = id, sure = SAFE < 1 and HARMS[a[2]] and o.t + wait or nil } end
 		elseif name == "Ramping Multiplier" then
 			local from = o.ramp.every
 			if from then o.v += lg10(1 + ((tonumber(a[1]) or 1) - 1) * math.clamp((o.t - from) / math.max(tonumber(a[2]) or 1, 1e-9), 0, 1)) end
@@ -4043,7 +4248,7 @@ E.effects = function(X)
 			local p = math.clamp(tonumber(a[2]) or 0, 0, 1)
 			if not (o.immune.Weaken and o.immune.Weaken.n > 0) then o.v += lg10(1 - p + p * (tonumber(a[1]) or 1)) end
 		elseif name == "Fright" then o.v += lg10(1 + math.clamp(tonumber(a[1]) or 0, 0, 1) * ((tonumber(a[3]) or 1) - 1))
-		elseif name == "Effect Applications" then for _, r in pairs(a) do r = tab(r) if r[1] and active(o, r[1]) then if r[2] == "Destroy" then strike(o, "Destroy", id) else apply(o, id, r[2], tab(r[3])) end end end
+		elseif name == "Effect Applications" then for _, r in pairs(a) do r = tab(r) local e = r[1] and active(o, r[1]) if e then if r[2] == "Destroy" then put(o, "Destroy", id, nil, nil, e.p) else apply(o, id, r[2], tab(r[3])) end end end
 		elseif name == "Base Multiplier" then
 			o.once = o.once or {}
 			if not o.once[id] then o.once[id] = true; o.v += lg10(a[1]) end
@@ -4061,7 +4266,11 @@ E.effects = function(X)
 				avg += m
 				n += 1
 			end
-			if n > 0 and avg > 0 then o.v += math.log10(avg / n) end
+			if n > 0 and avg > 0 and not o.barren then o.v += math.log10(avg / n) end
+			for _, r in pairs(a) do for _, v in pairs(tab(tab(r)[2])) do
+				v = tab(v)
+				if not o.dead and (DEADLY[v[1]] or v[1] == "Destroy") then put(o, v[1], id, v[2], nil, 1 / math.max(n, 1)) end
+			end end
 		elseif TIMED[name] or name == "Fire" or name == "Destroy" then put(o, name, id, a) end
 	end
 
@@ -4092,21 +4301,8 @@ E.effects = function(X)
 		for _, e in ipairs(effectsOf(id, zone)) do
 			local name, a = e[1], e[2]
 			if STILL[name] and not (name == "Delay" and a[2] ~= "Destroy" and not HARMS[a[2]]) then apply(o, id, name, a)
-			elseif name == "Chance" or name == "Random Application" then
-				local n = 0
-				for _ in pairs(a) do n += 1 end
-				for _, c in pairs(a) do
-					c = tab(c)
-					if DEADLY[c[2]] or c[2] == "Destroy" then
-						local p = name == "Chance" and (tonumber(c[1]) or 0) or 1 / n
-						if p > 0.5 then put(o, c[2], id, c[3])
-						else
-							local im = o.immune[c[2]]
-							if not (im and im.n > 0 and im.ends >= o.t) and not (c[2] == "Fire" and o.pyre and o.pyre.n > 0) then strike(o, c[2], id, p) end
-						end
-					end
-				end
-			end
+			elseif name == "Chance" or name == "Random Application" then outcomes(o, id, a, name == "Chance", true)
+			elseif name == "Placement Roll" then apply(o, id, name, a) end
 			if o.dead then break end
 		end
 		o.barren = nil
@@ -4189,7 +4385,18 @@ E.effects = function(X)
 			extra = (X.lg(map[id].Value) or 0) + math.log10(X.shiny(id)) + X.furnaceBuff + F.kind(id).bonus
 			for _, e in ipairs(effectsOf(id)) do if not steady(e[1], e[2]) then apply(o, id, e[1], e[2]) end end
 			if o.dead then return nil end
+			local lost = 1 - 10 ^ o.live
+			for _, e in ipairs(effectsOf(id)) do
+				-- marked ores that would have been destroyed are sold here instead, for a multiple
+				if e[1] == "Marked for Death" and lost > 0.001 and lost < 0.99 then extra += lg10(1 + math.min(tonumber(e[2][2]) or 0, 1) * lost * (tonumber(e[2][1]) or 1) / (1 - lost)) end
+			end
 		end
+		for _, a in pairs(o.owed or {}) do                            -- for every protection that's left over
+			local im = a[2] == "Destroy Immunity" and o.immune.Destroy or nil
+			local stacks = a[2] == "Shield" and o.shield or im and im.ends >= o.t and im.n or 0
+			extra += lg10(1 + ((tonumber(a[1]) or 1) - 1) * math.clamp(stacks / math.max(tonumber(a[3]) or 1, 1e-9), 0, 1))
+		end
+		if o.toll and o.live < -0.002 then for _, m in pairs(o.toll) do extra += m end end      -- only a base that loses some ores fills it
 		return o.v + o.live + o.dup + math.log10(1 + o.rolls) + extra
 	end
 	-- the most an item could add on its own, for trying the promising ones first
@@ -4231,6 +4438,24 @@ E.planner = function(X)
 	Lanes[-1] = { 3, 1, 0, 0, 0, 1, 1, 1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, 0, 0 }              -- test drop point
 	Lanes[-2] = { 4, 0, 0, 0, 0, 6, 0.9, 6, 1, 0, 0, 0, 1, 0, 0, 0, -1, 0, 0, 0 }              -- test furnace
 	local INF = math.huge
+	-- a decoration that makes every Reignited item stronger while it stands (Phoenix Flame): down it goes when there's one to help
+	local embers
+	do
+		local best, helps = 1, false
+		for id, it in pairs(map) do
+			local t = type(it.SpecialTags) == "table" and it.SpecialTags or {}
+			if X.owned(id) > 0 then
+				if t.Rekindled ~= nil then helps = true end
+				local m = type(t["Phoenix Flame"]) == "table" and tonumber(t["Phoenix Flame"][1])
+				if m then
+					if type(it.ShinyTags) == "table" and it.ShinyTags["Phoenix Flame"] then m *= X.shiny(id) end
+					if m > best and it.Size then best, embers = m, id end
+				end
+			end
+		end
+		if helps and embers then X.phoenix = best else embers = nil end
+		if embers and not Lanes[tonumber(embers)] then Lanes[tonumber(embers)] = {} end
+	end
 	local careful = X.again or (X.safe or 1) < 1
 	local FX = E.effects(careful and setmetatable({ safe = 1, again = false }, { __index = X }) or X)
 	local lgAdd = FX.lgAdd
@@ -5677,7 +5902,7 @@ E.planner = function(X)
 	end
 
 	-- the best item for each tag: a second one with the same tag does nothing
-	local cashUps, mults, special, taken = {}, {}, {}, {}
+	local cashUps, mults, special, taken, twins = {}, {}, {}, {}, {}
 	for _, u in ipairs(ups) do u.hope = FX.hope(u.id, 20) end
 	table.sort(ups, function(a, b)
 		if a.hope ~= b.hope then return a.hope > b.hope end
@@ -5691,7 +5916,7 @@ E.planner = function(X)
 		end end
 		if u.cash then cashUps[#cashUps + 1] = u
 		elseif u.order then special[#special + 1] = u               -- placed later, by trying
-		elseif #u.free == 0 then leave(u.id, "same tag as a better one")
+		elseif #u.free == 0 then twins[#twins + 1] = u
 		else
 			for _, r in ipairs(u.free) do taken[r.tag] = true end
 			mults[#mults + 1] = u
@@ -7444,6 +7669,10 @@ E.planner = function(X)
 		end
 
 		if side then blocks[#blocks + 1] = tight and side.shared or side.block() end
+		if embers then
+			local w, d = cells(map[embers].Size.X), cells(map[embers].Size.Z)
+			blocks[#blocks + 1] = { list = { { id = embers, x = w / 2, z = d / 2, r = 0, w = w, d = d, role = "aura" } }, keep = {}, lo = 0, hi = w, bottom = 0, len = d }
+		end
 		if tight then
 			local make, area = pack(blocks, opt and opt.mix, opt and opt.cap, opt and opt.done)
 			if not make then return nil end
@@ -7859,8 +8088,12 @@ E.planner = function(X)
 			if (X.effort or 600) > 0 then squeeze(X.effort or 600, 110) end
 			count()
 		end
+		local tagged_ = {}
+		for id in pairs(inIt) do if map[id] and map[id].Type == "Upgrader" then for _, r in pairs(FX.rules(id)) do if not r.cash then tagged_[r.tag] = true end end end end
 		for _, u in ipairs(ups) do if not inIt[u.id] then
-			leave(u.id, u.harm and "costs more than it gives, even with a cure" or u.order and "its effect doesn't pay here" or u.cash and "another cash-limit upgrader does it faster" or "no room, or not worth its time")
+			local same = #u.rules > 0
+			for _, r in ipairs(u.rules) do if r.cash or not tagged_[r.tag] then same = false end end
+			leave(u.id, same and "an ore only gets this upgrade once, and a better version of it is in" or u.harm and "costs more than it gives, even with a cure" or u.order and "its effect doesn't pay here" or u.cash and "another cash-limit upgrader does it faster" or "no room, or not worth its time")
 		end end
 		for _, u in ipairs(furns) do if u.id ~= furn.id and not inIt[u.id] then leave(u.id, "a better furnace is used") end end
 		for _, u in ipairs(dups) do if not inIt[u.id] then leave(u.id, "no room left for it") end end
@@ -8049,6 +8282,37 @@ E.planner = function(X)
 			for _, d in ipairs(glitchy) do leave(d.id, "its ores jump back, and that costs more than it brings") end
 		end
 	end
+	-- Items that share an upgrade with a better one had to stand back. Where the better one didn't make it, they're next in line.
+	if winner and #twins > 0 and not X.purse then
+		local tries = 0
+		for _, u0 in ipairs(twins) do
+			local have, free = {}, false
+			for _, name in ipairs({ "cash", "loop", "once", "dups" }) do for _, u in ipairs(winner.design[name]) do for _, r in ipairs(u.rules or {}) do if not r.cash then have[r.tag] = true end end end end
+			u0.free = {}
+			for _, r in ipairs(u0.rules) do if not r.cash and not have[r.tag] then table.insert(u0.free, r) free = true end end
+			if free and tries < 6 and u0.hope > 0.1 then
+				local I = again()
+				if winner.best.furn then furn = winner.best.furn end
+				local top, list, at
+				for _, l in ipairs(I.D.laps > 1 and { I.D.loop, I.D.once } or { I.D.once }) do
+					for p = 1, #l + 1, math.max(math.ceil(#l / 10), 1) do
+						table.insert(l, p, u0)
+						local s2 = playSum(I.D)
+						table.remove(l, p)
+						if s2 > -INF and (not top or s2 > top) then top, list, at = s2, l, p end
+					end
+				end
+				if top and top > winner.result.income + 0.01 then
+					tries += 1
+					local c = table.clone(u0)
+					c.row = 1
+					table.insert(list, at, c)
+					I.s, I.used = playSum(I.D)
+					if #I.used > 0 then challenge(I, 4) end
+				end
+			end
+		end
+	end
 	-- a race: whatever the price is reached sooner without goes, one by one
 	if winner and X.goal and not X.purse then
 		local I = again()
@@ -8118,6 +8382,13 @@ E.planner = function(X)
 		end
 	end
 	if winner then
+		do                                                         -- nothing that's in the base is "left out"
+			local inIt, l = {}, {}
+			for _, e in ipairs(winner.list) do inIt[e.id] = true end
+			for _, x in ipairs(winner.left) do if not inIt[x.id] then l[#l + 1] = x end end
+			for _, u in ipairs(twins) do if not inIt[u.id] and X.owned(u.id) > 0 then l[#l + 1] = { id = u.id, why = "an ore only gets this upgrade once, and a better version of it is in" } end end
+			winner.left = l
+		end
 		P.late = X.start and X.start.late or false
 		for _, e in ipairs(winner.list) do for _, d in ipairs(drop) do if d.glitch and d.id == e.id then P.late = true end end end
 		best = winner.best
@@ -8148,7 +8419,7 @@ end
 do
 	GS.buildSpend, GS.buildUndo, GS.buildAuto, GS.baseIsOurs, GS.buildTrade, GS.buildTune, GS.buildRebirth = 50, true, false, false, 0, false, true
 	GF.lossText, GF.jumpText, GF.tuneText = "-", "-", "off"
-	local LEARNED = CACHE .. "/enos/learned.json"
+	local LEARNED = CACHE .. "/enos/caution.json"
 	GF.builderText, GF.designText, GF.nowText, GF.gainText = "-", "No design yet. Press Design My Base: nothing is placed until you press Build It.", "-", "-"
 	local OLD_FILE = CACHE .. "/enos/oldbase.json"
 	local lib = {}
@@ -8311,11 +8582,15 @@ do
 					local k = u8()
 					local name = FX_NAMES[bit32.band(k, 127)]
 					if seen and #seen.fx < 60 then seen.fx[#seen.fx + 1] = { math.floor((os.clock() - seen.at) * 100 + 0.5) / 100, name or k, bit32.btest(k, 128) and 1 or 0 } end
-					if ore and name and KILLERS[name] then ore.on[name] = bit32.btest(k, 128) and true or os.clock() end
+					if ore and name and KILLERS[name] then
+						if bit32.btest(k, 128) then ore.on[name] = { at = os.clock() } elseif ore.on[name] then ore.on[name].off = os.clock() end
+					end
 				end
 			end
 		end
 		if at + 2 > len then return end
+		local before, gone = 0, {}
+		for _ in pairs(watch.live) do before += 1 end
 		for _ = 1, u16() do
 			local id = u32()
 			local ore = watch.live[id]
@@ -8327,17 +8602,26 @@ do
 			end
 			if ore then
 				watch.live[id] = nil
-				watch.done += 1
-				local w = watch.from_[tostring(ore.from)]
-				if not w then w = { done = 0, lost = 0 } watch.from_[tostring(ore.from)] = w end
-				w.done += 1
-				if not ore.sold then
-					watch.lost += 1
-					w.lost += 1
-					local why = "nothing seen on it"
-					for name, v in pairs(ore.on) do if v == true or os.clock() - v < 0.3 then why = name end end
-					watch.by[why] = (watch.by[why] or 0) + 1
-				end
+				gone[#gone + 1] = ore
+			end
+		end
+		-- Ores that all go at once, or while the base is being changed, weren't destroyed by anything on it: the base was cleared.
+		-- They say nothing, and least of all that whatever happened to burn just then had killed them.
+		local unsold = 0
+		for _, ore in ipairs(gone) do if not ore.sold then unsold += 1 end end
+		if E.baseBusy or E.reining or os.clock() - watch.from < 1.5 or unsold >= 6 and unsold >= before * 0.25 then return end
+		for _, ore in ipairs(gone) do
+			watch.done += 1
+			local w = watch.from_[tostring(ore.from)]
+			if not w then w = { done = 0, lost = 0 } watch.from_[tostring(ore.from)] = w end
+			w.done += 1
+			if not ore.sold then
+				watch.lost += 1
+				w.lost += 1
+				local why, now = "nothing seen on it", os.clock()
+				-- nothing in the game kills sooner than this after it's put on
+				for name, e in pairs(ore.on) do if (e.off == nil or now - e.off < 0.3) and now - e.at > 1.8 then why = name end end
+				watch.by[why] = (watch.by[why] or 0) + 1
 			end
 		end
 	end
@@ -8360,18 +8644,28 @@ do
 		for why, n in pairs(watch.by) do if KILLERS[why] and (not most or n > most) then top, most = why, n end end
 		return watch.lost / watch.done, top, watch.done, most and most / watch.done or 0
 	end
-	-- items that burned ores on your real base whatever the sums said: never used again (until you clear the list)
+	-- What your real base teaches. When more ores burn than the sums say, the cure isn't quick enough: from then on it has to come
+	-- sooner (caution: a step for each effect). Only when the cure right behind it doesn't help either is an item left out.
 	local learned
-	local function bans()
+	local STEPS = { 0.5, 0.35, 0.22 }
+	local function lessons()
 		if not learned then
 			local ok, t = pcall(function() return isfile(LEARNED) and HttpService:JSONDecode(readfile(LEARNED)) end)
 			learned = ok and type(t) == "table" and t or {}
+			learned.level, learned.bans = type(learned.level) == "table" and learned.level or {}, type(learned.bans) == "table" and learned.bans or {}
 		end
 		return learned
 	end
+	local function bans() return lessons().bans end
+	local function keepLessons() pcall(function() folders(); writefile(LEARNED, HttpService:JSONEncode(lessons())) end) end
+	local function wary()
+		local out = {}
+		for name, l in pairs(lessons().level) do out[name] = STEPS[math.clamp(tonumber(l) or 1, 1, #STEPS)] end
+		return out
+	end
 	GF.forgetLearned = function()
-		learned = {}
-		pcall(function() folders(); writefile(LEARNED, HttpService:JSONEncode(learned)) end)
+		learned = { level = {}, bans = {} }
+		keepLessons()
 		GF.builderText = "forgotten: every item may be used again"
 	end
 
@@ -8392,7 +8686,7 @@ do
 			speed = (tonumber(stat("ConveyorSpeed", 1)) or 1) * (tonumber(ReplicatedStorage:GetAttribute("Speed")) or 1),
 			cashSpeed = tonumber(stat("CashgradeSpeed", 0)) or 0,
 			cashAdd = E.lg(stat("CashgradeLimit", 0)) or -math.huge, cashLow = E.lg(stat("CashgradeCap", 0)) or -math.huge,
-			cache = itemFacts, safe = 0.7, again = true, bans = bans(), name = E.nameOf, buttons = GS.holdButtons == true, trade = -math.log10(1 - math.clamp(GS.buildTrade, 0, 50) / 100),
+			cache = itemFacts, safe = 0.7, again = true, bans = bans(), wary = wary(), name = E.nameOf, buttons = GS.holdButtons == true, trade = -math.log10(1 - math.clamp(GS.buildTrade, 0, 50) / 100),
 			furnaceBuff = math.max(E.lg(stat("ProcessorBuff", 1)) or 0, 0) }
 		X.owned = function(id)
 			local n = owned[id]
@@ -8451,6 +8745,15 @@ do
 			return nil
 		end
 		X.shop = function(it) local t = E.Tiers and E.Tiers[it.Tier] return type(t) == "table" and t.Shop == "Money" end
+		do                                                         -- how many different Fusions, Evolutions, Reignited... you could have standing
+			local n = 0
+			for id, it in pairs(map) do
+				local tier = E.Tiers and E.Tiers[it.Tier]
+				local name = type(tier) == "table" and tostring(tier.Name) or ""
+				if E.owned(id) > 0 and (name:find("Fusion") or name:find("Evolution") or name:find("Reignited") or name:find("Conglomeration")) then n += 1 end
+			end
+			X.smart = n * 0.6
+		end
 		X.shiny = function(id)
 			local ok, m = pcall(function() return lib.ItemValues.ShinyMultiplier(id) end)
 			return ok and tonumber(m) and tonumber(m) > 0 and tonumber(m) or 1
@@ -9007,6 +9310,75 @@ do
 	-- the design is shown as soon as it's there; packing it tight comes after
 	GF.designNow = function() GF.queue(function() if E.designBase(true) then E.packDesign() GF.builderText = "design ready" end end) end
 	GF.buildNow = function() GF.queue(E.buildDesign) end
+	-- What would be worth crafting: the most promising items you have the materials for, and those only a little is missing for, are
+	-- each given to the planner as if you had one (without what goes into it), and the designs compared.
+	GF.adviceText = "press What Should I Craft"
+	E.craftAdvice = function()
+		if working then GF.adviceText = "busy designing: try again in a moment" return end
+		working = true
+		local ok, err = pcall(atSpeed, FAST, function()
+			local X0, why = E.builderInput()
+			if not X0 then error(why, 0) end
+			local FX = E.effects(setmetatable({ safe = 1, again = false }, { __index = X0 }))
+			local list = {}
+			for id, r in pairs(E.Recipes or {}) do
+				id = tostring(id)
+				local it = X0.map[id]
+				local kind = it and it.Type
+				if it and not it.World and it.Size and X0.owned(id) == 0 and type(r) == "table" and type(r.Recipe) == "table" and #r.Recipe > 0 and (kind == "Upgrader" or kind == "Dropper" or kind == "Processor") and not FX.kind(id).never then
+					local lack, uses = {}, {}
+					for _, need in ipairs(r.Recipe) do
+						local what, want = tostring(need[1]), tonumber(need[2]) or 1
+						uses[what] = want
+						if E.owned(what) < want then lack[#lack + 1] = ("%d %s"):format(want - E.owned(what), E.nameOf(what)) end
+					end
+					if #lack <= 1 then
+						local hope = kind == "Upgrader" and FX.hope(id, 1) or (X0.lg(it.Value) or 0) + math.log10(X0.shiny(id)) - (kind == "Dropper" and 2 or 0)
+						list[#list + 1] = { id = id, uses = uses, lack = lack, hope = hope - #lack * 0.5 }
+					end
+				end
+			end
+			if #list == 0 then GF.adviceText = "nothing new can be crafted with what you have" return end
+			table.sort(list, function(a, b) if a.hope ~= b.hope then return a.hope > b.hope end return a.id < b.id end)
+			local function earn(c)
+				local X = E.builderInput()
+				X.lazy, X.rounds, X.shuffle = true, 1, 800
+				if c then
+					local own = X.owned
+					X.owned = function(id) return id == c.id and 1 or math.max(own(id) - (c.uses[id] or 0), 0) end
+				end
+				local P = E.planner(X)
+				return P.list and P.result.income or -math.huge
+			end
+			GF.adviceText = "working out your best base first..."
+			local now, good = earn(nil), {}
+			for i = 1, math.min(#list, 8) do
+				GF.adviceText = ("trying %s (%d of %d)"):format(E.nameOf(list[i].id), i, math.min(#list, 8))
+				local with = earn(list[i])
+				if with > now + 0.04 then good[#good + 1] = { c = list[i], gain = with - now } end
+			end
+			table.sort(good, function(a, b) return a.gain > b.gain end)
+			local t = {}
+			E.advice = {}
+			for i = 1, math.min(#good, 4) do
+				E.advice[i] = good[i].c.id
+				local g = good[i]
+				t[i] = ("%s: %sx%s"):format(E.nameOf(g.c.id), E.short(10 ^ g.gain), #g.c.lack > 0 and " (still needs " .. table.concat(g.c.lack, ", ") .. ")" or "")
+			end
+			GF.adviceText = #t > 0 and table.concat(t, "\n") or "nothing you can craft would earn more than your best base does now"
+		end)
+		working = false
+		if not ok then GF.adviceText = tostring(err) end
+	end
+	-- (on a thread of its own: the other features go on meanwhile)
+	GF.adviseCrafts = function() task.spawn(function() E.craftAdvice() end) end
+	-- the ones it found go on the list of crafts you want
+	GF.wantAdvice = function()
+		local had, n = {}, 0
+		for _, w in ipairs(E.wanted and E.wanted() or {}) do had[w.id] = true end
+		for _, id in ipairs(E.advice or {}) do if not had[id] and E.toggleWanted then E.toggleWanted(id) n += 1 end end
+		GF.adviceText = n > 0 and ("%d added to Crafts You Want (Items tab)"):format(n) or "nothing to add: press What Should I Craft first"
+	end
 	GF.putBackNow = function() GF.queue(function() E.putBack() end) end
 	-- into a blueprint slot that has nothing in it; never over one of yours
 	GF.saveDesign = function() GF.queue(function()
@@ -9076,16 +9448,29 @@ do
 		if not X then return false end
 		local effects, list = E.planner(setmetatable({ judgeOnly = true }, { __index = X })).effects, E.readBase()
 		D = D or {}                                                 -- built before Enos was last started
-		local out = {}
-		for _, e in ipairs(list) do
-			if not bans()[e.id] and X.map[e.id] and effects.gives(e.id)[why] then
-				bans()[e.id] = ("its %s destroyed ores on your base"):format(string.lower(why))
-				out[#out + 1] = E.nameOf(e.id)
-			end
+		local givers, any = {}, false
+		for _, e in ipairs(list) do if X.map[e.id] and effects.gives(e.id)[why] then givers[e.id] = true any = true end end
+		if not any then return false end                           -- nothing here does that
+		local level = lessons().level
+		local said
+		if (level[why] or 0) < #STEPS then
+			level[why] = (level[why] or 0) + 1
+			said = ("%s was destroying ores, so now its cure comes sooner"):format(why)
+		else
+			-- the last one an ore meets: with its cure right behind it, it still burns
+			local last
+			local judge = E.planner(setmetatable({ judgeOnly = true }, { __index = X }))
+			for _, e in ipairs(list) do if X.map[e.id] and X.map[e.id].Type == "Dropper" then
+				local st = judge.story(list, e.uid)
+				for _, ev in ipairs(st and st.events or {}) do if givers[ev[2]] and ev[3] == 1 then last = ev[2] end end
+				if last then break end
+			end end
+			last = last or next(givers)
+			bans()[last] = ("its %s kept destroying ores, even with the cure right behind it"):format(string.lower(why))
+			said = ("%s was destroying ores, so it's rebuilt without %s"):format(why, E.nameOf(last))
 		end
-		if #out == 0 then return false end
-		pcall(function() folders(); writefile(LEARNED, HttpService:JSONEncode(bans())) end)
-		elog(("builder: %s destroyed %.0f%% of %d ores; leaving out %s"):format(why, part * 100, n, table.concat(out, ", ")))
+		keepLessons()
+		elog(("builder: %s destroyed %.0f%% of %d ores: %s"):format(why, part * 100, n, said))
 		if E.farming() then                                        -- the farming part designs again by itself
 			E.farm.plan, E.farm.stand, E.farm.failed = nil, nil, nil
 			resetOres()
@@ -9100,7 +9485,7 @@ do
 			E.buildDesign()
 			fixes = nil
 			if watching and undo then watching.before, watching.list = undo.before, undo.list end     -- still measured against the base before all this
-			GF.builderText = ("%s was destroying ores, so it's rebuilt without %s"):format(why, table.concat(out, ", "))
+			GF.builderText = said
 		elseif D.before and #D.before > 0 then
 			E.putBack(("%s was destroying ores, so the base you had is back"):format(why), D.before)
 		end
@@ -10792,7 +11177,7 @@ local function buildFarm(cols)
 	SubLabel(a, 2, "Ascending resets your lives and puts some items into escrow, like the game's own button.")
 
 	local c = Card(cols[1], "Reincarnation Choices", 3)
-	Flag(c, 1, true, "Auto Keep the Best", "Take the best card offered after reincarnating", "autoChoice")
+	Flag(c, 1, true, "Auto Keep the Best", "Take the best card offered after reincarnating, or what the crafts you want need (Items tab)", "autoChoice")
 	StatusRow(c, 2, false, "Offered", 1, GF.choiceLine)
 	ButtonRow(c, 3, { { "Keep the Best Now", "check", false, GF.claimChoiceNow } })
 	StatusRow(c, 4, false, "Last", 0.5, function() return GF.choiceText end)
@@ -10874,12 +11259,63 @@ local function buildItems(cols)
 	StatusRow(x, 4, false, "Last", 0.5, function() return GF.rewardText end)
 
 	local c = Card(cols[1], "Crafting", 2)
-	Flag(c, 1, true, "Auto Craft", "Craft whatever your materials allow", "autoCraft")
+	Flag(c, 1, true, "Auto Craft", "Crafts You Want first, then whatever your materials allow", "autoCraft")
 	Flag(c, 2, false, "Only New Items", "Skip things you already own", "craftNewOnly")
 	Flag(c, 3, false, "Keep One of Each", "Never use your last copy of a material", "craftKeep")
 	ButtonRow(c, 4, { { "Craft All Now", "check", false, GF.craftNow } })
 	StatusRow(c, 5, false, "Craftable", 2, GF.craftLine)
 	StatusRow(c, 6, false, "Last", 0.5, function() return GF.craftText end)
+
+	local w = Card(cols[2], "Crafts You Want", 2)
+	SubLabel(w, 1, "Click what you want, the most important first. With Auto Craft on, these come before everything else: their parts are kept and crafted, and the item you keep after reincarnating is one they need, unless a shiny or a really rare one is offered.")
+	local find = InputRow(w, 2, true, "Find", "Part of a name", "", "Item name", function() end)
+	local box = new("ScrollingFrame", { Size = UDim2.new(1, 0, 0, 252), BackgroundColor3 = C.field, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = C.g1,
+		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, LayoutOrder = 3, Parent = w })
+	corner(box, 9) stroke(box, C.line2)
+	new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = box })
+	new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4), PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 7), Parent = box })
+	local none = text({ Text = "", TextColor3 = C.g2, Size = UDim2.new(1, 0, 0, 34), TextXAlignment = Enum.TextXAlignment.Center, LayoutOrder = 0, Visible = false, Parent = box })
+	local rows = {}
+	local function refresh()
+		local ok, list = pcall(GF.craftList)
+		list = ok and list or {}
+		local filter, shown, seen = string.lower(find.Text), 0, {}
+		for i, e in ipairs(list) do
+			seen[e.id] = true
+			local r = rows[e.id]
+			if not r then
+				r = {}
+				r.btn = new("TextButton", { Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = C.ink, BackgroundTransparency = 1, Text = "", Parent = box })
+				corner(r.btn, 7)
+				r.n = text({ TextSize = 12, FontFace = F(Enum.FontWeight.SemiBold), TextColor3 = C.ink, Size = UDim2.new(0, 24, 1, 0), TextXAlignment = Enum.TextXAlignment.Center, Parent = r.btn })
+				r.name = text({ Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -104, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, Parent = r.btn })
+				r.have = text({ TextSize = 12, TextColor3 = C.g2, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -6, 0, 0), Size = UDim2.new(0, 68, 1, 0), TextXAlignment = Enum.TextXAlignment.Right, Parent = r.btn })
+				r.btn.MouseEnter:Connect(function() if not r.on then r.btn.BackgroundTransparency = 0.95 end end)
+				r.btn.MouseLeave:Connect(function() r.btn.BackgroundTransparency = r.on and 0.9 or 1 end)
+				r.btn.MouseButton1Click:Connect(function() E.toggleWanted(e.id) refresh() end)
+				rows[e.id] = r
+			end
+			r.on = e.at ~= nil
+			r.btn.LayoutOrder = i
+			r.btn.Visible = filter == "" or string.find(string.lower(e.name), filter, 1, true) ~= nil
+			if r.btn.Visible then shown += 1 end
+			r.btn.BackgroundTransparency = r.on and 0.9 or 1
+			r.n.Text = r.on and tostring(e.at) or ""
+			r.name.Text = e.name
+			r.name.TextColor3 = r.on and C.ink or C.g3
+			r.have.Text = ("%d of %d"):format(e.have, e.of)
+		end
+		for id, r in pairs(rows) do if not seen[id] then r.btn:Destroy() rows[id] = nil end end
+		none.Visible = shown == 0
+		none.Text = #list == 0 and "the recipes aren't loaded yet" or "nothing by that name"
+	end
+	find:GetPropertyChangedSignal("Text"):Connect(refresh)
+	refresh()
+	local since = 0
+	panelMaid:add(RunService.Heartbeat:Connect(function(dt) since += dt if since > 3 then since = 0 refresh() end end))
+	StatusRow(w, 4, false, "Still Needed", 1, GF.wantLine)
+	Num(w, 5, false, { "Really Rare Is 1 In", 20, 10000, GS.craftRare, "", 0 }, "craftRare")
+	ButtonRow(w, 6, { { "Clear List", "trash-2", false, function() GF.clearWanted() refresh() end } })
 
 	local gi = Card(cols[1], "Gift Items", 4)
 	Flag(gi, 1, true, "Auto Open", "Place each unopened gift item, open it, take it back", "openGifts")
@@ -11062,11 +11498,16 @@ local function buildBuilder(cols)
 	Num(o, 2, false, { "Income to Give Up for Space (%)", 0, 50, GS.buildTrade, "", 0 }, "buildTrade")
 	Flag(o, 3, false, "Undo If Worse", "Put your base back if the new one earns less, or nothing, once it's warmed up", "buildUndo")
 	ButtonRow(o, 4, { { "Put My Old Base Back", "undo-2", false, GF.putBackNow }, { "Save to a Free Blueprint", "save", false, GF.saveDesign } })
-	ButtonRow(o, 5, { { "Forget Banned Items", "undo-2", false, GF.forgetLearned }, { "Save Item Data", "save", false, GF.saveCatalogue } })
+	ButtonRow(o, 5, { { "Forget What It Learned", "undo-2", false, GF.forgetLearned }, { "Save Item Data", "save", false, GF.saveCatalogue } })
 	StatusRow(o, 6, false, "Item Data", 1, function() return GF.catalogueText end)
 	StatusRow(o, 7, false, "Real Ores vs Sums", 1, function() return GF.measureText end)
 	ButtonRow(o, 8, { { "Measure Real Ores", "gauge", false, GF.measureNow } })
-	SubLabel(o, 9, "Bases are always packed as tight as they go without losing income; giving up a few percent saves more room. If fire, poison or overload destroys ores on a base it built, it bans the items doing it and rebuilds without them. It only buys items sold for money.")
+	SubLabel(o, 9, "Bases are always packed as tight as they go without losing income; giving up a few percent saves more room. If fire, poison or overload really destroys ores on a base it built, it puts the cure sooner and rebuilds; only an item that keeps burning ores with its cure right behind it is left out. It only buys items sold for money.")
+
+	local cr = Card(cols[2], "Worth Crafting", 2)
+	SubLabel(cr, 1, "Tries the best items your materials allow, or nearly allow, in a design of your base, one by one. It takes a few minutes and changes nothing.")
+	ButtonRow(cr, 2, { { "What Should I Craft?", "gauge", true, GF.adviseCrafts }, { "Want These", "check", false, GF.wantAdvice } })
+	TextBlock(cr, 3, 0.5, function() return GF.adviceText end)
 
 	local w = Card(cols[2], "The Design", 1)
 	TextBlock(w, 1, 1, function() return GF.designText end)
