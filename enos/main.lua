@@ -3872,6 +3872,10 @@ E.effects = function(X)
 		return start + ((tonumber(a[1]) or 1) - start) * math.clamp((count - above) / span, 0, 1)
 	end
 	local apply
+	-- affinities answer to any effect put on the ore, the friendly ones too
+	local function answer(o, name)
+		for _, l in ipairs(o.like) do if l.name == name and l.n > 0 and l.ends >= o.t then o.v += l.m; l.n -= 1 end end
+	end
 	local function outcomes(o, id, list, chance)                 -- one of several things happens: an average of them
 		local total = 0
 		for _, c in pairs(list) do total += chance and (tonumber(tab(c)[1]) or 0) or 1 end
@@ -3931,7 +3935,7 @@ E.effects = function(X)
 			for _, r in pairs(a) do r = tab(r) if r[2] then o.like[#o.like + 1] = { name = r[2], m = lg10(r[1]), ends = o.t + (tonumber(r[3]) or INF), n = tonumber(r[4]) or INF } end end
 		elseif name == "Destruction Immunity" then o.shield += tonumber(a[1]) or 1
 		elseif name == "Rougher Times" then if not o.shrug then o.shrug = { p = math.clamp(tonumber(a[1]) or 0, 0, 1), n = tonumber(a[2]) or INF } end
-		elseif name == "Freeze" then immunity(o, "Fire", a[1], a[2])
+		elseif name == "Freeze" then answer(o, "Freeze"); immunity(o, "Fire", a[1], a[2])
 		elseif name == "Hungry Pyre" then
 			o.pyre = { m = lg10(a[1]), n = tonumber(a[2]) or 1, ends = o.t + (tonumber(a[3]) or INF) * SAFE }
 			if active(o, "Fire") then remove(o, "Fire", "Hungry Pyre"); o.v += o.pyre.m; o.pyre.n -= 1 end
@@ -4192,6 +4196,8 @@ E.planner = function(X)
 		FX = FX or readings[1]
 		local st = Bake.Start(lay, n or 1, who, d, 0, size, 1)
 		if not st then return { why = "no drop point" } end
+		-- the server counts the first pass as one (seen on real ores; the game's own copy of the rule starts at nought)
+		for i, it in pairs(lay.Items) do local t = it.Info and it.Info.SpecialTags if type(t) == "table" and t["Lap Counter"] and st.Laps[it.Id or i] == nil then st.Laps[it.Id or i] = 0 end end
 		local ore = FX.new(v)
 		local res = { hits = {}, parts = {}, ore = ore }
 		if v and map[list[who].id] then                           -- what the dropper itself puts on its ores
@@ -4400,6 +4406,7 @@ E.planner = function(X)
 		FX.touch = touch
 		if not ok or not r.ore then return nil end
 		out.last, out.t, out.sold, out.why = r.ore.v, r.t, r.sold and l[r.sold].id or nil, r.why
+		if r.sold then out.pay = FX.sell(FX.copy(r.ore), l[r.sold].id, r.t) end            -- with the furnace's share, the way the game sends it
 		return out
 	end
 	-- what there is to build with ----------------------------------------------------------------------------------
@@ -4760,7 +4767,7 @@ E.planner = function(X)
 						if s >= 1 then
 							local c = table.clone(e)
 							c.state = s
-							test(with({ [i] = c }), ("%d laps instead of %d"):format(s + 1, tonumber(e.state) + 1), "l" .. s, -INF)
+							test(with({ [i] = c }), ("%d laps instead of %d"):format(s, tonumber(e.state)), "l" .. s, -INF)
 						end
 					end
 				end)
@@ -6948,7 +6955,7 @@ E.planner = function(X)
 			into = colour()
 			needed -= 1
 			if not into then return nil end
-			seq[#seq + 1] = { f = lap, role = "laps", state = D.laps - 1, exit = into }
+			seq[#seq + 1] = { f = lap, role = "laps", state = D.laps, exit = into }
 			seq[#seq + 1] = { f = a.send, role = "loop" }
 			if not run(seq) then return nil end
 		end
@@ -8024,6 +8031,7 @@ do
 		if watch.alias and next(watch.alias) == nil then watch.alias = nil end
 		local t0, stop = os.clock(), math.clamp((J.time or 60) * 2 + 60, 90, 900)
 		local changed = false
+		local cash, cashAt = E.lg(E.money()), t0                         -- what really comes in meanwhile
 		while os.clock() - t0 < stop and rec.done < rec.most and not changed and not (rec.done >= 12 and os.clock() - t0 > (J.time or 60) * 1.3 + 30) do
 			local waited, stat = os.clock() - t0, watch.stat
 			if rec.n > 0 then GF.measureText = ("%d on the way, %d of %d through (about %s each)"):format(rec.n - rec.done, rec.done, rec.most, E.duration(J.time or 60))
@@ -8044,13 +8052,15 @@ do
 			changed = math.abs(now - mark) > 0.01
 		end
 		watch.rec = nil
+		local cash2, earned = E.lg(E.money()), nil
+		if cash and cash2 and cash2 > cash then earned = cash2 + math.log10(math.max(1 - 10 ^ (cash - cash2), 1e-12)) - math.log10(math.max(os.clock() - cashAt, 1)) end
 		local ores, stories, gaps = {}, {}, {}
 		for _, o in pairs(rec.all or {}) do
 			if o.gone then
 				local key = tostring(o.from)
 				if stories[key] == nil then stories[key] = P.story(list, o.from) or false end
 				local s, last = stories[key], o.log[#o.log]
-				if s and last and o.sold then gaps[#gaps + 1] = last[2] - s.last end
+				if s and last and o.sold and s.pay then gaps[#gaps + 1] = last[2] - s.pay end      -- both with the furnace's share in it
 				ores[#ores + 1] = { from = o.from, log = o.log, fx = o.fx, sold = o.sold, gone = o.gone }
 			end
 		end
@@ -8080,13 +8090,14 @@ do
 		for _, e in ipairs(list) do shiny[e.id] = X.shiny(e.id) end
 		local ok, err = pcall(function()
 			measuredLines[#measuredLines + 1] = HttpService:JSONEncode({ kind = "orecheck", version = game.PlaceVersion, run = E.challenge() or "", limit = X.limit, speed = X.speed, cashSpeed = X.cashSpeed, furnaceBuff = X.furnaceBuff,
-				buttons = X.buttons and true or false, cashAdd = X.cashAdd > -math.huge and X.cashAdd or nil, cashLow = X.cashLow > -math.huge and X.cashLow or nil, rate = E.rate and E.rate() or nil, sums = J.income > -math.huge and J.income or nil,
+				buttons = X.buttons and true or false, cashAdd = X.cashAdd > -math.huge and X.cashAdd or nil, cashLow = X.cashLow > -math.huge and X.cashLow or nil, earned = earned, took = os.clock() - cashAt, left = E.oreCount and E.oreCount() or nil, sums = J.income > -math.huge and J.income or nil,
 				gap = gap, base = list, shiny = shiny, ores = ores, stories = told })
 			folders()
 			writefile(MEASURED, table.concat(measuredLines, "\n"))
 		end)
 		if not ok then elog("orecheck: " .. tostring(err)) end
 		GF.measureText = (math.abs(gap) < 0.05 and "the sums are right" or ("real ores are worth %sx %s"):format(E.short({ Mantissa = 1, Exponent = math.abs(gap) }), gap > 0 and "more" or "less"))
+			.. (earned and J.income > -math.huge and math.abs(earned - J.income) > 0.15 and ("  ·  money comes in %sx %s than they say"):format(E.short({ Mantissa = 1, Exponent = math.abs(earned - J.income) }), earned > J.income and "faster" or "slower") or "")
 			.. ("  ·  %d ores, %s"):format(#ores, ok and "saved" or "couldn't save")
 		return true
 	end
@@ -8941,6 +8952,45 @@ do
 			end
 		end
 	end
+
+	-- An Overlord run, written down so it can be compared with the sums: the challenge's own rules and stats and the goal at
+	-- the start, then money every 10 seconds next to what the sums say the base earns. GardenOfEden/enos/overlord.jsonl.
+	local RUNLOG = CACHE .. "/enos/overlord.jsonl"
+	GF.goalText = "-"
+	E.runLog = { lines = {}, saved = 0 }
+	E.runLogStep = function(now)
+		local L = E.runLog
+		local active = E.inRun()
+		local price, money = E.price and E.lg(E.price()) or nil, E.lg(E.money())
+		GF.goalText = price and "$" .. E.short({ Mantissa = 1, Exponent = price }) or "-"
+		if active and not L.on then
+			L.on, L.from, L.lines, L.n = true, now, {}, 0
+			local stats = {}
+			for name in pairs(lib.Known or {}) do local v = stat(name, nil) if v ~= nil then stats[name] = plain(v, 1) end end
+			local name, rules = E.challenge()
+			L.lines[1] = HttpService:JSONEncode({ kind = "start", version = game.PlaceVersion, challenge = name, rules = plain(rules or {}, 1), stats = stats, price = price, money = money ~= -math.huge and money or nil, life = E.life(), limit = E.oreLimit() })
+		end
+		if L.on then
+			L.n += 1
+			local J = run.now
+			L.lines[#L.lines + 1] = HttpService:JSONEncode({ t = math.floor(now - L.from + 0.5), clock = E.runTime(), money = money and money ~= -math.huge and math.floor(money * 1e3) / 1e3 or nil, price = price, sums = J and J.income > -math.huge and math.floor(J.income * 1e3) / 1e3 or nil,
+				builds = run.builds, steps = run.steps, items = #E.baseItemIds(), ores = E.oreCount and E.oreCount() or nil, limit = E.oreLimit(), text = GF.builderText })
+			if not active then L.on = false end
+			if L.n % 3 == 1 or not active then
+				folders()
+				writefile(RUNLOG, table.concat(L.lines, "\n"))
+			end
+		end
+	end
+	task.spawn(function()
+		local alive = true
+		root:add(function() alive = false end)
+		while alive do
+			task.wait(10)
+			local ok, err = pcall(E.runLogStep, os.clock())
+			if not ok and not E.runLog.failed then E.runLog.failed = true; elog("overlord log: " .. tostring(err)) end
+		end
+	end)
 
 	-- what the challenge doesn't allow, or what would only cost the run time: turned down before it's sent
 	local BLOCKED = { LoadBlueprint = true, PurchaseBlueprintItems = true, Unbox = true, PurchaseBox = true, Craft = true, Ascend = true }
@@ -9983,8 +10033,9 @@ local function buildOverlord(cols)
 		return eta and eta < 86400 and "about " .. E.duration(eta) .. " at this rate" or "measuring"
 	end)
 	StatusRow(r, 4, false, "Your Best", 2, function() return GF.runBest end)
-	ButtonRow(r, 5, { { "Start", "play", true, GF.startRun }, { "Stop", "square", false, GF.stopRun } })
-	SubLabel(r, 6, "Shop items only, from the starting money to $1e39. Starting resets your money and shop items for the run; the game's own Challenges menu does the same. Your base is remembered and put back afterwards.")
+	StatusRow(r, 5, false, "Money Needed to Win", 2, function() return E.inRun and E.inRun() and GF.goalText or "-" end)
+	ButtonRow(r, 6, { { "Start", "play", true, GF.startRun }, { "Stop", "square", false, GF.stopRun } })
+	SubLabel(r, 7, "Shop items only, from the starting money to $1e39. Starting resets your money and shop items for the run; the game's own Challenges menu does the same. Your base is remembered and put back afterwards.")
 
 	local o = Card(cols[1], "Options", 2)
 	Flag(o, 1, true, "Play It for Me", "Builds, rebuilds and reincarnates by itself while the challenge is on, also when you started it in the game's menu", "runPlay")
