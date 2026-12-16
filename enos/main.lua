@@ -4381,6 +4381,27 @@ E.planner = function(X)
 		end
 		return tally(recs)
 	end
+	-- one ore of the dropper with this uid, as the sums have it: { v, events = { { seconds, item, counted, value after } }, sold, t }
+	P.story = function(list, uid)
+		local l, i = known(list), nil
+		for k, e in ipairs(l) do if tostring(e.uid) == tostring(uid) then i = k end end
+		if not i then return nil end
+		local e = l[i]
+		local d, v = dropsOf(e.id)[1], X.lg(map[e.id].Value)
+		if not d or not v then return nil end
+		v += math.log10(X.shiny(e.id))
+		local out, touch = { v = v, events = {} }, FX.touch
+		FX.touch = function(o, id, zone, t)
+			local r = touch(o, id, zone, t)
+			out.events[#out.events + 1] = { math.floor(t * 100 + 0.5) / 100, id, r and 1 or 0, math.floor(o.v * 1e4 + 0.5) / 1e4 }
+			return r
+		end
+		local ok, r = pcall(follow, build(l), l, i, d, X.oreSize(e.id), v, i * 7 + d, 900)
+		FX.touch = touch
+		if not ok or not r.ore then return nil end
+		out.last, out.t, out.sold, out.why = r.ore.v, r.t, r.sold and l[r.sold].id or nil, r.why
+		return out
+	end
 	-- what there is to build with ----------------------------------------------------------------------------------
 	local function buyable(id)
 		local it = map[id]
@@ -7550,17 +7571,32 @@ do
 		for _ = 1, n do
 			local id, from = u32(), u32()
 			if sim then at += 3 end
-			if isMine(from) then watch.live[id] = { from = from, on = {} } end
+			if isMine(from) then
+				watch.live[id] = { from = from, on = {} }
+				local rec = watch.rec
+				if rec and rec.n < rec.most and (rec.per[from] or 0) < rec.each then
+					rec.n += 1
+					rec.per[from] = (rec.per[from] or 0) + 1
+					rec.all = rec.all or {}
+					rec.ores[id] = { from = from, at = os.clock(), log = {}, fx = {} }
+					rec.all[rec.n] = rec.ores[id]
+				end
+			end
 		end
 		for _ = 1, u16() do
-			local ore = watch.live[u32()]
+			local oid = u32()
+			local ore = watch.live[oid]
+			local seen = watch.rec and watch.rec.ores[oid]
 			local f = u8()
 			if bit32.btest(f, 1) then
+				local m, x = buffer.readf64(b, at), nil
 				at += 8
-				if buffer.readi32(b, at) == -2147483648 then at += 12 else at += 4 end
+				x = buffer.readi32(b, at)
+				if x == -2147483648 then x = buffer.readf64(b, at + 4) at += 12 else at += 4 end
+				if seen and m > 0 and #seen.log < 400 then seen.log[#seen.log + 1] = { math.floor((os.clock() - seen.at) * 100 + 0.5) / 100, math.floor((math.log10(m) + x) * 1e4 + 0.5) / 1e4 } end
 				if sim then at += 2 end
 			end
-			if bit32.btest(f, 2) then at += 4; if ore then ore.sold = true end end
+			if bit32.btest(f, 2) then at += 4; if ore then ore.sold = true end if seen then seen.sold = math.floor((os.clock() - seen.at) * 100 + 0.5) / 100 end end
 			if bit32.btest(f, 4) then at += 8 end
 			if bit32.btest(f, 8) then
 				for _ = 1, u8() do
@@ -7574,6 +7610,7 @@ do
 				for _ = 1, u8() do
 					local k = u8()
 					local name = FX_NAMES[bit32.band(k, 127)]
+					if seen and #seen.fx < 60 then seen.fx[#seen.fx + 1] = { math.floor((os.clock() - seen.at) * 100 + 0.5) / 100, name or k, bit32.btest(k, 128) and 1 or 0 } end
 					if ore and name and KILLERS[name] then ore.on[name] = bit32.btest(k, 128) and true or os.clock() end
 				end
 			end
@@ -7582,6 +7619,12 @@ do
 		for _ = 1, u16() do
 			local id = u32()
 			local ore = watch.live[id]
+			local seen = watch.rec and watch.rec.ores[id]
+			if seen then
+				seen.gone = math.floor((os.clock() - seen.at) * 100 + 0.5) / 100
+				watch.rec.ores[id] = nil
+				watch.rec.done += 1
+			end
 			if ore then
 				watch.live[id] = nil
 				watch.done += 1
@@ -7924,6 +7967,89 @@ do
 		if not ok and err ~= "a new life began" then elog("builder: packing: " .. tostring(err)) end
 		if design == D then GF.designText = describe(D.P, D.X) end
 	end
+
+	-- Are the sums right? Some of your real ores are watched from dropper to furnace, with every change of their value, and
+	-- put next to what the sums expect for the same base. Saved in GardenOfEden/enos/orecheck.jsonl: the base's items and
+	-- places, the ores' values over time, nothing about you.
+	local MEASURED = CACHE .. "/enos/orecheck.jsonl"
+	local measuredLines, measuredOf = {}, {}
+	GF.measureText = "-"
+	E.measureOres = function()
+		if watch.rec then return false end
+		if not E.Net.ok or not main() then GF.measureText = "go to your main base first" return false end
+		local list = E.readBase()
+		local X, why = E.builderInput()
+		if not X then GF.measureText = tostring(why) return false end
+		local drops, mark = 0, 0
+		for _, e in ipairs(list) do
+			if X.map[e.id] and X.map[e.id].Type == "Dropper" then drops += 1 end
+			mark += e.x * 7 + e.z * 13 + e.r + (tonumber(e.id) or 0) * 0.37
+		end
+		if drops == 0 then GF.measureText = "no droppers on your base" return false end
+		local P = E.planner(setmetatable({ judgeOnly = true, safe = 1, again = false }, { __index = X }))
+		local J = P.glance(list)
+		local rec = { ores = {}, n = 0, done = 0, per = {}, most = 40, each = math.max(math.ceil(40 / drops), 2) }
+		watch.rec = rec
+		local t0, stop = os.clock(), math.clamp((J.time or 60) * 2 + 60, 90, 900)
+		local changed = false
+		while os.clock() - t0 < stop and rec.done < rec.most and not changed do
+			GF.measureText = ("watching: %d of %d ores through"):format(rec.done, rec.most)
+			task.wait(1)
+			local now = 0
+			for _, e in ipairs(E.readBase()) do now += e.x * 7 + e.z * 13 + e.r + (tonumber(e.id) or 0) * 0.37 end
+			changed = math.abs(now - mark) > 0.01
+		end
+		watch.rec = nil
+		local ores, stories, gaps = {}, {}, {}
+		for _, o in pairs(rec.all or {}) do
+			if o.gone then
+				local key = tostring(o.from)
+				if stories[key] == nil then stories[key] = P.story(list, o.from) or false end
+				local s, last = stories[key], o.log[#o.log]
+				if s and last and o.sold then gaps[#gaps + 1] = last[2] - s.last end
+				ores[#ores + 1] = { from = o.from, log = o.log, fx = o.fx, sold = o.sold, gone = o.gone }
+			end
+		end
+		if #ores < 3 or #gaps == 0 then GF.measureText = changed and "the base changed while measuring" or "no ores came through" return false end
+		table.sort(gaps)
+		local gap = gaps[#gaps // 2 + 1]
+		E.oreGap = gap
+		local told, shiny = {}, {}
+		for k, s in pairs(stories) do if s then told[k] = s end end
+		for _, e in ipairs(list) do shiny[e.id] = X.shiny(e.id) end
+		local ok, err = pcall(function()
+			measuredLines[#measuredLines + 1] = HttpService:JSONEncode({ kind = "orecheck", version = game.PlaceVersion, run = E.challenge() or "", limit = X.limit, speed = X.speed, cashSpeed = X.cashSpeed, furnaceBuff = X.furnaceBuff,
+				buttons = X.buttons and true or false, cashAdd = X.cashAdd > -math.huge and X.cashAdd or nil, cashLow = X.cashLow > -math.huge and X.cashLow or nil, rate = E.rate and E.rate() or nil, sums = J.income > -math.huge and J.income or nil,
+				gap = gap, base = list, shiny = shiny, ores = ores, stories = told })
+			folders()
+			writefile(MEASURED, table.concat(measuredLines, "\n"))
+		end)
+		if not ok then elog("orecheck: " .. tostring(err)) end
+		GF.measureText = (math.abs(gap) < 0.05 and "the sums are right" or ("real ores are worth %sx %s"):format(E.short({ Mantissa = 1, Exponent = math.abs(gap) }), gap > 0 and "more" or "less"))
+			.. ("  ·  %d ores, %s"):format(#ores, ok and "saved" or "couldn't save")
+		return true
+	end
+	GF.measureNow = function() GF.queue(function()
+		local ok, err = pcall(E.measureOres)
+		watch.rec = nil
+		if not ok then GF.measureText = "stopped: " .. tostring(err); elog("orecheck: " .. tostring(err)) end
+	end) end
+	-- by itself: once for the base you have, and now and then in an Overlord run, where the rules matter most
+	task.spawn(function()
+		local alive, times = true, 0
+		root:add(function() alive = false end)
+		task.wait(60)
+		while alive do
+			local inRun = E.inRun ~= nil and E.inRun()
+			if times < (inRun and 10 or 1) and E.Net.ok and main() and not E.baseBusy and #E.readBase() > 3 then
+				local ok, good = pcall(E.measureOres)
+				watch.rec = nil
+				if not ok then elog("orecheck: " .. tostring(good)) end
+				if good == true then times += 1 end
+			end
+			task.wait(inRun and 8 or 30)
+		end
+	end)
 
 	-- putting a list down -----------------------------------------------------------------------------------------
 	local function clearBase()
@@ -9777,7 +9903,9 @@ local function buildBuilder(cols)
 	ButtonRow(o, 4, { { "Put My Old Base Back", "undo-2", false, GF.putBackNow }, { "Save to a Free Blueprint", "save", false, GF.saveDesign } })
 	ButtonRow(o, 5, { { "Forget Banned Items", "undo-2", false, GF.forgetLearned }, { "Save Item Data", "save", false, GF.saveCatalogue } })
 	StatusRow(o, 6, false, "Item Data", 1, function() return GF.catalogueText end)
-	SubLabel(o, 7, "Bases are always packed as tight as they go without losing income; giving up a few percent saves more room. If fire, poison or overload destroys ores on a base it built, it bans the items doing it and rebuilds without them. It only buys items sold for money.")
+	StatusRow(o, 7, false, "Real Ores vs Sums", 1, function() return GF.measureText end)
+	ButtonRow(o, 8, { { "Measure Real Ores", "gauge", false, GF.measureNow } })
+	SubLabel(o, 9, "Bases are always packed as tight as they go without losing income; giving up a few percent saves more room. If fire, poison or overload destroys ores on a base it built, it bans the items doing it and rebuilds without them. It only buys items sold for money.")
 
 	local w = Card(cols[2], "The Design", 1)
 	TextBlock(w, 1, 1, function() return GF.designText end)
