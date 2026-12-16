@@ -1335,21 +1335,21 @@ do
 		local can, price = E.canReincarnate()
 		if not can then GF.planText = "saving for the next life" return false end
 		local s, cap = E.skips(), E.skipCap()
-		local farming = E.farming ~= nil and E.farming()
-		if not GS.reinSmart and not farming then
+		if E.farming ~= nil and E.farming() then GF.planText = "going" return true end      -- farming: the price is all it's after
+		if not GS.reinSmart then
 			local want = math.min(GS.minSkips, cap)
 			GF.planText = s >= want and "going" or ("waiting for %d skips, %d so far"):format(want, s)
 			return s >= want
 		end
 		if s >= cap then GF.planText = cap > 0 and "going: skip cap reached" or "going" return true end
 		local next = E.lg(price) + (E.Prog.SkipRequirement or 9) * (s + 1)
-		local eta = E.eta({ Mantissa = 1, Exponent = next }) or farming and E.farmEta(next) or nil
-		local spent = now - lifeStart + (farming and E.farm and E.farm.over or REBUILD)
+		local eta = E.eta({ Mantissa = 1, Exponent = next }) or nil
+		local spent = now - lifeStart + REBUILD
 		if not eta then
 			-- money isn't measured yet (just spent, or standing still): give it 10 s, then go
 			E.noEta = E.noEta or now
 			GF.planText = "measuring your income"
-			return now - E.noEta > (farming and 2 or 10)
+			return now - E.noEta > 10
 		end
 		E.noEta = nil
 		local worth = eta < spent / (1 + s)
@@ -4261,20 +4261,27 @@ E.planner = function(X)
 		end
 		return best * KEEN
 	end
-	-- The same for a base that's laid out, to the second: every dropper's ores arrive in their own time and the nearest ones may
-	-- win it alone. arr = { t = seconds under way, c = log10 of what it makes a second }. flow: the share of its ores a dropper gets rid of
-	-- once the base is full; until then they all drop at full speed.
+	-- The same ore by ore. Money comes in whole ores: once one is worth the price, making it worth more doesn't bring the price
+	-- any closer, it only comes later. arr = { t = seconds under way, v = log10 of one ore, r = ores a second }; an ore starts half a
+	-- turn after the base stands. flow: the share of its ores a dropper gets rid of once the base is full; until then all drop at full speed.
 	local function race(arr, need, flow, full)
-		table.sort(arr, function(a, b) return a.t < b.t end)
-		local sum, wait = 0, 0                                       -- of 10^(c - need), and that times t
+		for _, a in ipairs(arr) do a.at = a.t + 0.5 / a.r end
+		table.sort(arr, function(a, b) return a.at < b.at end)
+		local have, speed, last = 0, 0, 0                            -- in shares of the price
 		local T = INF
-		for i, a in ipairs(arr) do
-			local w = 10 ^ math.clamp(a.c - need, -300, 300)
-			sum += w
-			wait += w * a.t
-			T = (1 + wait) / sum
-			if not arr[i + 1] or T <= arr[i + 1].t then break end
+		for _, a in ipairs(arr) do
+			if speed > 0 and have + speed * (a.at - last) >= 1 then break end
+			have += speed * (a.at - last)
+			last = a.at
+			local w = 10 ^ math.clamp(a.v - need, -300, 300)
+			have += w
+			if have >= 1 then
+				-- (a little in hand is worth a little: the sums aren't perfect)
+				return last + 0.1 * math.min(1 / w, 1) / a.r
+			end
+			speed += w * a.r
 		end
+		T = speed > 0 and last + (1 - have) / speed or INF
 		if flow < 1 and T > full then                              -- the ore limit bites: from then on only as many drop as are sold
 			T = full + (T - full) / flow
 		end
@@ -5723,7 +5730,13 @@ E.planner = function(X)
 				end
 			end
 		end
-		return aim(total, made > 0 and busy / made or 0), used, made, busy
+		if X.goal then
+			local arr = {}
+			for i, u in ipairs(used) do arr[i] = { t = u.t, v = u.v, r = u.d.rate * u.n } end
+			if #arr == 0 then return -INF, used, made, busy end
+			return (raceOf(arr, 1, INF)), used, made, busy
+		end
+		return total, used, made, busy
 	end
 	local function cashTop(D)
 		local top = -INF
@@ -5847,7 +5860,9 @@ E.planner = function(X)
 			local d = drop[1]
 			local v, t = ride(d, FX)
 			if not v then return -INF end
-			local score = aim(v + math.log10(math.min(d.rate * math.min(d.n, D.slots), X.limit / t)), t)
+			local score
+			if X.goal then score = raceOf({ { t = t, v = v, r = math.min(d.rate * math.min(d.n, D.slots), X.limit / t) } }, 1, INF)
+			else score = v + math.log10(math.min(d.rate * math.min(d.n, D.slots), X.limit / t)) end
 			if not risky and not harmful(d.id) then return score end
 			return score, function()
 				for i = 2, #readings do if not ride(d, readings[i]) then return false end end
@@ -6643,7 +6658,40 @@ E.planner = function(X)
 	end
 	local slots = math.max(math.floor((X.plateZ - 12) / 6) * 2, 2)
 	local ideas = {}
-	if X.purse then ideas = shopper() if X.paper then X.paper(ideas) end else
+	if X.start and X.start.late and not X.purse and #glitchy > 0 then
+		for _, d in ipairs(glitchy) do drop[#drop + 1] = d end
+		table.sort(drop, function(a, b) if a.v ~= b.v then return a.v > b.v end return a.rate > b.rate end)
+		glitchy = {}
+	end
+	local function begin()
+		local by, D = {}, { laps = X.start.laps, slots = slots, play = true }
+		for _, l in ipairs({ ups, dups }) do for _, u in ipairs(l) do by[u.id] = u end end
+		for _, name in ipairs({ "cash", "loop", "once", "dups" }) do
+			D[name] = {}
+			for _, e in ipairs(X.start[name]) do
+				local u = by[e[1]]
+				if u then
+					u = table.clone(u)
+					u.row = e[2]
+					table.insert(D[name], u)
+				end
+			end
+		end
+		if #D.loop == 0 then D.laps = 1 end
+		local I = { s = -INF, D = D, used = {}, furn = furn, tight = true }
+		for _, f in ipairs(furns) do if f.id == X.start.furn then I.furn = f end end
+		local was = furn
+		furn = I.furn
+		I.s, I.used = playSum(D)
+		furn = was
+		return I
+	end
+	local begun = X.start and not X.purse and begin() or nil
+	if begun and begun.s > -INF and #begun.used > 0 then
+		local I = begin()
+		I.tight = nil
+		ideas[1] = I
+	elseif X.purse then ideas = shopper() if X.paper then X.paper(ideas) end else
 	for _, useCash in ipairs(#cashUps > 0 and #colours >= 2 and filter and { false, true } or { false }) do
 		for _, k in ipairs({ 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 45, 60 }) do
 			local any = k == 1
@@ -6958,31 +7006,16 @@ E.planner = function(X)
 		furn = base
 		table.sort(ideas, function(a, b) return a.s > b.s end)
 	end
-	if X.start and not X.purse then
-		local by, D, base = {}, { laps = X.start.laps, slots = slots, play = true }, furn
-		for _, l in ipairs({ ups, dups }) do for _, u in ipairs(l) do by[u.id] = u end end
-		for _, name in ipairs({ "cash", "loop", "once", "dups" }) do
-			D[name] = {}
-			for _, e in ipairs(X.start[name]) do
-				local u = by[e[1]]
-				if u then
-					u = table.clone(u)
-					u.row = e[2]
-					table.insert(D[name], u)
-				end
-			end
-		end
-		if #D.loop == 0 then D.laps = 1 end
-		local I = { s = -INF, D = D, used = {}, furn = furn, tight = true }
-		for _, f in ipairs(furns) do if f.id == X.start.furn then I.furn = f end end
-		furn = I.furn
-		I.s, I.used = playSum(D)
-		if #special > 0 and (X.shuffle or 3000) > 0 then
-			reshuffle(I, 1, X.shuffle or 3000, X.warm or 0.08)
-			I.s, I.used = playSum(I.D)
-		end
+	if begun then
+		local base = furn
+		furn = begun.furn
+		if #special > 0 and (X.shuffle or 3000) > 0 then reshuffle(begun, 1, X.shuffle or 3000, 0.08) end
+		begun.s, begun.used = playSum(begun.D)
 		furn = base
-		if I.s > -INF and #I.used > 0 and cost(I.D, I.used) <= X.budget + 1e-9 then table.insert(ideas, 1, I) end
+		if begun.s > -INF and #begun.used > 0 and cost(begun.D, begun.used) <= X.budget + 1e-9 then table.insert(ideas, 1, begun) end
+		-- and just as it was: whatever comes of the rest, this look can't end up with less
+		local same = begin()
+		if same.s > -INF and #same.used > 0 then table.insert(ideas, 1, same) end
 	end
 	local best = ideas[1]
 	if best.furn then furn = best.furn end
@@ -7462,6 +7495,7 @@ E.planner = function(X)
 	end
 
 	-- proof: every dropper's ore has to come out of the furnace, alive
+	local chiefs                                                 -- { [dropper id] = true }: only look at these
 	local function prove(list, light)
 		local L = build(list)
 		if side then setAura(auraOf(list, L)) end                    -- does the boost's own line still work here?
@@ -7470,7 +7504,7 @@ E.planner = function(X)
 		local tested, risky, arr = {}, false, {}
 		for _, e in ipairs(list) do if e.role == "upgrade" and harmful(e.id) then risky = true end end
 		for i, e in ipairs(list) do
-			if e.role == "dropper" then
+			if e.role == "dropper" and not (chiefs and not chiefs[e.id]) then
 				for _, d in ipairs(e.drops) do
 					-- the same dropper further along the same belt does the same thing: the first two of a kind tell
 					local key = e.id .. ":" .. d .. ":" .. e.r
@@ -7504,7 +7538,7 @@ E.planner = function(X)
 					time += t.t * per
 					low, high = math.min(low, t.v), math.max(high, t.v)
 					total = lgAdd(total, math.log10(per) + t.v)
-					if X.goal then arr[#arr + 1] = { t = t.t, c = math.log10(per) + t.v } end
+					if X.goal then arr[#arr + 1] = { t = t.t, v = t.v, r = per } end
 				end
 			end
 		end
@@ -7629,17 +7663,36 @@ E.planner = function(X)
 		return l, r, w
 	end
 	local function affordable(D, used) local c = cost(D, used) return c == -INF or c <= X.budget + 1e-9 end
+	-- strict: everything is tried and every dropper's ores are sent through many times. Ideas that are only being compared do without
+	-- it; the one that wins is put through it at the end, and if it fails, everything is looked at again the strict way.
+	local strict = X.purse ~= nil
 	local function finish(try)
 		local D = best.D
 		-- other lap counts, proven the same way: an upgrade zone can touch an ore more than once a pass
-		if D.laps > 1 and not D.shop then
-			local won, kept = D.laps, D.laps
-			for _, k in ipairs({ kept - 4, kept - 3, kept - 2, kept - 1, kept + 1, kept + 2, kept + 3, kept + 5 }) do
-				if k >= 2 then
+		local compare, proven = strict and D.play and not D.shop, nil
+		if compare then
+			local kinds = {}
+			for _, e in ipairs(P.list) do if e.role == "dropper" then kinds[e.id] = (kinds[e.id] or 0) + e.rate * 10 ^ math.clamp(e.v, -300, 300) end end
+			chiefs = {}
+			for _ = 1, 2 do
+				local top
+				for id, w in pairs(kinds) do if not chiefs[id] and (not top or w > kinds[top] or w == kinds[top] and id < top) then top = id end end
+				if top then chiefs[top] = true end
+			end
+			local r, was = prove(P.list, 1), P.result
+			if r then r.area, r.care, P.result = was.area, was.care, r else chiefs, compare = nil, false end
+		end
+		if strict and D.laps > 1 and not D.shop then
+			local won, way = D.laps, nil
+			for _, dir in ipairs({ -1, 1 }) do
+				local k, misses = won + dir, 0
+				while k >= 2 and misses < 2 and way ~= -dir do
 					D.laps = k
 					local _, used = sum(D)
 					local l2, r2 = attempt({ D = D, used = used }, nil, true)
-					if l2 and affordable(D, used) and r2.income > P.result.income + TINY then P.list, P.result, won, best.used = l2, r2, k, used end
+					if l2 and affordable(D, used) and r2.income > P.result.income + TINY then P.list, P.result, won, best.used, way, misses = l2, r2, k, used, dir, 0
+					else misses += 1 end
+					k += dir
 				end
 			end
 			D.laps = won
@@ -7746,24 +7799,44 @@ E.planner = function(X)
 		care = P.result.care or 0                                    -- packed the way it was laid out
 		local mine = care
 		-- Effects work over time, so how long the lines are changes what ores earn: the best-paying cut of them comes first
-		if D.play and not D.shop then
+		if strict and D.play and not D.shop then
 			local looked, cuts, top = {}, { { P.list, P.result, P.result.area } }, P.result.income
-			for len = fullLen, 30, -3 do for _, fold in ipairs(corner[1] and { false, true } or { false }) do
-				X.breathe()
-				local make, area, sort = lay(best, len, fold, true, { len = { len, len, len }, fold = { fold, fold, fold }, feeds = 1, short = true })
-				if make and not looked[sort .. area] then
-					looked[sort .. area] = true
-					local l, r = one(best, nil, 1, false, true, make(), area)
-					if l then cuts[#cuts + 1] = { l, r, area }; top = math.max(top, r.income) end
+			local function cut(len)
+				for _, fold in ipairs(corner[1] and { false, true } or { false }) do
+					X.breathe()
+					local make, area, sort = lay(best, len, fold, true, { len = { len, len, len }, fold = { fold, fold, fold }, feeds = 1, short = true })
+					if make and not looked[sort .. area] then
+						looked[sort .. area] = true
+						local l, r = one(best, nil, 1, false, true, make(), area)
+						if l then cuts[#cuts + 1] = { l, r, area, len }; top = math.max(top, r.income) end
+					end
 				end
-			end end
+			end
+			-- every eighth length first, then around the best of them
+			for len = fullLen, 30, -24 do cut(len) end
+			local at
+			for _, c in ipairs(cuts) do if c[4] and (not at or c[2].income > at[2].income) then at = c end end
+			if at then for _, by in ipairs({ -15, -12, -9, -6, -3, 3, 6, 9, 12 }) do if at[4] + by <= fullLen and at[4] + by >= 30 then cut(at[4] + by) end end end
 			local pick
-			for _, c in ipairs(cuts) do if c[2].income >= top - 0.0022 and (not pick or c[3] < pick[3]) then pick = c end end
+			local near = X.goal and 0.0005 or 0.0022
+			for _, c in ipairs(cuts) do if c[2].income >= top - near and (not pick or c[3] < pick[3]) then pick = c end end
+			chiefs = nil
+			-- (a corner or a narrow item may trouble some other dropper's ores)
+			table.sort(cuts, function(a, b) return a[2].income > b[2].income end)
+			local tries = { pick }
+			for k = 1, math.min(#cuts, 4) do if cuts[k] ~= pick then table.insert(tries, cuts[k]) end end
+			for _, c in ipairs(cuts) do if not c[4] and not table.find(tries, c) then table.insert(tries, 3, c) end end      -- the way it was has been looked at before
+			for _, c in ipairs(tries) do
+				local good = prove(c[1])
+				if good and not astray(c[1]) then pick, proven = c, good break end
+			end
 			P.list, P.result = pick[1], pick[2]
 		end
+		chiefs = nil
 		-- every single dropper once, for the final word
-		local full, r = prove(P.list)
-		if full then
+		local full, r
+		if proven then full = proven elseif strict then full, r = prove(P.list) else full = P.result end
+		if full and strict and not proven then
 			local o = astray(P.list)
 			if o then full, r = nil, o end
 		end
@@ -7783,7 +7856,7 @@ E.planner = function(X)
 		P.polish = function()
 			P.polish = nil
 			care = mine
-			if (X.effort or 4000) > 0 then squeeze(X.effort or 4000, 110) end
+			if (X.effort or 600) > 0 then squeeze(X.effort or 600, 110) end
 			count()
 		end
 		for _, u in ipairs(ups) do if not inIt[u.id] then
@@ -7821,7 +7894,7 @@ E.planner = function(X)
 			P.list, P.result = list, blame
 			-- whatever was taken out only for room gets another go, best first: the gaps may have the space now
 			table.sort(cut, function(x, y) return x.g > y.g end)
-			for i = 1, math.min(#cut, 30) do
+			for i = 1, math.min(#cut, strict and 30 or 8) do
 				local c = cut[i]
 				local to = c.from == "loop" and (D.laps > 1 and D.loop or D.once) or D[c.from]
 				if c.from ~= "cash" or #D.cash > 0 then
@@ -7894,7 +7967,7 @@ E.planner = function(X)
 	end
 	-- The best idea on paper isn't always the best on the ground: while the next one promises clearly more than what's been
 	-- laid out so far, it gets its turn as well.
-	local winner, baseLeft = nil, P.left
+	local winner, baseLeft, past = nil, P.left, {}
 	for n = 1, math.min(#ideas, 16) do
 		if n == 2 and winner and not X.purse and winner.cut > 3 and reshuffle then
 			-- the first one only went down with a good deal left out
@@ -7915,7 +7988,8 @@ E.planner = function(X)
 		for _, l in ipairs(baseLeft) do leftSeen[l.id] = true end
 		P.list, P.result, P.polish = nil, nil, nil
 		if settleIdea(winner and not best.tight and 14 or 90) and (not winner or P.result.income > winner.result.income + TINY) then
-			winner = { cut = P.cut or 0, best = best, list = P.list, result = P.result, tries = P.tries, design = P.design, furnace = P.furnace, cost = P.cost, plate = P.plate, polish = P.polish, left = P.left }
+			if winner then past[#past + 1] = winner end
+			winner = { cut = P.cut or 0, best = best, list = P.list, result = P.result, tries = P.tries, design = P.design, furnace = P.furnace, cost = P.cost, plate = P.plate, polish = P.polish, left = P.left, how = { hopping, joins } }
 		end
 	end
 	local function challenge(I, most)                             -- does this one lay out to more than the best so far?
@@ -7925,7 +7999,8 @@ E.planner = function(X)
 		for _, l in ipairs(baseLeft) do leftSeen[l.id] = true end
 		P.list, P.result, P.polish = nil, nil, nil
 		if settleIdea(most) and (not winner or P.result.income > winner.result.income + TINY) then
-			winner = { cut = P.cut or 0, best = best, list = P.list, result = P.result, tries = P.tries, design = P.design, furnace = P.furnace, cost = P.cost, plate = P.plate, polish = P.polish, left = P.left }
+			if winner then past[#past + 1] = winner end
+			winner = { cut = P.cut or 0, best = best, list = P.list, result = P.result, tries = P.tries, design = P.design, furnace = P.furnace, cost = P.cost, plate = P.plate, polish = P.polish, left = P.left, how = { hopping, joins } }
 			return true
 		end
 		return false
@@ -7974,7 +8049,77 @@ E.planner = function(X)
 			for _, d in ipairs(glitchy) do leave(d.id, "its ores jump back, and that costs more than it brings") end
 		end
 	end
+	-- a race: whatever the price is reached sooner without goes, one by one
+	if winner and X.goal and not X.purse then
+		local I = again()
+		if winner.best.furn then furn = winner.best.furn end
+		local was, used = playSum(I.D)
+		local now, some = was, false
+		while now > -INF do
+			local top, from, at
+			for _, l in ipairs({ I.D.once, I.D.loop, I.D.dups, I.D.cash }) do
+				for i = #l, 1, -1 do
+					local u = table.remove(l, i)
+					if not (l == I.D.cash and #l == 0) and not (l == I.D.loop and #l == 0) then
+						local s2 = playSum(I.D)
+						if s2 > now + TINY and (not top or s2 > top) then top, from, at = s2, l, i end
+					end
+					table.insert(l, i, u)
+				end
+			end
+			if not top then break end
+			table.remove(from, at)
+			now, some = top, true
+		end
+		if some then
+			I.s, I.used = playSum(I.D)
+			if #I.used > 0 then challenge(I, 8) end
+		end
+	end
+	-- the winner's turn to prove itself
+	if winner and not strict then
+		strict = true
+		local function final()
+			best = winner.best
+			if best.furn then furn = best.furn end
+			P.list, P.result, P.left, leftSeen = winner.list, winner.result, table.clone(baseLeft), {}
+			for _, l in ipairs(baseLeft) do leftSeen[l.id] = true end
+			hopping, joins = winner.how[1], winner.how[2]
+			best.D = winner.design
+			local ok, r = finish(winner.tries)
+			if not ok then return false, r and r.by end
+			winner = { cut = winner.cut, best = best, list = P.list, result = P.result, tries = P.tries, design = P.design, furnace = P.furnace, cost = P.cost, plate = P.plate, polish = P.polish, left = P.left, how = winner.how }
+			return true
+		end
+		local fine, by = final()
+		if not fine then
+			-- what it beat may still be fine; and put right, so may this one
+			local I = again()
+			if winner.best.furn then furn = winner.best.furn end
+			I.s, I.used = playSum(I.D)
+			winner = nil
+			for k = 0, math.min(#past - 1, X.start and 2 or 5) do
+				winner = past[X.start and k == 2 and 1 or #past - k]
+				if final() then break end
+				winner = nil
+			end
+			-- without the item at fault
+			for _, l in ipairs({ I.D.once, I.D.loop, I.D.cash, I.D.dups }) do for i = #l, 1, -1 do if l[i].id == by then table.remove(l, i) end end end
+			if #I.D.loop == 0 then I.D.laps = 1 end
+			I.s, I.used = playSum(I.D)
+			local safe = winner
+			strict = false
+			if I.s > -INF and #I.used > 0 and not (X.start and winner) and challenge(I, 10) then
+				strict = true
+				if not final() then winner = safe end
+			end
+			strict = true
+			if not winner then for n = 1, math.min(#ideas, 16) do if challenge(ideas[n], n == 1 and 90 or 20) and n >= 3 then break end end end
+		end
+	end
 	if winner then
+		P.late = X.start and X.start.late or false
+		for _, e in ipairs(winner.list) do for _, d in ipairs(drop) do if d.glitch and d.id == e.id then P.late = true end end end
 		best = winner.best
 		for _, k in ipairs({ "list", "result", "tries", "design", "furnace", "cost", "plate", "polish", "left" }) do P[k] = winner[k] end
 		if X.goal then                                              -- outside, income means income
@@ -8052,7 +8197,7 @@ do
 	end
 	-- Never hold a frame up: some sums, then let the game draw. FAST while you're waiting for it (a button, a new life with
 	-- nothing on the base), SLOW for what goes on in the background.
-	local FAST, SLOW = 0.02, 0.005
+	local FAST, SLOW = 0.04, 0.005
 	local lastBreath, slice = os.clock(), SLOW
 	local sumsFor                                                -- the life the sums are about: a new one makes them pointless
 	local function breathe()
@@ -8276,7 +8421,7 @@ do
 		end
 		if E.farming and E.farming() then
 			X.budget, X.buttons = -math.huge, true
-			X.goal = { need = E.lg(E.price()) or 0, extra = E.farm.over + 2, skips = math.clamp(E.skipCap and E.skipCap() or 0, 0, 8), step = E.Prog and E.Prog.SkipRequirement or 9 }
+			X.goal = { need = E.lg(E.price()) or 0, skips = 0 }
 			X.age = math.clamp(E.farm.lasted or 90, 20, 1800)         -- how old its items get in one life
 		end
 		-- bonuses that go by what you've done, worked out the way the game's own descriptions do
@@ -8859,7 +9004,8 @@ do
 		return true
 	end
 
-	GF.designNow = function() GF.queue(function() E.designBase() end) end
+	-- the design is shown as soon as it's there; packing it tight comes after
+	GF.designNow = function() GF.queue(function() if E.designBase(true) then E.packDesign() GF.builderText = "design ready" end end) end
 	GF.buildNow = function() GF.queue(E.buildDesign) end
 	GF.putBackNow = function() GF.queue(function() E.putBack() end) end
 	-- into a blueprint slot that has nothing in it; never over one of yours
@@ -9566,7 +9712,7 @@ do
 	-- design is worked out while the last life is still running and goes down in a second once the new one starts.
 	GS.reinFarm = false
 	GF.farmText, GF.farmRate, GF.farmPlan = "off", "-", "-"
-	local farm = { over = 5, marks = {} }
+	local farm = { marks = {} }
 	E.farm = farm
 	E.farming = function() return GS.reinFarm == true and main() and E.challenge() == nil end
 	local function stays(it)                                      -- does it survive a reincarnation?
@@ -9627,11 +9773,9 @@ do
 		if money >= goal then return 0 end
 		return math.max(wait, 0) + 10 ^ math.min(goal - income, 12) * (1 - 10 ^ math.min(money - goal, 0))
 	end
-	E.farmEta = function(goal)                                    -- before the money's been measured: what the sums say
-		local s = farm.stand
-		if not s or s.life ~= E.life() then return nil end
-		return left(goal, E.lg(E.money()) or -math.huge, s.income, s.time - (os.clock() - s.at))
-	end
+	-- What to aim for: the price and not a cent more, as that only costs time. The next life's is as much dearer as the last one's
+	-- was, and the sums are within a half of what real ores make.
+	local function wanted(nextLife) return (E.lg(E.price()) or 0) + 0.15 + (nextLife and farm.step or 0) end
 	local function think(budget, quick, nextLife, look)
 		local X, why = E.builderInput()
 		if not X then return nil, why end
@@ -9641,12 +9785,18 @@ do
 			X.owned = function(id) return stays(X.map[id]) and own(id) or 0 end
 			X.budget = math.max(E.lg(stat("StartingMoney", 0)) or -math.huge, seed())
 		end
-		X.rounds = quick and 1 or 4
+		X.goal.need = wanted(nextLife)
+		-- the first one is there in seconds; the looks after it go on from the best so far, which is quick as well
+		X.rounds, X.shuffle = quick and 0 or 2, quick and 600 or nil
 		if look > 0 then X.random = Random.new(look * 7 + 1) end     -- another look starts somewhere else
 		X.keen = ({ 8, 4, 16 })[look % 3 + 1]
-		if nextLife and look >= 2 and farm.plan then X.start = farm.plan.start end      -- and later ones go on from the best so far
+		-- later ones go on from the best so far, or from what turned out better in the middle of a life; when the price is hard to
+		-- reach, every other one starts afresh, as there's more to be missed
+		if nextLife and look >= 1 and farm.plan and (farm.hint or farm.plan.eta < 35 or look % 2 == 1) then
+			X.start, farm.hint = farm.hint or farm.plan.start, nil
+		end
 		-- its own pace, and it goes on across lives: the next one is what it's for
-		local slice, last = quick and FAST or SLOW, os.clock()
+		local slice, last = quick and FAST or 0.012, os.clock()
 		X.breathe = function()
 			if os.clock() - last > slice then
 				task.wait()
@@ -9659,7 +9809,7 @@ do
 		-- time: when the money starts, so that time + (what's wanted / income) is when the price is reached, ore by ore
 		local R, need = P.result, X.goal and X.goal.need or 0
 		local first = R.eta and R.eta < math.huge and math.clamp(R.eta - 10 ^ math.min(need - R.income, 12), 0, R.time) or R.time
-		local D, start = P.design, { furn = P.furnace }
+		local D, start = P.design, { furn = P.furnace, late = P.late }
 		start.laps = D.laps
 		for _, name in ipairs({ "cash", "loop", "once", "dups" }) do
 			start[name] = {}
@@ -9702,7 +9852,19 @@ do
 		local t0 = os.clock()
 		while farm.plan and #E.readBase() > 0 and os.clock() - t0 < 3 do task.wait(0.05) end      -- the game is still clearing the old one
 		if not (farm.plan and #E.readBase() == 0 and putIt(farm.plan, "next life")) then return false end
-		farm.over = farm.over * 0.7 + math.clamp(os.clock() - (E.reinAt or t0 - 1), 0.5, 20) * 0.3         -- from the request until the new base stands
+		return true
+	end
+	-- can a plan still be put down with what's owned now?
+	local function stillGood(plan)
+		local map, need = E.Items.GetItemMap(), {}
+		for _, e in ipairs(pocket(plan.list, true)) do need[e.id] = (need[e.id] or 0) + 1 end
+		for _, e in ipairs(plan.list) do need[e.id] = (need[e.id] or 0) - 1 end
+		for id, n in pairs(need) do
+			local it = map[id] or map[tonumber(id)]
+			local tier = it and E.Tiers and E.Tiers[it.Tier]
+			-- short of some: all right for what the plan meant to buy
+			if n < 0 and not (it and it.Cost ~= nil and type(tier) == "table" and tier.Shop == "Money" and (E.lg(it.Cost) or math.huge) <= plan.seed) then return false end
+		end
 		return true
 	end
 	local function goThink(kind, budget, quick)
@@ -9724,14 +9886,18 @@ do
 			plan.sig = sig
 			if kind == "next" then
 				local was = farm.plan
-				local want = E.lg(E.price()) or plan.price
-				if was and was.sig == sig and was.limit == plan.limit and left(want, -math.huge, was.income, was.time) <= left(want, -math.huge, plan.income, plan.time) * 1.01 then
-					was.price = want                                      -- the one there is stays the best
+				local want = wanted(true)
+				if was and (was.sig == sig or stillGood(was)) and was.limit == plan.limit and left(want, -math.huge, was.income, was.time) <= left(want, -math.huge, plan.income, plan.time) * 1.01 then
+					was.price, was.sig = want, sig                        -- the one there is stays the best
+					farm.stale = (farm.stale or 0) + 1
 					return
 				end
-				farm.plan = plan
+				farm.plan, farm.stale = plan, 0
 				GF.farmPlan = ("the price after %s, then %s"):format(E.duration(plan.eta), perSecond(plan.income))
 				GF.designText = plan.text
+			end
+			if kind == "more" and farm.plan and plan.eta < farm.plan.eta * 0.97 then
+				farm.hint, farm.looks, farm.stale = plan.start, math.min(farm.looks or 0, 9), 0
 			end
 			farm.offer = plan                                         -- maybe worth changing to in this life already
 		end)
@@ -9759,6 +9925,7 @@ do
 		end
 		if life ~= farm.life then
 			farm.lasted = now - (farm.since or now)
+			if farm.priceWas then farm.step = math.clamp(price - farm.priceWas, 0, 1) end
 			farm.life, farm.since = life, now
 			farm.offer, farm.spent = nil, nil
 			local m = farm.marks
@@ -9769,6 +9936,7 @@ do
 			local a, b = farm.marks[1], farm.marks[#farm.marks]
 			GF.farmRate = b[2] > a[2] and ("%s an hour, last life took %s"):format(E.short((b[2] - a[2]) / math.max(now - a[1], 1) * 3600), E.duration(farm.lasted or 0)) or "after the first one"
 		end
+		farm.priceWas = price
 		local s = farm.stand
 		if s and s.life ~= life then s = nil farm.stand = nil end
 		local eta = s and left(price, money, s.income, s.time - (now - s.at))
@@ -9805,14 +9973,16 @@ do
 		local sig, p = keepsakes(), farm.plan
 		if (farm.refused or 0) > 3 then GF.farmPlan = "the game keeps refusing items: have a look at your base" return end
 		local more = p and seed() > math.max(p.seed, 0) + 1       -- there's early money to be had that the plan doesn't know of
-		if not p and farm.failed ~= sig or more or p and (p.sig ~= sig or p.limit ~= E.oreLimit() or math.abs(p.price - price) > 0.7) then
+		if not p and farm.failed ~= sig or more or p and (p.sig ~= sig or p.limit ~= E.oreLimit() or wanted(true) > p.price + 0.1 or wanted(true) < p.price - 0.7) then
 			if more then p.seed = seed() end
-			if p and p.sig == sig then farm.looks = math.min(farm.looks or 0, 2) end      -- only the price moved: on from what there is, with a few looks to go
-			goThink("next", -math.huge, #base == 0)
+			if p then                                                  -- on from what there is, with a few looks to go
+				farm.looks, farm.lookSig, farm.stale = math.clamp(farm.looks or 1, 1, 7), sig, 0
+			end
+			goThink("next", -math.huge, not p)
 			return
 		end
 		-- and a few more looks for a faster one while there's nothing else to do
-		if p and farm.lookSig == sig and (farm.looks or 0) < (p.eta > 35 and 14 or 10) and now - (farm.thoughtAt or 0) > 5 and #base > 0 then goThink("next", -math.huge, false) return end
+		if p and farm.lookSig == sig and (farm.looks or 0) < (p.eta > 35 and 14 or 10) and (farm.stale or 0) < (p.eta > 35 and 6 or 3) and now - (farm.thoughtAt or 0) > 2 and #base > 0 then goThink("next", -math.huge, false) return end
 		-- 2. a long life: what the money so far could do, at no more than a tenth of the price
 		if GS.buildSpend > 0 and (not eta or eta > 60) and money > (farm.spent or 3) + 2 and money < price then
 			farm.spent = money
