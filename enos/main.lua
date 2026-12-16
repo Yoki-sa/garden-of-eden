@@ -469,6 +469,11 @@ local foot = text({ Text = "v1.0", TextSize = 11, TextColor3 = C.g1, Size = UDim
 new("UIPadding", { PaddingRight = UDim.new(0, 14), Parent = foot })
 
 local tabButtons = {}
+-- every tab has to fit under the small title and above the version line, however many there are
+local function tabHeight(n)
+	local room = H - BAR - 22 - 58 - 46              -- the padding on top, the small title, the version line
+	return math.clamp(math.floor(room / n) - 5, 24, 46)
+end
 local function paintTab(tb, selected, hovered)
 	tween(tb.btn, 0.2, { BackgroundTransparency = (selected and 0) or (hovered and 0) or 1,
 		BackgroundColor3 = selected and C.sel or C.hover })
@@ -2114,7 +2119,7 @@ do
 		if GS.autoHandIn and now - lastHandIn > 15 and bit32.band(tonumber(E.getU("Winter", "NotebookFound")) or 0, bit32.bnot(tonumber(E.getU("Winter", "NotebookGiven")) or 0)) ~= 0 then
 			lastHandIn = now
 			local r = E.request("NotebookHandIn")
-			if type(r) == "table" and tonumber(r.Given) and r.Given ~= 0 then GF.eventText = "handed in found presents" end
+			if type(r) == "table" and tonumber(r.Given) and r.Given ~= 0 then GF.lostText = "handed in found presents" end
 		end
 		-- one-time rewards: asked for soon after loading, then every half hour (the server checks each)
 		if GS.autoExtras and now - lastExtras > 1800 then
@@ -2132,7 +2137,7 @@ do
 	end) end
 	GF.handInNow = function() GF.queue(function()
 		local r = E.request("NotebookHandIn")
-		GF.eventText = type(r) == "table" and tonumber(r.Given) and r.Given ~= 0 and "handed in" or "nothing to hand in"
+		GF.lostText = type(r) == "table" and tonumber(r.Given) and r.Given ~= 0 and "handed in" or "nothing to hand in"
 	end) end
 	GF.portal = function(enter) return function() GF.queue(function()
 		local safe, why = E.safeToCall()
@@ -6344,7 +6349,7 @@ end
 -- new base has warmed up, the old base goes back.
 do
 	GS.buildSpend, GS.buildUndo, GS.buildAuto, GS.baseIsOurs, GS.buildTrade, GS.buildTune, GS.buildRebirth = 50, true, false, false, 0, false, true
-	GF.oreText, GF.jumpText, GF.tuneText = "-", "-", "off"
+	GF.lossText, GF.jumpText, GF.tuneText = "-", "-", "off"
 	local LEARNED = CACHE .. "/enos/learned.json"
 	GF.builderText, GF.designText, GF.nowText, GF.gainText = "-", "No design yet. Press Design My Base: nothing is placed until you press Build It.", "-", "-"
 	local OLD_FILE = CACHE .. "/enos/oldbase.json"
@@ -7204,7 +7209,7 @@ do
 	E.builderStep = function(now)
 		do
 			local share, why, n = E.oreLosses()
-			GF.oreText = share and ("%d%% of the last %d lost%s"):format(math.floor(share * 100 + 0.5), n, why and share >= 0.005 and ", most to " .. string.lower(why) or "") or ("counting: %d so far"):format(n or 0)
+			GF.lossText = share and ("%d%% of the last %d lost%s"):format(math.floor(share * 100 + 0.5), n, why and share >= 0.005 and ", most to " .. string.lower(why) or "") or ("counting: %d so far"):format(n or 0)
 			if not E.baseBusy and main() and putRight() then return end
 		end
 		if running() then watching = nil return end                  -- the run has its own pace (below)
@@ -7747,7 +7752,7 @@ end
 
 ------------------------------------------------------------------------------------------------ places, codes, your base
 do
-	GF.placeText, GF.codeText = "-", "-"
+	GF.goText, GF.codeText = "-", "-"
 	GS.place, GS.code = "Your Base", ""
 	-- named spots: the map's markers (Game.Markers, Christmas World.Markers) and every claimed base
 	E.places = function()
@@ -7781,11 +7786,11 @@ do
 		for _, p in ipairs(E.places()) do
 			if p.name == GS.place and ch then
 				ch:PivotTo(CFrame.new(p.pos + Vector3.new(0, 5, 0)))
-				GF.placeText = "went to " .. p.name
+				GF.goText = "went to " .. p.name
 				return
 			end
 		end
-		GF.placeText = GS.place .. " isn't here right now"
+		GF.goText = GS.place .. " isn't here right now"
 	end) end
 	GF.redeem = function() GF.queue(function()
 		local code = (tostring(GS.code):gsub("^%s+", ""):gsub("%s+$", ""))
@@ -8111,15 +8116,24 @@ local function Card(parent, titleText, order)
 end
 local function Row(card, height, order, first)
 	local r = new("Frame", { Size = UDim2.new(1, 0, 0, height), BackgroundTransparency = 1, LayoutOrder = order, Parent = card })
-	if not first then new("Frame", { Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = C.line, Parent = r }) end
+	-- under full size one unit is less than a pixel, and some of the lines would vanish
+	if not first then new("Frame", { Size = UDim2.new(1, 0, 0, uiScale.Scale < 0.99 and 2 or 1), BackgroundColor3 = C.line, Parent = r }) end
 	return r
+end
+-- a row with a name, a description that wraps instead of being cut off, and a control on the right.
+-- Returns the frame the control goes in: as tall as a one-line row, so the control stays beside the name.
+local function NamedRow(card, order, first, label, desc, right)
+	local r = Row(card, 52, order, first)
+	r.AutomaticSize = Enum.AutomaticSize.Y
+	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 9), Size = UDim2.new(1, -right, 0, 18), Parent = r })
+	local d = text({ Text = desc, TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(0, 28), Size = UDim2.new(1, -right, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Parent = r })
+	new("UIPadding", { PaddingBottom = UDim.new(0, 11), Parent = d })
+	return new("Frame", { Size = UDim2.new(1, 0, 0, 52), BackgroundTransparency = 1, Parent = r })
 end
 -- a labelled toggle row; `key` registers it so a loop can switch it off
 local function ToggleRow(card, order, first, label, desc, value, onChange, key)
-	local r = Row(card, 52, order, first)
-	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 9), Size = UDim2.new(1, -60, 0, 18), Parent = r })
-	text({ Text = desc, TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(0, 27), Size = UDim2.new(1, -60, 0, 15),
-		TextTruncate = Enum.TextTruncate.AtEnd, Parent = r })
+	local r = NamedRow(card, order, first, label, desc, 60)
 	local tg = Toggle(r, value, function(v, ...)
 		elog("toggle", label, v and "ON" or "off")
 		if GF.markDirty then GF.markDirty() end
@@ -8172,10 +8186,7 @@ end
 
 -- keybind row: click, then press a key (Escape cancels) - like the original's AddKeybind
 local function KeyRow(card, order, first, label, desc, get, set)
-	local r = Row(card, 52, order, first)
-	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 9), Size = UDim2.new(1, -150, 0, 18), Parent = r })
-	text({ Text = desc, TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(0, 27), Size = UDim2.new(1, -150, 0, 15),
-		TextTruncate = Enum.TextTruncate.AtEnd, Parent = r })
+	local r = NamedRow(card, order, first, label, desc, 150)
 	local b = new("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(130, 34),
 		BackgroundColor3 = C.field, Text = get().Name, TextXAlignment = Enum.TextXAlignment.Center, FontFace = F(Enum.FontWeight.Medium),
 		Parent = r })
@@ -8205,10 +8216,7 @@ local function KeyRow(card, order, first, label, desc, get, set)
 	panelMaid:add(function() if conn then stop() end end)
 end
 local function InputRow(card, order, first, label, desc, value, placeholder, onDone)
-	local r = Row(card, 52, order, first)
-	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 9), Size = UDim2.new(1, -170, 0, 18), Parent = r })
-	text({ Text = desc, TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(0, 27), Size = UDim2.new(1, -170, 0, 15),
-		TextTruncate = Enum.TextTruncate.AtEnd, Parent = r })
+	local r = NamedRow(card, order, first, label, desc, 170)
 	local box = new("TextBox", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(160, 34),
 		BackgroundColor3 = C.field, Text = value or "", PlaceholderText = placeholder or "", ClearTextOnFocus = false,
 		TextColor3 = C.ink, PlaceholderColor3 = C.g1, FontFace = F(Enum.FontWeight.Medium), TextSize = 13, Parent = r })
@@ -8235,15 +8243,19 @@ local function TextBlock(card, order, every, read)
 end
 local function StatusRow(card, order, first, label, every, read)
 	local r = Row(card, 40, order, first)
-	text({ Text = label, TextColor3 = C.g3, Size = UDim2.new(1, -140, 1, 0), Parent = r })
-	local value = text({ Text = "", AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0), Size = UDim2.new(0, 140, 1, 0),
-		TextXAlignment = Enum.TextXAlignment.Right, Parent = r })
+	r.AutomaticSize = Enum.AutomaticSize.Y
+	local nameW = math.min(ulen(label) * 7 + 18, 230)
+	text({ Text = label, TextColor3 = C.g3, Size = UDim2.fromOffset(nameW, 40), Parent = r })
+	local value = text({ Text = "", Position = UDim2.fromOffset(nameW, 0), Size = UDim2.new(1, -nameW, 0, 40), AutomaticSize = Enum.AutomaticSize.Y,
+		TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Right, Parent = r })
+	new("UIPadding", { PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12), Parent = value })
 	local acc = every
 	panelMaid:add(RunService.Heartbeat:Connect(function(dt)
 		acc += dt
 		if acc < every then return end
 		acc = 0
-		value.Text = read()
+		local now = tostring(read() or "-")
+		if now ~= value.Text then value.Text = now end
 	end))
 end
 
@@ -8549,7 +8561,7 @@ local function buildBuilder(cols)
 	local d = Card(cols[1], "Best Base", 1)
 	StatusRow(d, 1, true, "Your Base Now", 1, function() return GF.nowText end)
 	StatusRow(d, 2, false, "The Design", 1, function() return GF.gainText end)
-	StatusRow(d, 3, false, "Real Ores Lost", 1, function() return GF.oreText end)
+	StatusRow(d, 3, false, "Real Ores Lost", 1, function() return GF.lossText end)
 	ButtonRow(d, 4, { { "Design My Base", "gauge", true, GF.designNow }, { "Build It", "check", false, GF.buildNow } })
 	StatusRow(d, 5, false, "Now", 0.3, function() return GF.builderText end)
 	SubLabel(d, 6, "Designing changes nothing. Building takes your whole base back to your inventory and places the design. The figures are worked out with the game's own ore simulator; compare them with each other, not with your real income.")
@@ -8558,10 +8570,10 @@ local function buildBuilder(cols)
 	Flag(t, 1, true, "Constant Tuning", "Small changes all the time that pay for themselves, then a big rebuild as soon as you can afford one", "buildTune")
 	StatusRow(t, 2, false, "Last Change", 0.3, function() return GF.tuneText end)
 	StatusRow(t, 3, false, "Next Big Jump", 0.3, function() return GF.jumpText end)
-	StatusRow(t, 7, false, "Repairs", 0.5, function() return GF.doctorText end)
-	Flag(t, 4, false, "Big Rebuilds Only", "Rebuild after reincarnating and whenever there's a base half as good again, without the small changes", "buildAuto")
-	Flag(t, 5, false, "New Base After Rebirth", "When you reincarnate or ascend, work out a base and build it if it beats what's there, even with both switches above off", "buildRebirth")
-	SubLabel(t, 6, "A change that loses ores or money is undone and not tried again. The same base in a good deal less space also counts as worth a rebuild.")
+	StatusRow(t, 4, false, "Repairs", 0.5, function() return GF.doctorText end)
+	Flag(t, 5, false, "Big Rebuilds Only", "Rebuild after reincarnating and whenever there's a base half as good again, without the small changes", "buildAuto")
+	Flag(t, 6, false, "New Base After Rebirth", "When you reincarnate or ascend, work out a base and build it if it beats what's there, even with both switches above off", "buildRebirth")
+	SubLabel(t, 7, "A change that loses ores or money is undone and not tried again. The same base in a good deal less space also counts as worth a rebuild.")
 
 	local o = Card(cols[1], "Options", 3)
 	Num(o, 1, true, { "Money It May Spend (%)", 0, 100, GS.buildSpend, "", 0 }, "buildSpend")
@@ -8569,8 +8581,8 @@ local function buildBuilder(cols)
 	Flag(o, 3, false, "Undo If Worse", "Put your base back if the new one earns less, or nothing, once it's warmed up", "buildUndo")
 	ButtonRow(o, 4, { { "Put My Old Base Back", "undo-2", false, GF.putBackNow }, { "Save to a Free Blueprint", "save", false, GF.saveDesign } })
 	ButtonRow(o, 5, { { "Forget Banned Items", "undo-2", false, GF.forgetLearned }, { "Save Item Data", "save", false, GF.saveCatalogue } })
-	StatusRow(o, 7, false, "Item Data", 1, function() return GF.catalogueText end)
-	SubLabel(o, 6, "Bases are always packed as tight as they go without losing income; giving up a few percent saves more room. If fire, poison or overload destroys ores on a base it built, it bans the items doing it and rebuilds without them. It only buys items sold for money.")
+	StatusRow(o, 6, false, "Item Data", 1, function() return GF.catalogueText end)
+	SubLabel(o, 7, "Bases are always packed as tight as they go without losing income; giving up a few percent saves more room. If fire, poison or overload destroys ores on a base it built, it bans the items doing it and rebuilds without them. It only buys items sold for money.")
 
 	local w = Card(cols[2], "The Design", 1)
 	TextBlock(w, 1, 1, function() return GF.designText end)
@@ -8601,7 +8613,7 @@ local function buildOverlord(cols)
 
 	local d = Card(cols[2], "The Base It's Building", 2)
 	StatusRow(d, 1, true, "Builder", 0.5, function() return GF.builderText end)
-	StatusRow(d, 2, false, "Real Ores Lost", 1, function() return GF.oreText end)
+	StatusRow(d, 2, false, "Real Ores Lost", 1, function() return GF.lossText end)
 	TextBlock(d, 3, 1, function() return E.inRun and E.inRun() and GF.designText or "Nothing yet: no run is on." end)
 end
 
@@ -8610,7 +8622,7 @@ local function buildTravel(cols)
 	local t = Card(cols[1], "Teleport", 1)
 	DropRow(t, 1, true, "Place", GF.PLACES, GS.place, function(v) GS.place = v end, 200)
 	ButtonRow(t, 2, { { "Go", "play", true, GF.goPlace } })
-	StatusRow(t, 3, false, "Last", 0.5, function() return GF.placeText end)
+	StatusRow(t, 3, false, "Last", 0.5, function() return GF.goText end)
 	SubLabel(t, 4, "Your base, other players' bases and every named spot on the map, as they were when Enos started.")
 end
 
@@ -8686,11 +8698,7 @@ local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
 	{ id = "farm", icon = "activity", name = "Farm", desc = "Automate everything, or just reincarnating, rebuilding and ascending.", build = buildFarm },
 	{ id = "builder", icon = "sliders-horizontal", name = "Builder", desc = "Works out the best base from everything you own, and builds it.", build = buildBuilder },
-	{ id = "overlord", icon = "activity", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
-	{ id = "overlord", icon = "activity", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
-	{ id = "overlord", icon = "activity", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
-	{ id = "overlord", icon = "activity", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
-	{ id = "overlord", icon = "activity", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
+	{ id = "overlord", icon = "shield", name = "Overlord", desc = "Plays the Overlord challenge: shop items only, against the clock.", build = buildOverlord },
 	{ id = "upgrades", icon = "gauge", name = "Upgrades", desc = "Buy the upgrade tree as fast as you can afford it.", build = buildUpgrades },
 	{ id = "shop", icon = "tag", name = "Shop", desc = "Buy items and boxes, and see every currency you hold.", build = buildShop },
 	{ id = "items", icon = "square", name = "Items", desc = "Boxes, gift items, crafting, salvage, buttons, reroll and reignite.", build = buildItems },
@@ -8788,7 +8796,8 @@ local function go(id)
 end
 
 for i, t in ipairs(TABS) do
-	local btn = new("TextButton", { Size = UDim2.new(1, 0, 0, 46), LayoutOrder = i, BackgroundColor3 = C.hover, BackgroundTransparency = 1, Parent = tabsList })
+	if tabButtons[t.id] then elog("tab listed twice: " .. t.id) continue end
+	local btn = new("TextButton", { Size = UDim2.new(1, 0, 0, tabHeight(#TABS)), LayoutOrder = i, BackgroundColor3 = C.hover, BackgroundTransparency = 1, Parent = tabsList })
 	corner(btn, 10)
 	local st = stroke(btn, C.line2, 1, 1)
 	local ic = icon(t.icon, 18, C.g3, { Parent = btn })
