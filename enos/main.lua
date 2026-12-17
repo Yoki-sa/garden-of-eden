@@ -6546,7 +6546,7 @@ E.planner = function(X)
 	-- chosen together: upgraders, how many of each in a row, laps, furnace and droppers, against what it all costs on top of
 	-- what's owned already. Whole baskets are changed a little at a time and the better ones kept (simulated annealing),
 	-- starting from the last basket (X.basket) and from a few built up one item at a time.
-	local function shopper()
+	local function shopper(strictly)
 		local money = X.budget > -INF and X.budget or -INF
 		local plateCells = X.plateX * X.plateZ * (X.fill or 0.6)
 		local pool, byId = {}, {}
@@ -6665,6 +6665,14 @@ E.planner = function(X)
 			end
 			return best - 1e-5 * (#D.loop + #D.once + #D.cash) - t * (X.hurry or 0), crewed, with, made
 		end
+		-- does every ore live whichever way the rules are read? That's asked at the end; when none of the finalists passes, the search runs
+		-- again with `strictly`, asking about everything it's about to keep. (Always asking finds worse bases.)
+		local function safe(D, used)
+			if #readings < 2 or not strictly then return true end
+			local top = cashTop(D)
+			for _, u in ipairs(used or {}) do for k = 2, #readings do if not ride0(D, u.d, readings[k], top) then return false end end end
+			return true
+		end
 		-- which droppers are in the running: what's owned, and the few best that the money reaches
 		do
 			local n = 0
@@ -6746,8 +6754,8 @@ E.planner = function(X)
 				for _, u in ipairs(can) do
 					local pick
 					for _, N in ipairs(ways(D, u)) do
-						local s = value(N)
-						if s > cur + 1e-4 then cur, pick = s, N end
+						local s, used = value(N)
+						if s > cur + 1e-4 and safe(N, used) then cur, pick = s, N end
 					end
 					if pick then D = pick end
 				end
@@ -6759,8 +6767,8 @@ E.planner = function(X)
 							N.laps = k
 							if k == 1 then for _, u in ipairs(N.loop) do table.insert(N.once, with(u, math.min(u.row * D.laps, most(u)))) end N.loop = {}
 							else for i, u in ipairs(N.loop) do N.loop[i] = with(u, math.max(math.ceil(most(u) / (k * (u.touch or 1)) - 0.34), 1)) end end
-							local s = value(N)
-							if s > cur + 1e-4 then D, cur = N, s end
+							local s, used = value(N)
+							if s > cur + 1e-4 and safe(N, used) then D, cur = N, s end
 						end
 					end
 				end
@@ -6774,8 +6782,8 @@ E.planner = function(X)
 			local D = { laps = X.basket.laps, slots = LIMIT, cash = {}, loop = {}, once = {}, dups = {}, play = true, shop = true }
 			for _, k in ipairs({ "cash", "loop", "once" }) do for _, e in ipairs(X.basket[k]) do if byId[e.id] then table.insert(D[k], with(byId[e.id], e.row)) end end end
 			if D.laps > 1 and not okLoop then D.laps = 1 for _, u in ipairs(D.loop) do table.insert(D.once, u) end D.loop = {} end
-			starts[1] = D
-			starts[1] = sweep(D, 2, 2)
+			local s, used = value(D)
+			if s > -INF and safe(D, used) then starts[1] = sweep(D, 2, 2) end
 		end
 		if #starts == 0 or X.fresh then
 			for _, k in ipairs(okLoop and { 1, 2, 4, 8, 16 } or { 1 }) do
@@ -6837,8 +6845,8 @@ E.planner = function(X)
 					end
 				elseif #a > 1 then local i, j = rng:NextInteger(1, #a), rng:NextInteger(1, #a) if i ~= j then a[i], a[j] = a[j], a[i] did = true end end
 				if did then
-					local s = value(N)
-					if s > -INF and (s >= cur or rng:NextNumber() < math.exp((s - cur) / heat)) then
+					local s, used = value(N)
+					if s > -INF and (s >= cur or rng:NextNumber() < math.exp((s - cur) / heat)) and safe(N, used) then
 						D, cur = N, s
 						if s > top + 1e-9 then top, bestD = s, N end
 					end
@@ -6887,7 +6895,7 @@ E.planner = function(X)
 					end
 					local t = 0
 					for _, u in ipairs(used) do t = math.max(t, u.t) end
-					if X.worth and not X.worth(s + t * (X.hurry or 0), t) then continue end
+					if X.worth and not X.worth(s + t * (X.hurry or 0), t) then P.good = true continue end
 					out[#out + 1] = { s = s, D = D, used = used, furn = f }
 				end
 			end
@@ -6929,7 +6937,7 @@ E.planner = function(X)
 		local I = begin()
 		I.tight = nil
 		ideas[1] = I
-	elseif X.purse then ideas = shopper() if X.paper then X.paper(ideas) end else
+	elseif X.purse then ideas = shopper() if #ideas == 0 and not P.good then ideas = shopper(true) end if X.paper then X.paper(ideas) end else
 	for _, useCash in ipairs(#cashUps > 0 and #colours >= 2 and filter and { false, true } or { false }) do
 		for _, k in ipairs({ 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 45, 60 }) do
 			local any = k == 1
@@ -6949,7 +6957,7 @@ E.planner = function(X)
 		end
 	end
 	end
-	if #ideas == 0 then P.why = "nothing here earns anything yet" return P end
+	if #ideas == 0 then P.why = P.good and "what's standing is as good as it gets for this money" or "nothing here earns anything yet" return P end
 	if not X.purse then
 	-- adders first, so everything after multiplies them; then wide ones together
 	local function tidy(list)
@@ -8978,6 +8986,15 @@ do
 
 	-- think of a design, and judge the base that's there by the same sums
 	local design, working = nil, false
+	local function better(a, b) return a.list and (not b.list or a.result.income >= b.result.income) and a or b.list and b or a end
+	local function planned(X, now)
+		if X.goal or X.purse or X.budget == -math.huge or now and now > X.budget + 3 then return E.planner(X) end
+		local S = table.clone(X)
+		S.purse, S.budget, S.onOne, S.minBelts, S.fill, S.hurry, S.shuffle, S.fresh = X.budget, X.budget < POOR and X.budget or X.budget + math.log10(0.98), 1.001, 2, 0.6, 0.002, 1500, true
+		local P = E.planner(S)
+		if P.list and P.result.income < math.min(X.budget + 2.5, 24) then return P end
+		return better(P, E.planner(X))
+	end
 	-- `quick`: leave the packing for later (buildDesign does it when the design is worth building)
 	E.designBase = function(quick, speed)
 		if working then return nil, "already working on it" end
@@ -8991,7 +9008,7 @@ do
 			local J = X.purse and E.run.now or E.planner(setmetatable({ judgeOnly = true, safe = 1, again = false }, { __index = X })).judge(E.readBase())
 			local share = E.oreLosses()                                  -- what's really being lost counts too
 			if share and share > 0.02 and J.lost == 0 and not X.purse then J.income += math.log10(math.max(1 - share, 1e-3)) end
-			return E.planner(X), X, J
+			return planned(X, J.income), X, J
 		end)
 		working = false
 		if not ok then
@@ -9002,8 +9019,8 @@ do
 		GF.nowText = perSecond(now.income) .. (now.lost > 0 and ("  ·  %d of %d drops get lost%s"):format(now.lost, now.drops, now.why and ": " .. now.why or "") or "")
 		if not P.list then
 			design = nil
-			GF.builderText, GF.gainText = "no design: " .. tostring(P.why), "-"
-			GF.designText = "No design: " .. tostring(P.why) .. "."
+			GF.builderText, GF.gainText = (P.good and "" or "no design: ") .. tostring(P.why), "-"
+			GF.designText = (P.good and "Nothing new: " or "No design: ") .. tostring(P.why) .. "."
 			return nil, P.why
 		end
 		design = { P = P, X = X, now = now.income, at = os.clock(), life = E.life() }
@@ -9541,7 +9558,7 @@ do
 			X.budget += more
 			X.enough = nowIncome + math.log10(1.5) - 1.5               -- not even close on paper: don't lay it out
 			X.effort = 0                                               -- only its income matters here, not how tight it packs
-			local P = E.planner(X)
+			local P = planned(X, nowIncome)
 			if P.list and P.result.income > nowIncome + math.log10(1.5) and P.cost and P.cost > money + math.log10(GS.buildSpend / 100) then
 				jump = { gain = P.result.income - nowIncome, cost = P.cost - math.log10(GS.buildSpend / 100) }
 				return
@@ -9632,6 +9649,14 @@ do
 		tuneAt = os.clock() + 25
 	end
 
+	-- the price is still far off, and the base is one Enos built: every bit of money can make it a better one
+	local function early()
+		if not (GS.baseIsOurs and GS.buildRebirth and E.eta and E.price) then return false end
+		local price, money = E.lg(E.price()), E.lg(E.money())
+		if not price or not money or money > price - 1 then return false end
+		local eta = E.eta(E.price())
+		return eta == nil or eta > 600
+	end
 	E.builderStep = function(now)
 		do
 			local share, why, n = E.oreLosses()
@@ -9653,7 +9678,7 @@ do
 			else GF.builderText = ("working: %s, it was %s"):format(perSecond(r), perSecond(w.before)) end
 			return
 		end
-		local young = now < newLife.till                             -- money grows fastest early in a life: look more often
+		local young = now < newLife.till or early()                  -- money grows fastest early in a life: look more often
 		if not (auto() or (GS.buildRebirth and (E.wantBuild or young))) then E.wantBuild = nil return end
 		if not main() or E.baseBusy or watching or not E.base() then return end
 		local fresh = E.wantBuild
@@ -10126,6 +10151,7 @@ do
 	GS.reinFarm = false
 	GF.farmText, GF.farmRate, GF.farmPlan = "off", "-", "-"
 	local farm = { marks = {} }
+	local FAR = 900                                              -- seconds: a climb from nothing takes about a quarter of an hour
 	E.farm = farm
 	E.farming = function() return GS.reinFarm == true and main() and E.challenge() == nil end
 	local function stays(it)                                      -- does it survive a reincarnation?
@@ -10269,7 +10295,7 @@ do
 		if not E.farming() then return false end
 		local t0 = os.clock()
 		while farm.plan and #E.readBase() > 0 and os.clock() - t0 < 3 do task.wait(0.05) end      -- the game is still clearing the old one
-		if not (farm.plan and farm.plan.eta <= 3600 and #E.readBase() == 0 and putIt(farm.plan, "next life")) then return false end
+		if not (farm.plan and farm.plan.eta <= FAR and #E.readBase() == 0 and putIt(farm.plan, "next life")) then return false end
 		return true
 	end
 	-- can a plan still be put down with what's owned now?
@@ -10311,7 +10337,7 @@ do
 					return
 				end
 				farm.plan, farm.stale = plan, 0
-				GF.farmPlan = plan.eta > 3600 and "too little to go on yet: climbing from the starting money" or ("the price after %s, then %s"):format(E.duration(plan.eta), perSecond(plan.income))
+				GF.farmPlan = plan.eta > FAR and "too little to go on yet: climbing from the starting money" or ("the price after %s, then %s"):format(E.duration(plan.eta), perSecond(plan.income))
 				GF.designText = plan.text
 			end
 			if kind == "more" and farm.plan and plan.eta < farm.plan.eta * 0.97 then
@@ -10363,7 +10389,7 @@ do
 		GF.farmText = money >= price and GF.planText or s and ("about %s to go"):format(E.duration(eta)) or farm.thinking and "designing the base for it" or "starting"
 		if E.baseBusy or not E.base() then return end
 		local base = E.readBase()
-		if #base == 0 and farm.plan and farm.plan.eta <= 3600 and putIt(farm.plan, "next life") then return end
+		if #base == 0 and farm.plan and farm.plan.eta <= FAR and putIt(farm.plan, "next life") then return end
 		-- something better has been worked out: use it now if this life gets done sooner with it, taking the pause into account
 		local offer = farm.offer
 		if offer and money < price then
@@ -10390,7 +10416,7 @@ do
 		end
 		-- 0. The price is far out of reach: after ascending there's only the starting money and what little is kept. Then this life comes first,
 		-- and it's played like an Overlord run: from the first dollars up, all the money at work, small steps and new bases as they pay.
-		if GS.buildSpend > 0 and (farm.plan and farm.plan.eta > 3600 or not farm.plan and farm.failed == keepsakes()) then
+		if GS.buildSpend > 0 and (farm.plan and farm.plan.eta > FAR or not farm.plan and farm.failed == keepsakes()) then
 			if money >= price then return end
 			if not E.climbing then
 				E.climbing = true
@@ -10425,7 +10451,7 @@ do
 		-- and a few more looks for a faster one while there's nothing else to do
 		if p and farm.lookSig == sig and (farm.looks or 0) < (p.eta > 35 and 14 or 10) and (farm.stale or 0) < (p.eta > 35 and 6 or 3) and now - (farm.thoughtAt or 0) > 2 and #base > 0 then goThink("next", -math.huge, false) return end
 		-- 2. a long life: what the money so far could do, at no more than a tenth of the price
-		if GS.buildSpend > 0 and (not eta or eta > 60) and money > (farm.spent or 3) + 2 and money < price then
+		if GS.buildSpend > 0 and (not eta or eta > 60) and money > (farm.spent or 2) + 1 and money < price then
 			farm.spent = money
 			goThink("more", math.min(money, price - 1), false)
 		end
@@ -11546,7 +11572,7 @@ local function buildBuilder(cols)
 	StatusRow(t, 3, false, "Next Big Jump", 0.3, function() return GF.jumpText end)
 	StatusRow(t, 4, false, "Repairs", 0.5, function() return GF.doctorText end)
 	Flag(t, 5, false, "Big Rebuilds Only", "Rebuild after reincarnating and whenever there's a base half as good again, without the small changes", "buildAuto")
-	Flag(t, 6, false, "New Base After Rebirth", "When you reincarnate or ascend, work out a base and build it if it beats what's there, even with both switches above off", "buildRebirth")
+	Flag(t, 6, false, "New Base After Rebirth", "When you reincarnate or ascend, work out a base and build it if it beats what's there, and go on improving it while the next price is far off, even with both switches above off", "buildRebirth")
 	SubLabel(t, 7, "A change that loses ores or money is undone and not tried again. The same base in a good deal less space also counts as worth a rebuild.")
 
 	local o = Card(cols[1], "Options", 3)
