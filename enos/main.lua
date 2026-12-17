@@ -8521,7 +8521,7 @@ do
 		"Static Shock", "Sparkling", "Spider Spires", "Mysterious Collisions", "Rougher Times" }
 	local KILLERS = { Fire = true, Poison = true, Overload = true }
 	local watch = { live = {}, done = 0, lost = 0, by = {}, from = 0, from_ = {} }      -- from_: the same for each dropper
-	local function resetOres() watch.live, watch.done, watch.lost, watch.by, watch.from, watch.mine, watch.from_ = {}, 0, 0, {}, os.clock(), nil, {} end
+	local function resetOres() watch.live, watch.done, watch.lost, watch.by, watch.from, watch.mine, watch.from_, watch.due = {}, 0, 0, {}, os.clock(), nil, {}, nil end
 	watch.stat = { packets = 0, spawned = 0, mine = 0, gone = 0, from = {}, samples = {} }
 	-- should the game ever name droppers by something other than their Id: look for what it does use, once
 	local function learnNames()
@@ -8546,6 +8546,21 @@ do
 		local name = tostring(dropper)
 		return watch.mine[name] == true or watch.alias ~= nil and watch.alias[name] ~= nil
 	end
+	-- An ore that's done. Most sales aren't announced: the ore just goes, like one that's destroyed. But it goes when it has had the time to
+	-- reach the furnace (watch.due: seconds by dropper, from the sums); whatever goes well before that never got there.
+	local function finished(ore, lost)
+		watch.done += 1
+		local w = watch.from_[tostring(ore.from)]
+		if not w then w = { done = 0, lost = 0 } watch.from_[tostring(ore.from)] = w end
+		w.done += 1
+		if not lost then return end
+		watch.lost += 1
+		w.lost += 1
+		local why, now = "nothing seen on it", os.clock()
+		-- nothing in the game kills sooner than this after it's put on
+		for name, e in pairs(ore.on) do if (e.off == nil or now - e.off < 0.3) and now - e.at > 1.8 then why = name end end
+		watch.by[why] = (watch.by[why] or 0) + 1
+	end
 	local function readOres(b)
 		local len, at = buffer.len(b), 0
 		local sim = lib.OreSim and lib.OreSim.Config and lib.OreSim.Config.ServerAuthority == true
@@ -8564,7 +8579,7 @@ do
 			if isMine(from) then
 				stat.mine += 1
 				if watch.alias and watch.alias[tostring(from)] then from = watch.alias[tostring(from)] end
-				watch.live[id] = { from = from, on = {} }
+				watch.live[id] = { from = from, on = {}, at = os.clock() }
 				local rec = watch.rec
 				if rec and rec.n < rec.most and (rec.per[from] or 0) < rec.each then
 					rec.n += 1
@@ -8588,7 +8603,7 @@ do
 				if seen and m > 0 and #seen.log < 400 then seen.log[#seen.log + 1] = { math.floor((os.clock() - seen.at) * 100 + 0.5) / 100, math.floor((math.log10(m) + x) * 1e4 + 0.5) / 1e4 } end
 				if sim then at += 2 end
 			end
-			if bit32.btest(f, 2) then at += 4; if ore then ore.sold = true end if seen then seen.sold = math.floor((os.clock() - seen.at) * 100 + 0.5) / 100 seen.gone = seen.sold watch.rec.ores[oid] = nil watch.rec.done += 1 end end
+			if bit32.btest(f, 2) then at += 4; if ore then watch.live[oid] = nil if not E.baseBusy then finished(ore, false) end end if seen then seen.sold = math.floor((os.clock() - seen.at) * 100 + 0.5) / 100 seen.gone = seen.sold watch.rec.ores[oid] = nil watch.rec.done += 1 end end
 			if bit32.btest(f, 4) then at += 8 end
 			if bit32.btest(f, 8) then
 				for _ = 1, u8() do
@@ -8623,28 +8638,17 @@ do
 			end
 			if ore then
 				watch.live[id] = nil
-				gone[#gone + 1] = ore
+				local due = watch.due and watch.due[tostring(ore.from)]
+				ore.early = due and os.clock() - ore.at < due * 0.9 - 1
+				if due then gone[#gone + 1] = ore end                 -- without a time to go by it says nothing
 			end
 		end
 		-- Ores that all go at once, or while the base is being changed, weren't destroyed by anything on it: the base was cleared.
 		-- They say nothing, and least of all that whatever happened to burn just then had killed them.
 		local unsold = 0
-		for _, ore in ipairs(gone) do if not ore.sold then unsold += 1 end end
+		for _, ore in ipairs(gone) do if ore.early then unsold += 1 end end
 		if E.baseBusy or E.reining or os.clock() - watch.from < 1.5 or unsold >= 6 and unsold >= before * 0.25 then return end
-		for _, ore in ipairs(gone) do
-			watch.done += 1
-			local w = watch.from_[tostring(ore.from)]
-			if not w then w = { done = 0, lost = 0 } watch.from_[tostring(ore.from)] = w end
-			w.done += 1
-			if not ore.sold then
-				watch.lost += 1
-				w.lost += 1
-				local why, now = "nothing seen on it", os.clock()
-				-- nothing in the game kills sooner than this after it's put on
-				for name, e in pairs(ore.on) do if (e.off == nil or now - e.off < 0.3) and now - e.at > 1.8 then why = name end end
-				watch.by[why] = (watch.by[why] or 0) + 1
-			end
-		end
+		for _, ore in ipairs(gone) do finished(ore, ore.early) end
 	end
 	local function onOres(...)
 		local b, stat = nil, watch.stat
@@ -8672,7 +8676,7 @@ do
 	local function lessons()
 		if not learned then
 			local ok, t = pcall(function() return isfile(LEARNED) and HttpService:JSONDecode(readfile(LEARNED)) end)
-			learned = ok and type(t) == "table" and t or {}
+			learned = ok and type(t) == "table" and t.v == 2 and t or { v = 2 }      -- (1 was learned from ores that had only been sold)
 			learned.level, learned.bans = type(learned.level) == "table" and learned.level or {}, type(learned.bans) == "table" and learned.bans or {}
 		end
 		return learned
@@ -8685,7 +8689,7 @@ do
 		return out
 	end
 	GF.forgetLearned = function()
-		learned = { level = {}, bans = {} }
+		learned = { v = 2, level = {}, bans = {} }
 		keepLessons()
 		GF.builderText = "forgotten: every item may be used again"
 	end
@@ -8695,8 +8699,43 @@ do
 		local ok, v = pcall(function() return E.Prog.CalculateStartingMoney(LocalPlayer) end)
 		return ok and v ~= nil and E.lg(v) or -math.huge
 	end
+	local meter = { from = os.clock() }
+	local function unearned() meter = { from = os.clock() } end
+	local function metering()
+		local m = E.lg(E.money())
+		local was = meter.last
+		meter.last = m
+		if not (m and was) or m <= was then return end
+		local now = os.clock()
+		meter[#meter + 1] = { now, m + math.log10(1 - 10 ^ (was - m)) }
+		if #meter > 4000 then table.move(meter, 1001, #meter, 1) for i = #meter, #meter - 999, -1 do meter[i] = nil end end
+	end
+	-- log10 a second over the last `sec` seconds, nil when the base hasn't stood that long, -inf when nothing came in
+	E.earned = function(sec)
+		local now = os.clock()
+		if now - meter.from < sec then return nil end
+		local top, sum = -math.huge, 0
+		for i = #meter, 1, -1 do if meter[i][1] < now - sec then break end top = math.max(top, meter[i][2]) end
+		if top == -math.huge then return top end
+		for i = #meter, 1, -1 do if meter[i][1] < now - sec then break end sum += 10 ^ (meter[i][2] - top) end
+		return top + math.log10(sum / sec)
+	end
+	task.spawn(function()
+		local alive = true
+		root:add(function() alive = false end)
+		while alive do task.wait(0.1) pcall(metering) end
+	end)
 	-- With next to nothing, all of it goes into the first dropper and furnace: they're worth it within seconds
 	local POOR = 2.5
+	local barred = {}
+	local retry = { fails = 0, at = -1e4 }                      -- designs that didn't work out, and when to try the next
+	E.bar = function(id, why) barred[tostring(id)] = { till = os.clock() + 600, why = why or "the game wouldn't place it just now" } end
+	E.isBarred = function(id) local b = barred[tostring(id)] return b ~= nil and os.clock() < b.till end
+	local function allBans()
+		local out = table.clone(bans())
+		for id, b in pairs(barred) do if os.clock() < b.till then out[id] = b.why end end
+		return out
+	end
 	-- everything the planner works with
 	E.builderInput = function()
 		if not (lib.OreSim and lib.OreSim.Layout and lib.OreSim.Bake) then return nil, "the game's ore simulator isn't loaded" end
@@ -8714,9 +8753,10 @@ do
 			speed = (tonumber(stat("ConveyorSpeed", 1)) or 1) * (tonumber(ReplicatedStorage:GetAttribute("Speed")) or 1),
 			cashSpeed = tonumber(stat("CashgradeSpeed", 0)) or 0,
 			cashAdd = E.lg(stat("CashgradeLimit", 0)) or -math.huge, cashLow = E.lg(stat("CashgradeCap", 0)) or -math.huge,
-			cache = itemFacts, safe = 0.7, again = true, bans = bans(), wary = wary(), name = E.nameOf, buttons = GS.holdButtons == true, trade = -math.log10(1 - math.clamp(GS.buildTrade, 0, 50) / 100),
+			cache = itemFacts, safe = 0.7, again = true, bans = allBans(), wary = wary(), name = E.nameOf, buttons = GS.holdButtons == true, trade = -math.log10(1 - math.clamp(GS.buildTrade, 0, 50) / 100),
 			furnaceBuff = math.max(E.lg(stat("ProcessorBuff", 1)) or 0, 0) }
 		if GS.buildSpend > 0 and money < 3.5 then X.budget = money + 1e-9 end
+		if retry.fails > 0 then X.random = Random.new(retry.fails * 13 + 1) end        -- not the same design again
 		if X.budget < POOR then X.onOne = 1.001 end
 		X.owned = function(id)
 			local n = owned[id]
@@ -8807,6 +8847,7 @@ do
 			return ok and v or nil
 		end
 		-- belts are tested with the smallest and biggest ore your droppers make
+		X.measure = function()
 		local lo, hi
 		for id, it in pairs(map) do
 			if it.Type == "Dropper" and (X.owned(id) > 0 or (X.shop(it) and E.lg(it.Cost) and E.lg(it.Cost) <= X.budget)) then
@@ -8815,6 +8856,8 @@ do
 			end
 		end
 		X.sizes = lo and (hi > lo + 0.05 and { lo, hi } or { lo }) or { 1 }
+		end
+		X.measure()
 		if E.run and E.run.tweak then E.run.tweak(X) end
 		return X
 	end
@@ -9288,10 +9331,12 @@ do
 		end)
 		E.baseBusy = false
 		resetOres()
+		unearned()
 		if not little then lastBuild = os.clock() end
 		if not ok then elog("builder: " .. tostring(res)); GF.builderText = tostring(res) return false end
 		local n, failed = res[1], res[2]
-		for _, f in ipairs(failed) do elog("builder: the game refused " .. E.nameOf(f.Name)) end
+		E.refusedIds = {}
+		for _, f in ipairs(failed) do E.refusedIds[tostring(f.Name)] = true elog("builder: the game refused " .. E.nameOf(f.Name)) end
 		do                                                         -- the doctor's copy: what went down, without what was refused
 			local no = {}
 			for _, f in ipairs(failed) do no[f.entry or f] = true end
@@ -9303,7 +9348,7 @@ do
 		GF.builderText = ("%s: %d of %d placed"):format(what, n, #list) .. (#failed > 0 and (", refused: " .. E.nameOf(failed[1].Name)) or "")
 		return true, #failed
 	end
-	local function rateLg() local r = E.rate() return r and r > 0 and math.log10(r) or nil end
+	local function rateLg(sec) local r = E.earned(sec or 30) return r and r > -math.huge and r or nil end
 
 	-- your own base (not one of Enos's designs) goes back, or `list` when a design has to make way for what it replaced
 	E.putBack = function(why, list)
@@ -9330,19 +9375,26 @@ do
 		local ok, refused = swap(D.P.list, "built", E.inRun ~= nil and E.inRun())       -- in a run only what differs is moved: the rest goes on earning
 		if not ok then return false end
 		if refused > 0 then
-			-- a line with a hole in it loses every ore, so don't leave one standing
-			if #before > 0 and GS.buildUndo then
-				local bad = GF.builderText
-				E.putBack(nil, before)
-				GF.builderText = bad .. ". The base you had is back"
-				return false
+			-- a dropper less only means fewer ores. Any other hole in the line loses them all: without that item, and at once
+			local map, hole = E.Items.GetItemMap(), nil
+			for id in pairs(E.refusedIds or {}) do
+				local it = map[id] or map[tonumber(id)]
+				if not (it and it.Type == "Dropper") then hole = id E.bar(id) end
 			end
+			if hole and #before > 0 and GS.buildUndo then
+				E.putBack(nil, before)
+				E.again()
+				GF.builderText = ("the game wouldn't place %s: designing without it"):format(E.nameOf(hole))
+				return false
+			elseif hole then E.again() end
 		end
 		GS.baseIsOurs = true
 		if E.stopBuild then E.stopBuild() end
 		if GF.markDirty then GF.markDirty() end
 		lastDesign = { time = D.P.result.time, planned = D.P.result.planned, before = before, at = os.clock(), fixes = fixes }
-		watching = #before > 0 and rate and GS.buildUndo and { before = rate, list = before, from = os.clock() + math.clamp(D.P.result.time * 2 + 45, 60, math.max(360, D.P.result.time * 1.4 + 60)), life = E.life() } or nil
+		-- what it earned before, and never more than the sums give it: a gift or a sale of something else isn't income
+		if rate and D.now > -math.huge then rate = math.min(rate, D.now + 0.1) end
+		watching = #before > 0 and rate and GS.buildUndo and { before = rate, list = before, plan = D.P.result.income, trip = D.P.result.time, from = os.clock() + D.P.result.time * 1.5 + 20, life = E.life() } or nil
 		if watching then GF.builderText ..= "  ·  measuring once it's warmed up" end
 		return true
 	end
@@ -9481,6 +9533,7 @@ do
 	-- Every item there that gives that effect is out for good, and the base is designed again without them.
 	local function putRight()
 		local D = lastDesign
+		if E.healthy() ~= false then return false end                -- as long as the money comes in there's nothing to put right
 		if not GS.baseIsOurs or not (D or auto() or E.farming()) or tuned then return false end     -- a small change just made is undone by the tuner
 		local share, why, n, part = E.oreLosses(watch.lost / math.max(watch.done, 1) > 0.5 and 15 or 40)      -- plain to see: no need to wait for more
 		if not share or not why or part < 0.1 or part < (D and D.planned or 0) + 0.08 then return false end
@@ -9513,6 +9566,7 @@ do
 		elog(("builder: %s destroyed %.0f%% of %d ores: %s"):format(why, part * 100, n, said))
 		if E.farming() then                                        -- the farming part designs again by itself
 			E.farm.plan, E.farm.stand, E.farm.failed = nil, nil, nil
+			E.farm.route.clear()
 			resetOres()
 			return true
 		end
@@ -9575,9 +9629,10 @@ do
 		-- did the last change do what it should?
 		if tuned then
 			local share = E.oreLosses()
-			if not share and now - tuned.at < 180 then GF.tuneText = tuned.text .. "  ·  checking" return end
+			local fine = E.healthy()
+			if fine == nil and now - tuned.at < 900 then GF.tuneText = tuned.text .. "  ·  checking" return end
 			local rate = rateLg()
-			if (share or 0) > tuned.share + 0.05 or (rate and tuned.rate and rate < tuned.rate - 0.1) then
+			if fine == false and ((share or 0) > tuned.share + 0.05 or not rate or tuned.rate and rate < tuned.rate - 0.1) then
 				for _, k in ipairs(tuned.keys) do badMoves[k] = true end
 				local t = tuned
 				tuned = nil
@@ -9657,7 +9712,26 @@ do
 		local eta = E.eta(E.price())
 		return eta == nil or eta > 600
 	end
+	E.again = function() seen, lastLook, lastBuild = nil, -100, -1e4 end      -- think again at the next opportunity
+	local ward = { looked = -100, tries = 0, fixes = 0 }          -- what's known of the base that stands
+	-- how long each dropper's ores take and what the base should earn, for whatever stands; worked out anew when that changes
+	E.expect = function()
+		local n = #E.baseItemIds()
+		if n == 0 or ward.sum and watch.due and ward.count == n then return end
+		local ok, J, due = pcall(atSpeed, SLOW, function()
+			local X = E.builderInput()
+			X.goal = nil
+			local now = E.readBase()
+			local J, recs = E.planner(setmetatable({ judgeOnly = true, safe = 1, again = false }, { __index = X })).judge(now)
+			local due = {}
+			for _, r in ipairs(recs) do if r.v then local k = tostring(now[r.i].uid) due[k] = math.min(due[k] or math.huge, r.t) end end
+			return J, due
+		end)
+		if not ok or E.baseBusy or #E.baseItemIds() ~= n then return end
+		ward.sum, ward.trip, ward.count, watch.due = J.income, J.time or 0, n, due
+	end
 	E.builderStep = function(now)
+		if not E.baseBusy and main() and E.base() then E.expect() end
 		do
 			local share, why, n = E.oreLosses()
 			GF.lossText = share and ("%d%% of the last %d lost%s"):format(math.floor(share * 100 + 0.5), n, why and share >= 0.005 and ", most to " .. string.lower(why) or "") or ("counting: %d so far"):format(n or 0)
@@ -9666,22 +9740,30 @@ do
 		if running() or E.farming() then watching = nil return end    -- those have their own pace (below)
 		if watching and now >= watching.from then
 			if E.life() ~= watching.life then watching = nil return end           -- a new life: nothing to compare with
-			local r = rateLg()
-			if not r and (now < watching.from + 120 or not main()) then return end
+			if not main() then watching.from = now + 10 return end
 			local w = watching
+			local r = E.earned(math.clamp(w.trip, 20, 60))
+			if not r then return end
+			-- it earns what it should, or at least as much as the one before
+			if r >= w.plan - 0.5 or r >= w.before - 0.046 then
+				watching, retry.fails = nil, 0
+				GF.builderText = ("working: %s, it was %s"):format(perSecond(r), perSecond(w.before))
+				return
+			end
+			if not w.second then w.second, w.from = true, now + math.max(w.trip, 20) return end       -- one slow stretch proves nothing
 			watching = nil
-			if not r or r < w.before - 0.046 then                                -- nothing at all, or under 90% of what it was
-				elog(("builder: earns %s, the old base 10^%.2f"):format(r and ("10^%.2f a second"):format(r) or "nothing", w.before))
-				GS.buildAuto, GS.buildTune = false, false
-				for _, k in ipairs({ "buildAuto", "buildTune" }) do if TOGGLES[k] then TOGGLES[k].set(false) end end
-				E.putBack(r and "it earned less than before, so the base you had is back" or "it earned nothing, so the base you had is back", w.list)
-			else GF.builderText = ("working: %s, it was %s"):format(perSecond(r), perSecond(w.before)) end
+			retry.fails += 1
+			retry.at = now + math.min(120 * 2 ^ (retry.fails - 1), 1800)
+			elog(("builder: earns 10^%.2f instead of 10^%.2f, the old base 10^%.2f"):format(r, w.plan, w.before))
+			E.putBack(("it earned less than planned, so the base you had is back. Another design in %s"):format(E.duration(retry.at - now)), w.list)
+			seen = nil
 			return
 		end
 		local young = now < newLife.till or early()                  -- money grows fastest early in a life: look more often
 		if not (auto() or (GS.buildRebirth and (E.wantBuild or young))) then E.wantBuild = nil return end
 		if not main() or E.baseBusy or watching or not E.base() then return end
 		local fresh = E.wantBuild
+		if not fresh and now < retry.at then return end
 		if fresh then
 			if now < newLife.at then return end
 			-- without the switches above, a saved blueprint goes down first; then it's compared with what could be built
@@ -9808,7 +9890,6 @@ do
 	-- each dropper. A missing piece goes straight back; a dropper whose ores never arrive is taken off; a line that loses
 	-- ores for no visible reason goes back to the last arrangement that worked.
 	GF.doctorText = "-"
-	local ward = { looked = -100, tries = 0, fixes = 0 }
 	E.doctor = function(now)
 		if not (auto() or running() or E.farming()) or not GS.baseIsOurs or E.baseBusy or not main() or not E.base() then return false end
 		local list = ward.standing
@@ -9847,6 +9928,9 @@ do
 				return false
 			end
 		end
+		local fine = E.healthy()
+		if fine then ward.good = ward.standing end
+		if fine ~= false then return false end
 		-- ores, dropper by dropper
 		local bad, good, all = {}, 0, 0
 		for from, w in pairs(watch.from_) do
@@ -9893,7 +9977,16 @@ do
 		return false
 	end
 
-	E.nowStanding = function(list) ward.standing, ward.since, ward.tries, ward.looked = list, nil, 0, os.clock() end
+	-- true: the money comes in as it should. false: it doesn't, and it has had the time. nil: too early to say
+	E.healthy = function()
+		local T = ward.trip
+		if not T or not ward.sum or ward.sum == -math.huge then return nil end
+		local sec = math.clamp(T, 20, 60)
+		local r = E.earned(T * 1.3 + 10 + sec) and E.earned(sec)
+		if not r then return nil end
+		return r >= ward.sum - 0.4
+	end
+	E.nowStanding = function(list) ward.sum, ward.trip = nil, nil ward.standing, ward.since, ward.tries, ward.looked = list, nil, 0, os.clock() end
 	local climbStep
 	E.runStep = function(now)
 		local active = E.inRun()
@@ -10036,11 +10129,28 @@ do
 		if working and 10 ^ math.min(money - J.income, 9) < pace.save then return end
 		run.think, run.refused = money, 0
 		-- late on, the best bases need the whole plate, and steps are far enough apart for a pause not to matter
-		local whole = money >= pace.whole
-		local flip = working and not whole and not run.whole and (J.time or 0) > pace.flip
+		local whole = money >= pace.whole or run.whole == true
+		local flip = working and not whole and (J.time or 0) > pace.flip
+		if flip then                                               -- only next to a base that keeps to its own half
+			local map, side = X.map, run.side or 1
+			for _, e in ipairs(list) do
+				local z = map[e.id].Size
+				if side * e.x - (e.r % 2 == 1 and z.Z or z.X) / 2 < -0.1 then flip = false break end
+			end
+		end
 		local function pause(t) return flip and math.max(t - J.time, 0) + 1 or t + 2 end
 		-- not worth laying out when the sums already say it won't make up for the pause
-		run.worth = working and function(income, t) return income - J.income > pause(t) * rate + pace.gain - 0.15 end or nil
+		local price = not E.inRun() and E.price and E.lg(E.price()) or nil
+		-- better: it grows by more than the pause costs, or the price comes sooner with it, pause and all
+		local function better(income, t, slack)
+			if not working then return true end
+			if income - J.income > pause(t) * rate + pace.gain - slack then return true end
+			if not price or price <= money then return false end
+			local have = 10 ^ math.min(price - J.income, 12)
+			return have < 3600 and pause(t) + 10 ^ math.min(price - income - slack, 12) < have * 0.8
+		end
+		run.worth = working and function(income, t) return better(income, t, 0.15) end or nil
+		for go = 1, 2 do
 		-- half a plate; on the other half, what stands here can't be used twice
 		run.tweak = function(X)
 			run.strip = X.plateX >= 140 and pace.strip or 3       -- half of it
@@ -10058,10 +10168,11 @@ do
 			end
 		end
 		local d = E.designBase(true, #list == 0 and FAST or SLOW)
-		run.worth, run.tweak, run.thought = nil, nil, os.clock()
-		if not d or not running() then return end
-		local gain = d.P.result.income - J.income
-		if not working or gain > pause(d.P.result.time) * rate + pace.gain then
+		run.tweak, run.thought = nil, os.clock()
+		if go == 2 or not working or whole then run.worth = nil end
+		if not running() then run.worth = nil return end
+		if d and better(d.P.result.income, d.P.result.time, 0) then
+			run.worth = nil
 			local side = flip and -run.side or run.side or 1
 			local new = {}
 			-- the furnace's end is laid out on the right: on the right half everything is turned round, so it faces the strip
@@ -10103,6 +10214,11 @@ do
 				end
 				if refused > 0 then run.think = -1 end
 			end
+			return
+		end
+		if whole or not working then return end
+		-- nothing for the empty half that beats what stands: then everything, on the whole plate, in its place
+		flip, whole = false, true
 		end
 	end
 
@@ -10290,11 +10406,317 @@ do
 		else farm.refused = 0 end
 		return refused == 0
 	end
+	local goThink
+	-- THE ROUTE. The sums agree with the real money to within a percent, so a life doesn't have to be felt out: which base goes down first, how
+	-- much it has to earn, and which one comes after it is worked out beforehand, from many designs for many amounts of money, and then
+	-- simply followed. What's standing is only replaced by something that brings the price closer, pause and all.
+	local SWAP = 1.5                                             -- seconds between two bases
+	local route = { lib = {}, node = {}, stale = 0, looks = 0 }
+	farm.route = route
+	route.clear = function() route.lib, route.node, route.stale, route.looks, route.target, route.solved = {}, {}, 0, 0, nil, nil end
+	-- seconds from an empty plate with this design until there's `need`, with `have` in hand (log10s)
+	local function reach(e, need, have)
+		if have and have > -math.huge then
+			if have >= need then return 0 end
+			need += math.log10(1 - 10 ^ (have - need))
+		end
+		local got, speed, last = 0, 0, 0
+		for _, a in ipairs(e.arr) do
+			if speed > 0 and got + speed * (a.at - last) >= 1 then break end
+			got += speed * (a.at - last)
+			last = a.at
+			local w = 10 ^ math.clamp(a.v - need, -300, 300)
+			got += w
+			if got >= 1 then return last end
+			speed += w * a.r
+		end
+		if speed <= 0 then return math.huge end
+		local T = last + (1 - got) / speed
+		if e.flow < 1 and T > e.full then T = e.full + (T - e.full) / e.flow end
+		return T
+	end
+	-- log10 of what has to be bought for it; nil when something can't be had
+	local function bill(list, own)
+		local map, need, cost = E.Items.GetItemMap(), {}, -math.huge
+		for _, e in ipairs(list) do need[e.id] = (need[e.id] or 0) + 1 end
+		for id, n in pairs(need) do
+			if E.isBarred(id) then return nil end
+			local short = n - own(id)
+			if short > 0 then
+				local it = map[id] or map[tonumber(id)]
+				local tier = it and E.Tiers and E.Tiers[it.Tier]
+				local c = it and not it.World and it.Cost ~= nil and type(tier) == "table" and tier.Shop == "Money" and E.lg(it.Cost)
+				if not c then return nil end
+				if c > -math.huge then
+					c += math.log10(short)
+					cost = math.max(cost, c) + math.log10(1 + 10 ^ (math.min(cost, c) - math.max(cost, c)))
+				end
+			end
+		end
+		return cost
+	end
+	local function kept(id)
+		local map = E.Items.GetItemMap()
+		local it = map[id] or map[tonumber(id)]
+		return it and stays(it) and E.owned(id) or 0
+	end
+	-- one design. o = { way = "own" | "race" | "shop", budget, need = the money it's for (nil: as much as it can earn), seed }
+	local function sketch(o)
+		local climbs = E.climbing
+		E.climbing = nil
+		local ok, X, why = pcall(E.builderInput)
+		E.climbing = climbs
+		if not ok then error(X, 0) end
+		if not X then return nil, why end
+		X.owned = kept
+		X.lazy, X.random, X.start, X.age = true, Random.new(o.seed), nil, 60
+		X.goal = o.need and { need = o.need, skips = 0 } or nil
+		X.budget = o.budget
+		if o.way == "shop" then
+			X.budget, X.purse = o.budget + math.log10(0.97), o.budget + math.log10(0.99)
+			if o.budget < POOR then X.budget, X.purse = o.budget + 1e-7, o.budget + 1e-7 end
+			X.onOne, X.minBelts, X.hurry, X.fill, X.shuffle, X.fresh = 1.001, 2, 0.012, 0.5, 1500, true
+		else X.rounds, X.shuffle, X.onOne, X.keen = o.way == "own" and 0 or 1, 600, o.budget < POOR and 1.001 or 1.2, ({ 8, 4, 16 })[o.seed % 3 + 1] end
+		X.measure()
+		local last, slice = os.clock(), o.slice or 0.012
+		X.breathe = function()
+			if os.clock() - last > slice then
+				task.wait()
+				last = os.clock()
+				if not E.farming() then error("stopped", 0) end
+			end
+		end
+		local P = E.planner(X)
+		if not P.list then return nil, P.why end
+		local Y = table.clone(X)
+		Y.goal, Y.purse, Y.judgeOnly, Y.safe, Y.again = nil, nil, true, 1, false
+		local J, recs = E.planner(Y).judge(P.list)
+		if J.income == -math.huge then return nil, "it earns nothing" end
+		local arr, sum, rate = {}, 0, 0
+		for _, r in ipairs(recs) do
+			rate += r.rate
+			if r.v then
+				arr[#arr + 1] = { at = r.t + 0.5 / r.rate, v = r.v, r = r.rate }
+				sum += 10 ^ math.max(r.v - J.income, -300) * r.rate
+			end
+		end
+		table.sort(arr, function(a, b) return a.at < b.at end)
+		local cost = bill(P.list, kept)
+		if not cost or cost > math.max(o.budget, -300) + 0.01 and cost > -math.huge then return nil, "it costs more than that" end
+		return { list = P.list, arr = arr, flow = math.min(1, 1 / math.max(sum, 1e-300)), full = X.limit / math.max(rate, 1e-9), income = J.income, trip = J.time or 0, time = arr[1] and arr[1].at or 0, cost = cost,
+			budget = o.budget, way = o.way, n = #P.list, laps = P.design.laps, text = describe(P, X) }
+	end
+	-- the whole life, backwards: what comes best after each design, and how long until the price then. And forwards: how soon each can stand
+	local function solve(price)
+		local l, money = route.lib, E.startMoney()
+		table.sort(l, function(a, b) return a.cost > b.cost end)
+		for i, e in ipairs(l) do
+			e.tail, e.next = reach(e, price), nil
+			for j = 1, i - 1 do
+				local f = l[j]
+				if f.cost > e.cost + 0.1 and f.tail < e.tail then
+					local t = reach(e, f.cost + 0.005) + SWAP + f.tail
+					if t < e.tail * 0.97 - 0.3 then e.tail, e.next = t, f end
+				end
+			end
+		end
+		local first
+		for i = #l, 1, -1 do
+			local e = l[i]
+			e.from = e.cost <= money and 0 or math.huge
+			if e.from > 0 then for j = #l, i + 1, -1 do local f = l[j] if f.cost < e.cost then e.from = math.min(e.from, f.from + reach(f, e.cost + 0.005) + SWAP) end end end
+			if e.from == 0 and (not first or e.tail < first.tail) then first = e end
+		end
+		route.first, route.eta, route.solved = first, first and first.tail or math.huge, price
+		-- those that help nothing go
+		if #l > 45 then
+			local worst, at
+			for i, e in ipairs(l) do if e ~= first and (not worst or e.from + e.tail > worst) then worst, at = e.from + e.tail, i end end
+			table.remove(l, at)
+		end
+	end
+	local function arrive(need)                                  -- the soonest this much can be there
+		local t = math.huge
+		for _, e in ipairs(route.lib) do if e.from < t then t = math.min(t, e.from + reach(e, need)) end end
+		return t
+	end
+	local function steps()
+		local out, e = {}, route.first
+		while e and #out < 30 do out[#out + 1] = e e = e.next end
+		return out
+	end
+	local function tell()
+		if not route.first then return end
+		local t = {}
+		for i, e in ipairs(steps()) do t[i] = i == 1 and ("%d items"):format(e.n) or ("at $%s %d items"):format(E.short({ Mantissa = 10 ^ (e.cost % 1), Exponent = math.floor(e.cost) }), e.n) end
+		GF.farmPlan = route.eta > FAR and "working out the route" or ("%s, then the price after %s"):format(table.concat(t, ", "), E.duration(route.eta))
+		GF.designText = steps()[#steps()].text
+	end
+	-- what to work out next: the first base, then bases for more and more money as long as that can still save time, then better ones for the route there is
+	local function nextJob(price)
+		local money, node = E.startMoney(), route.node
+		local rng = route.rng or Random.new(7)
+		route.rng = rng
+		if not node.own then node.own = true return { way = "own", budget = money, need = price, seed = 1 } end
+		if not node.shop then node.shop = true return { way = "shop", budget = money, seed = 1 } end
+		if #route.lib == 0 then return nil end
+		local best = route.eta
+		for k = math.floor(money / 0.6) + 1, math.floor((price - 0.4) / 0.6) do
+			local b, done = k * 0.6, node[k] or 0
+			if done < 3 then
+				local t = arrive(b)
+				if t + SWAP + 5 < math.min(best, 3600) and arrive(b + 0.6) > t + 1 then
+					node[k] = done + 1
+					return { way = done == 2 and "race" or "shop", budget = b, need = done ~= 1 and price or nil, seed = k * 10 + done }
+				end
+			end
+		end
+		if route.stale >= (best > 40 and 14 or 7) then return nil end
+		route.looks += 1
+		local l = steps()
+		local i = rng:NextInteger(1, math.max(#l, 1))
+		local e = l[i]
+		if not e then return nil end
+		local seed = 1000 + route.looks
+		if i == 1 then return { way = rng:NextInteger(1, 3) == 1 and "shop" or "own", budget = money, need = e.next and e.next.cost + 0.01 or price, seed = seed } end
+		-- a little less money comes sooner, a little more may buy a faster one
+		return { way = ({ "shop", "shop", "race" })[rng:NextInteger(1, 3)], budget = math.max(e.cost + 0.02 + rng:NextNumber() * 0.9 - 0.35, money + 0.2), need = (e.next and rng:NextInteger(1, 2) == 1) and e.next.cost + 0.01 or price, seed = seed }
+	end
+	route.wanted = function()
+		if GS.buildSpend <= 0 then return false end
+		if not farm.plan then return farm.failed == keepsakes() end
+		return farm.plan.eta > 45 or route.on and route.eta ~= nil and route.eta < farm.plan.eta * 0.95       -- one base for the whole life is enough when it's quick
+	end
+	route.think = function(now)
+		if route.busy or farm.thinking then return end
+		local price, sig = wanted(true), ("%d:%d"):format(keepsakes(), E.oreLimit())
+		if route.sig ~= sig then
+			-- other items: what can still be built stays, and there are a few more looks for what's new
+			for i = #route.lib, 1, -1 do
+				local c = bill(route.lib[i].list, kept)
+				if c then route.lib[i].cost = c else table.remove(route.lib, i) end
+			end
+			if not route.cleared or now - route.cleared > 120 then route.node, route.cleared = {}, now end
+			route.sig, route.stale, route.solved = sig, 0, nil
+		end
+		if farm.plan and farm.lookSig ~= keepsakes() and route.eta and route.eta < FAR then goThink("next", -math.huge, true) return end
+		if route.solved ~= price then
+			-- a dearer price: a few more looks every life, and all of it afresh once it's ten times dearer
+			if route.solved then route.stale = math.min(route.stale, 6) end
+			if not route.nodePrice or math.abs(price - route.nodePrice) > 0.9 then route.node, route.nodePrice = {}, price end
+			solve(price)
+			tell()
+		end
+		local job = nextJob(price)
+		if not job then route.ready = true return end
+		job.slice = route.eta < FAR and 0.012 or 0.022           -- nothing to go by yet: hurry
+		route.busy = job
+		task.spawn(function()
+			local ok, e, why = pcall(sketch, job)
+			route.busy = nil
+			if not ok then
+				if e ~= "stopped" and route.err ~= tostring(e) then route.err = tostring(e) elog("route: " .. route.err) end
+				return
+			end
+			local was = route.eta or math.huge
+			if e then
+				route.lib[#route.lib + 1] = e
+				solve(price)
+				tell()
+			end
+			route.stale = route.eta < was * 0.97 and 0 or route.stale + (type(job.seed) == "number" and job.seed > 1000 and 1 or 0)
+		end)
+	end
+	local function short(l) return "$" .. E.short({ Mantissa = 10 ^ (l % 1), Exponent = math.floor(l) }) end
+	local function put(e, money, why)
+		if E.baseBusy then return false end
+		local before = E.readBase()
+		if #before > 0 and not GS.baseIsOurs then keepOld(before) end
+		E.climbing = nil
+		farm.placing = true
+		local ok, refused = swap(e.list, "", true)
+		farm.placing = false
+		if not ok then return false end
+		GS.baseIsOurs, GS.baseWasOurs = true, true
+		watching, tuned, lastDesign = nil, nil, nil
+		farm.stand = { entry = e, income = e.income, time = e.time, at = os.clock(), life = E.life(), plan = e, have = E.lg(E.money()) or -math.huge }
+		route.target, run.now = nil, nil
+		GF.builderText = ("%s: %d items"):format(why, e.n)
+		if refused > 0 then
+			-- the line has a hole in it: never mind this one, the next best goes down without what was refused
+			for id in pairs(E.refusedIds or {}) do E.bar(id) elog("route: the game refused " .. E.nameOf(id)) end
+			for i = #route.lib, 1, -1 do if not bill(route.lib[i].list, kept) then table.remove(route.lib, i) end end
+			farm.stand.entry, farm.stand.income, route.solved = nil, -math.huge, nil
+			return false
+		end
+		return true
+	end
+	route.start = function()
+		local e = route.first
+		if not (e and route.eta < FAR and GS.buildSpend > 0 and #E.readBase() == 0) then return false end
+		return put(e, nil, "next life")
+	end
+	-- true while the route has this life in hand
+	route.follow = function(now)
+		if E.baseBusy then return true end
+		if #route.lib == 0 or not route.solved or not E.base() then return false end
+		local price, money = (E.lg(E.price()) or 0) + 0.005, E.lg(E.money()) or -math.huge
+		if money >= price then return true end
+		local s, folder = farm.stand, E.itemsFolder()
+		if s and s.life ~= E.life() then s = nil end
+		local count = folder and #folder:GetChildren() or 0
+		local e, gone = s and s.entry, s and now - s.at or 0
+		local income = e and e.income or s and s.income or run.now and run.now.income or count > 0 and E.earned(20) or -math.huge
+		-- seconds until this much is there, the way things stand
+		local function til(need)
+			if money >= need then return 0 end
+			if count == 0 then return math.huge end
+			if e and gone < e.trip * 1.1 + 2 then return math.max(reach(e, need, s.have) - gone, 0.3) end
+			return 10 ^ math.min(need - income, 300) * (1 - 10 ^ (money - need))
+		end
+		local keep = til(price)
+		-- does it do what the sums say? If not, it's out, and whatever is best without it comes instead
+		if e and gone > reach(e, price, s.have) * 1.6 + 20 and gone > e.trip * 1.5 + 25 then
+			local r = E.earned(math.clamp(e.trip, 20, 60))
+			if r and r < e.income - 0.7 then
+				elog(("route: earns 10^%.2f instead of 10^%.2f, out"):format(r, e.income))
+				for i = #route.lib, 1, -1 do if route.lib[i] == e then table.remove(route.lib, i) end end
+				s.entry, s.income, route.solved = nil, r, nil
+				return true
+			end
+		end
+		local best, total, wait, cost = nil, math.huge, 0, 0
+		for _, f in ipairs(route.lib) do
+			if f ~= e then
+				local c = bill(f.list, E.owned)
+				if c and (c <= money or f.cost > -math.huge) then
+					local w = til(c + 0.005)
+					if c <= money then w = 0 end
+					local have = w == 0 and c > -math.huge and money + math.log10(math.max(1 - 10 ^ (c - money), 1e-12)) or w == 0 and money or nil
+					local t = w + SWAP + math.min(reach(f, price, have), f.next and f.tail or math.huge)
+					if t < total then best, total, wait, cost = f, t, w, c end
+				end
+			end
+		end
+		if not best or math.min(total, keep) > FAR then return false end      -- too far to see the end of: climb until it's in sight
+		if E.climbing then E.climbing = nil fresh() if count > 0 and not e then farm.stand = { income = income, time = 0, at = now - 1e3, life = E.life() } end end
+		if total < keep * 0.9 - 1 or count == 0 then
+			if wait == 0 then
+				put(best, money, count == 0 and "first base" or "next base")
+				return true
+			end
+			GF.farmText = ("next base at %s, in about %s  ·  the price in about %s"):format(short(cost), E.duration(math.ceil(wait)), E.duration(math.ceil(total)))
+			return true
+		end
+		GF.farmText = ("this base goes all the way  ·  the price in about %s"):format(E.duration(math.ceil(keep)))
+		return true
+	end
 	-- straight after a reincarnation: the design that's ready goes down
 	E.farmPlace = function()
 		if not E.farming() then return false end
 		local t0 = os.clock()
 		while farm.plan and #E.readBase() > 0 and os.clock() - t0 < 3 do task.wait(0.05) end      -- the game is still clearing the old one
+		if route.on and route.start() then return true end
 		if not (farm.plan and farm.plan.eta <= FAR and #E.readBase() == 0 and putIt(farm.plan, "next life")) then return false end
 		return true
 	end
@@ -10311,7 +10733,7 @@ do
 		end
 		return true
 	end
-	local function goThink(kind, budget, quick)
+	goThink = function(kind, budget, quick)
 		farm.thinking = kind
 		farm.thoughtAt, farm.thoughtMoney = os.clock(), E.lg(E.money()) or -math.huge
 		local sig = keepsakes()
@@ -10352,7 +10774,7 @@ do
 				farm.on, farm.stand = false, nil
 				if farm.limitWas then E.setOreLimit(farm.limitWas) farm.limitWas = nil end
 			end
-			E.climbing = nil
+			E.climbing, route.on = nil, nil
 			GF.farmText = GS.reinFarm and "waiting: you're away from your base or in a challenge" or "off"
 			return
 		end
@@ -10374,6 +10796,7 @@ do
 			farm.life, farm.since = life, now
 			if E.climbing then fresh() end                            -- the next climb starts over
 			farm.offer, farm.spent = nil, nil
+			route.target = nil
 			local m = farm.marks
 			m[#m + 1] = { now, life }
 			while #m > 2 and now - m[2][1] > 1200 do table.remove(m, 1) end
@@ -10386,9 +10809,15 @@ do
 		local s = farm.stand
 		if s and s.life ~= life then s = nil farm.stand = nil end
 		local eta = s and left(price, money, s.income, s.time - (now - s.at))
-		GF.farmText = money >= price and GF.planText or s and ("about %s to go"):format(E.duration(eta)) or farm.thinking and "designing the base for it" or "starting"
+		if not route.on or money >= price then GF.farmText = money >= price and GF.planText or s and ("about %s to go"):format(E.duration(eta)) or farm.thinking and "designing the base for it" or "starting" end
 		if E.baseBusy or not E.base() then return end
 		local base = E.readBase()
+		route.on = route.wanted()
+		if route.on then
+			farm.offer = nil
+			route.think(now)
+			if route.follow(now) then return end
+		end
 		if #base == 0 and farm.plan and farm.plan.eta <= FAR and putIt(farm.plan, "next life") then return end
 		-- something better has been worked out: use it now if this life gets done sooner with it, taking the pause into account
 		local offer = farm.offer
@@ -10428,7 +10857,7 @@ do
 			local was = GF.runText
 			climbStep(now)
 			GF.farmText, GF.runText = "climbing from the start: " .. GF.runText, was
-			if not farm.thinking and E.climbing and farm.lookSig ~= keepsakes() then goThink("next", -math.huge, true) end
+			if not farm.thinking and not route.busy and E.climbing and farm.lookSig ~= keepsakes() then goThink("next", -math.huge, true) end
 			return
 		end
 		if E.climbing then
@@ -10488,6 +10917,10 @@ do
 			task.wait(E.farming() and 0.05 or 0.5)
 			if E.farming() then
 				local ok, err = pcall(opening, os.clock())
+				if ok and route.on and os.clock() >= (route.nextTick or 0) then
+					route.nextTick = os.clock() + 0.2
+					ok, err = pcall(route.follow, os.clock())
+				end
 				if not ok and farm.err ~= tostring(err) then farm.err = tostring(err) elog("farming: " .. farm.err) end
 			end
 			if E.farming() and E.reincarnate and not E.reining and not E.baseBusy and not E.quiet() and os.clock() >= next then
