@@ -5782,8 +5782,21 @@ E.planner = function(X)
 			end
 		end
 	end
-	if #furns == 0 then P.why = "no furnace that works at the end of a belt" return P end
-	if #drop == 0 then P.why = "no dropper that works beside a belt" return P end
+	-- nothing to end a line with, or to start one: say what it takes
+	local function lacking(kind, what, where)
+		local best
+		for id, it in pairs(map) do
+			if it.Type == kind and not it.World and (kind == "Dropper" or not tags(id).Sender) then
+				if X.owned(id) > 0 then return ("none of your %ss works %s"):format(what, where) end
+				local c = buyable(id)
+				if c and c > -INF and (not best or c < best) then best = c end
+			end
+		end
+		if not best then return ("you have no %s"):format(what) end
+		return ("you have no %s, and the cheapest costs $%s: more than there is to spend"):format(what, best < 6 and tostring(math.floor(10 ^ best + 0.5)) or ("%.1fe%d"):format(10 ^ (best % 1), math.floor(best)))
+	end
+	if #furns == 0 then P.why = lacking("Processor", "furnace", "at the end of a belt") return P end
+	if #drop == 0 then P.why = lacking("Dropper", "dropper", "beside a belt") return P end
 	local glitchy = {}
 	if not X.purse then
 		for i = #drop, 1, -1 do if drop[i].glitch and #drop > 1 then glitchy[#glitchy + 1] = table.remove(drop, i) end end
@@ -8669,6 +8682,13 @@ do
 		GF.builderText = "forgotten: every item may be used again"
 	end
 
+	-- log10 of the money a life starts with (the StartingMoney stat is only the upgrade's level)
+	E.startMoney = function()
+		local ok, v = pcall(function() return E.Prog.CalculateStartingMoney(LocalPlayer) end)
+		return ok and v ~= nil and E.lg(v) or -math.huge
+	end
+	-- With next to nothing, all of it goes into the first dropper and furnace: they're worth it within seconds
+	local POOR = 2.5
 	-- everything the planner works with
 	E.builderInput = function()
 		if not (lib.OreSim and lib.OreSim.Layout and lib.OreSim.Bake) then return nil, "the game's ore simulator isn't loaded" end
@@ -8688,13 +8708,16 @@ do
 			cashAdd = E.lg(stat("CashgradeLimit", 0)) or -math.huge, cashLow = E.lg(stat("CashgradeCap", 0)) or -math.huge,
 			cache = itemFacts, safe = 0.7, again = true, bans = bans(), wary = wary(), name = E.nameOf, buttons = GS.holdButtons == true, trade = -math.log10(1 - math.clamp(GS.buildTrade, 0, 50) / 100),
 			furnaceBuff = math.max(E.lg(stat("ProcessorBuff", 1)) or 0, 0) }
+		if GS.buildSpend > 0 and money < 3.5 then X.budget = money + 1e-9 end
+		if X.budget < POOR then X.onOne = 1.001 end
 		X.owned = function(id)
 			local n = owned[id]
 			if not n then n = forbidden(map[id]) and 0 or E.owned(id); owned[id] = n end
 			return n
 		end
-		if E.inRun and E.inRun() then                                -- a run is against the clock: all the money works
+		if E.inRun and (E.inRun() or E.climbing) then                -- a run is against the clock: all the money works
 			X.budget, X.purse, X.minBelts = money + math.log10(0.97), money + math.log10(0.99), 2
+			if money < POOR then X.budget, X.purse = money + 1e-7, money + 1e-7 end      -- the first dropper and furnace can take the last dollar
 			X.onOne = E.runPace.onOne                                  -- how much of it may go on one kind of item: 1 / this
 			X.hurry, X.fill, X.shuffle, X.buttons = E.runPace.hurry * (E.run and E.run.climb or E.runPace.climb), E.runPace.fill, E.runPace.tries, true
 			X.basket = E.run and E.run.basket or nil                   -- last time's choices: the search starts there
@@ -8713,7 +8736,7 @@ do
 			end
 			X.collection = all > 0 and have / all or 0
 		end
-		if E.farming and E.farming() then
+		if E.farming and E.farming() and not E.climbing then
 			X.budget, X.buttons = -math.huge, true
 			X.goal = { need = E.lg(E.price()) or 0, skips = 0 }
 			X.age = math.clamp(E.farm.lasted or 90, 20, 1800)         -- how old its items get in one life
@@ -9411,7 +9434,7 @@ do
 	end
 	local tuned                                                  -- the last small change, until it's proved itself
 	local function auto() return GS.buildAuto or GS.buildTune end
-	local function running() return E.inRun ~= nil and E.inRun() end
+	local function running() return E.climbing == true or E.inRun ~= nil and E.inRun() end
 
 	-- Reincarnating and ascending: the farming part says when either happens, however it happened (Enos, the game's own
 	-- menu, or by itself). Everything remembered about the old life goes, and a base for the new one is considered.
@@ -9425,7 +9448,7 @@ do
 		design = nil
 		GF.gainText = "-"
 		if running() or E.farming() or not (auto() or GS.buildRebirth) then return end
-		newLife.till, newLife.at, newLife.what = os.clock() + 300, os.clock() + 0.7, what
+		newLife.till, newLife.at, newLife.what = os.clock() + (what == "ascended" and 1800 or 300), os.clock() + 0.7, what
 		E.wantBuild = true
 		newLife.spare = false
 		GF.builderText = what .. ": considering a new base"
@@ -9846,9 +9869,10 @@ do
 	end
 
 	E.nowStanding = function(list) ward.standing, ward.since, ward.tries, ward.looked = list, nil, 0, os.clock() end
+	local climbStep
 	E.runStep = function(now)
 		local active = E.inRun()
-		SLOW = active and 0.014 or 0.005
+		SLOW = (active or E.climbing) and 0.014 or 0.005
 		-- a timer that jumps back is a new run, even when the end of the last one went by unseen
 		local clock = active and tonumber(E.getU("GameStats", "ReincarnationTime")) or nil
 		local again = active and run.inIt and clock and run.clock and clock < run.clock - 5
@@ -9909,6 +9933,10 @@ do
 			if not E.reincarnate("Overlord") then run.won = nil end
 			return
 		end
+		climbStep(now)
+	end
+	climbStep = function(now)
+		local money = E.lg(E.money()) or -math.huge
 		if now < run.next then return end
 		run.next = now + E.runPace.wait
 		-- The plate is used in two halves with a strip between them that either can grow into. A new base goes up on the empty one while the old one keeps earning; then only the
@@ -9945,7 +9973,7 @@ do
 				if T.grow then out, was, will, what = T.grow(list, { horizon = pace.payback, most = pace.steps, avoid = rest, side = run.side, strip = run.strip or 0 }) end
 			end)
 			if not ok then elog("overlord: growing: " .. tostring(err)) end
-			if not E.inRun() then return end
+			if not running() then return end
 			if was then run.now = was end
 			if out then
 				local together = table.clone(out)
@@ -10006,7 +10034,7 @@ do
 		end
 		local d = E.designBase(true, #list == 0 and FAST or SLOW)
 		run.worth, run.tweak, run.thought = nil, nil, os.clock()
-		if not d or not E.inRun() then return end
+		if not d or not running() then return end
 		local gain = d.P.result.income - J.income
 		if not working or gain > pause(d.P.result.time) * rate + pace.gain then
 			local side = flip and -run.side or run.side or 1
@@ -10156,20 +10184,25 @@ do
 	-- seconds until `goal` is reached with this income, the first of it `wait` seconds away
 	local function left(goal, money, income, wait)
 		if money >= goal then return 0 end
-		return math.max(wait, 0) + 10 ^ math.min(goal - income, 12) * (1 - 10 ^ math.min(money - goal, 0))
+		return math.max(wait, 0) + 10 ^ math.min(goal - income, 300) * (1 - 10 ^ math.min(money - goal, 0))
 	end
 	-- What to aim for: the price and not a cent more, as that only costs time. The next life's is as much dearer as the last one's
 	-- was, and the sums are within a half of what real ores make.
 	local function wanted(nextLife) return (E.lg(E.price()) or 0) + 0.15 + (nextLife and farm.step or 0) end
 	local function think(budget, quick, nextLife, look)
-		local X, why = E.builderInput()
+		local climbs = E.climbing                                  -- this one is about a race, also while a climb goes on
+		E.climbing = nil
+		local ok, X, why = pcall(E.builderInput)
+		E.climbing = climbs
+		if not ok then error(X, 0) end
 		if not X then return nil, why end
 		X.budget, X.lazy = budget, true
 		if nextLife then                                             -- only with what will still be there, and the money a life starts with
 			local own = X.owned
 			X.owned = function(id) return stays(X.map[id]) and own(id) or 0 end
-			X.budget = math.max(E.lg(stat("StartingMoney", 0)) or -math.huge, seed())
+			X.budget = math.max(E.startMoney(), seed())
 		end
+		X.onOne = X.budget < POOR and 1.001 or nil
 		X.goal.need = wanted(nextLife)
 		-- the first one is there in seconds; the looks after it go on from the best so far, which is quick as well
 		X.rounds, X.shuffle = quick and 0 or 2, quick and 600 or nil
@@ -10236,7 +10269,7 @@ do
 		if not E.farming() then return false end
 		local t0 = os.clock()
 		while farm.plan and #E.readBase() > 0 and os.clock() - t0 < 3 do task.wait(0.05) end      -- the game is still clearing the old one
-		if not (farm.plan and #E.readBase() == 0 and putIt(farm.plan, "next life")) then return false end
+		if not (farm.plan and farm.plan.eta <= 3600 and #E.readBase() == 0 and putIt(farm.plan, "next life")) then return false end
 		return true
 	end
 	-- can a plan still be put down with what's owned now?
@@ -10278,7 +10311,7 @@ do
 					return
 				end
 				farm.plan, farm.stale = plan, 0
-				GF.farmPlan = ("the price after %s, then %s"):format(E.duration(plan.eta), perSecond(plan.income))
+				GF.farmPlan = plan.eta > 3600 and "too little to go on yet: climbing from the starting money" or ("the price after %s, then %s"):format(E.duration(plan.eta), perSecond(plan.income))
 				GF.designText = plan.text
 			end
 			if kind == "more" and farm.plan and plan.eta < farm.plan.eta * 0.97 then
@@ -10293,6 +10326,7 @@ do
 				farm.on, farm.stand = false, nil
 				if farm.limitWas then E.setOreLimit(farm.limitWas) farm.limitWas = nil end
 			end
+			E.climbing = nil
 			GF.farmText = GS.reinFarm and "waiting: you're away from your base or in a challenge" or "off"
 			return
 		end
@@ -10312,6 +10346,7 @@ do
 			farm.lasted = now - (farm.since or now)
 			if farm.priceWas then farm.step = math.clamp(price - farm.priceWas, 0, 1) end
 			farm.life, farm.since = life, now
+			if E.climbing then fresh() end                            -- the next climb starts over
 			farm.offer, farm.spent = nil, nil
 			local m = farm.marks
 			m[#m + 1] = { now, life }
@@ -10328,7 +10363,7 @@ do
 		GF.farmText = money >= price and GF.planText or s and ("about %s to go"):format(E.duration(eta)) or farm.thinking and "designing the base for it" or "starting"
 		if E.baseBusy or not E.base() then return end
 		local base = E.readBase()
-		if #base == 0 and farm.plan and putIt(farm.plan, "next life") then return end
+		if #base == 0 and farm.plan and farm.plan.eta <= 3600 and putIt(farm.plan, "next life") then return end
 		-- something better has been worked out: use it now if this life gets done sooner with it, taking the pause into account
 		local offer = farm.offer
 		if offer and money < price then
@@ -10352,6 +10387,27 @@ do
 					if left(price, after, offer.income, offer.time + 2) < have * 0.8 then putIt(offer, "faster base") return end
 				end
 			end
+		end
+		-- 0. The price is far out of reach: after ascending there's only the starting money and what little is kept. Then this life comes first,
+		-- and it's played like an Overlord run: from the first dollars up, all the money at work, small steps and new bases as they pay.
+		if GS.buildSpend > 0 and (farm.plan and farm.plan.eta > 3600 or not farm.plan and farm.failed == keepsakes()) then
+			if money >= price then return end
+			if not E.climbing then
+				E.climbing = true
+				fresh()
+				if #base > 0 and not GS.baseIsOurs then keepOld(base) end
+				farm.stand, farm.offer, GS.baseIsOurs = nil, nil, true
+			end
+			run.last = now - (farm.since or now)
+			local was = GF.runText
+			climbStep(now)
+			GF.farmText, GF.runText = "climbing from the start: " .. GF.runText, was
+			if not farm.thinking and E.climbing and farm.lookSig ~= keepsakes() then goThink("next", -math.huge, true) end
+			return
+		end
+		if E.climbing then
+			E.climbing = nil
+			fresh()
 		end
 		if farm.thinking or now < (farm.nextTry or 0) then return end
 		-- 1. the base for the next life: whenever what you own, the price or the ore limit has changed
