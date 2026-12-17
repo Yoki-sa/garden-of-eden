@@ -8114,7 +8114,7 @@ E.planner = function(X)
 		for _, u in ipairs(ups) do if not inIt[u.id] then
 			local same = #u.rules > 0
 			for _, r in ipairs(u.rules) do if r.cash or not tagged_[r.tag] then same = false end end
-			leave(u.id, same and "an ore only gets this upgrade once, and a better version of it is in" or u.harm and "costs more than it gives, even with a cure" or u.order and "its effect doesn't pay here" or u.cash and "another cash-limit upgrader does it faster" or "no room, or not worth its time")
+			leave(u.id, same and "an ore only gets this upgrade once, and a better version of it is in" or u.harm and "costs more than it gives, even with a cure" or u.order and "its effect doesn't pay here" or u.cash and "another cash-limit upgrader does it faster" or X.goal and "the price comes sooner without it: its trip takes longer than what it adds is worth" or "no room, or not worth its time")
 		end end
 		for _, u in ipairs(furns) do if u.id ~= furn.id and not inIt[u.id] then leave(u.id, "a better furnace is used") end end
 		for _, u in ipairs(dups) do if not inIt[u.id] then leave(u.id, "no room left for it") end end
@@ -10348,11 +10348,11 @@ do
 		X.goal.need = wanted(nextLife)
 		-- the first one is there in seconds; the looks after it go on from the best so far, which is quick as well
 		X.rounds, X.shuffle = quick and 0 or 2, quick and 600 or nil
-		if look > 0 then X.random = Random.new(look * 7 + 1) end     -- another look starts somewhere else
+		if look > 0 then farm.seeds = (farm.seeds or 0) + 1 X.random = Random.new(farm.seeds * 7919 + 13) end     -- another look starts somewhere new
 		X.keen = ({ 8, 4, 16 })[look % 3 + 1]
 		-- later ones go on from the best so far, or from what turned out better in the middle of a life; when the price is hard to
 		-- reach, every other one starts afresh, as there's more to be missed
-		if nextLife and look >= 1 and farm.plan and (farm.hint or farm.plan.eta < 35 or look % 2 == 1) then
+		if nextLife and look >= 1 and farm.plan and (farm.hint or (farm.plan.eta < 35 or look % 2 == 1) and (farm.seeds or 0) % 5 ~= 4) then
 			X.start, farm.hint = farm.hint or farm.plan.start, nil
 		end
 		-- its own pace, and it goes on across lives: the next one is what it's for
@@ -10396,6 +10396,8 @@ do
 		GS.baseIsOurs, GS.baseWasOurs = true, true
 		watching, tuned, lastDesign = nil, nil, nil
 		farm.stand = { income = plan.income, time = plan.time, at = os.clock(), life = E.life(), plan = plan, fresh = #before == 0, rest = late and plan or nil }
+		farm.lives = farm.lives or {}
+		if not farm.lives[E.life()] then farm.lives[E.life()] = farm.stand else farm.lives[E.life()].fresh = false end      -- changed during the life: says nothing
 		GF.builderText = ("%s: %d items"):format(why, plan.n)
 		if refused > 0 then
 			-- a line with a hole in it loses every ore
@@ -10733,12 +10735,40 @@ do
 		end
 		return true
 	end
+	local function predicted(plan, price) return left(price, -math.huge, plan.income, plan.time) end
+	local function judged(plan) return predicted(plan, wanted(true)) + (plan.bias or farm.bias0 or 0) end
+	local function usable(plan) return plan.limit == E.oreLimit() and (plan.sig == keepsakes() or stillGood(plan)) end
+	local function pooled(plan)
+		farm.pool = farm.pool or {}
+		if not table.find(farm.pool, plan) then table.insert(farm.pool, plan) end
+		for i = #farm.pool, 1, -1 do if not usable(farm.pool[i]) then table.remove(farm.pool, i) end end
+		table.sort(farm.pool, function(a, b) return judged(a) < judged(b) end)
+		while #farm.pool > 6 do table.remove(farm.pool) end
+	end
+	-- how this life went with the design that stood for all of it
+	local function timed(plan, took, price)
+		plan.runs = plan.runs or {}
+		table.insert(plan.runs, took - predicted(plan, price))
+		if #plan.runs > 4 then table.remove(plan.runs, 1) end
+		local sum = 0 for _, x in ipairs(plan.runs) do sum += x end
+		plan.bias, plan.took = sum / #plan.runs, took
+		local low
+		for _, p in ipairs(farm.pool or {}) do if p.bias and (not low or p.bias < low) then low = p.bias end end
+		farm.bias0 = low
+		pooled(plan)
+		-- a design that's really slower makes way for the fastest one there is
+		local best = farm.pool[1]
+		if best and best ~= farm.plan and farm.plan and judged(best) < judged(farm.plan) - 0.25 then
+			elog(("farming: %s really takes %.1f s; back to one that takes %.1f s"):format(farm.plan.n .. " items", judged(farm.plan), judged(best)))
+			farm.plan = best
+		end
+	end
 	goThink = function(kind, budget, quick)
 		farm.thinking = kind
 		farm.thoughtAt, farm.thoughtMoney = os.clock(), E.lg(E.money()) or -math.huge
 		local sig = keepsakes()
 		local look = kind == "next" and farm.lookSig == sig and (farm.looks or 0) or 0
-		if kind == "next" then farm.lookSig, farm.looks = sig, look + 1 end
+		if kind == "next" then farm.lookSig, farm.looks, farm.lifeLooks = sig, look + 1, (farm.lifeLooks or 0) + 1 end
 		task.spawn(function()
 			local ok, plan, why = pcall(think, budget, quick, kind == "next", look)
 			farm.thinking = nil
@@ -10753,13 +10783,14 @@ do
 			if kind == "next" then
 				local was = farm.plan
 				local want = wanted(true)
-				if was and (was.sig == sig or stillGood(was)) and was.limit == plan.limit and left(want, -math.huge, was.income, was.time) <= left(want, -math.huge, plan.income, plan.time) * 1.01 then
+				if was and (was.sig == sig or stillGood(was)) and was.limit == plan.limit and judged(was) <= judged(plan) + 0.05 then
 					was.price, was.sig = want, sig                        -- the one there is stays the best
 					farm.stale = (farm.stale or 0) + 1
 					return
 				end
 				farm.plan, farm.stale = plan, 0
-				GF.farmPlan = plan.eta > FAR and "too little to go on yet: climbing from the starting money" or ("the price after %s, then %s"):format(E.duration(plan.eta), perSecond(plan.income))
+				pooled(plan)
+				GF.farmPlan = plan.eta > FAR and "too little to go on yet: climbing from the starting money" or ("the price after about %s, then %s"):format(E.duration(judged(plan)), perSecond(plan.income))
 				GF.designText = plan.text
 			end
 			if kind == "more" and farm.plan and plan.eta < farm.plan.eta * 0.97 then
@@ -10792,8 +10823,12 @@ do
 		end
 		if life ~= farm.life then
 			farm.lasted = now - (farm.since or now)
+			local st = farm.lives and farm.lives[farm.life]
+			if farm.took and st and st.plan and st.fresh and farm.priceWas then timed(st.plan, farm.took, farm.priceWas) end
+			farm.lives = { [life] = farm.lives and farm.lives[life] }
+			farm.took = nil
 			if farm.priceWas then farm.step = math.clamp(price - farm.priceWas, 0, 1) end
-			farm.life, farm.since = life, now
+			farm.life, farm.since, farm.lifeLooks = life, now, 0
 			if E.climbing then fresh() end                            -- the next climb starts over
 			farm.offer, farm.spent = nil, nil
 			route.target = nil
@@ -10878,7 +10913,7 @@ do
 			return
 		end
 		-- and a few more looks for a faster one while there's nothing else to do
-		if p and farm.lookSig == sig and (farm.looks or 0) < (p.eta > 35 and 14 or 10) and (farm.stale or 0) < (p.eta > 35 and 6 or 3) and now - (farm.thoughtAt or 0) > 2 and #base > 0 then goThink("next", -math.huge, false) return end
+		if p and farm.lookSig == sig and ((farm.looks or 0) < (p.eta > 35 and 14 or 10) and (farm.stale or 0) < (p.eta > 35 and 6 or 3) or (farm.lifeLooks or 0) < 3) and now - (farm.thoughtAt or 0) > 2 and #base > 0 then goThink("next", -math.huge, false) return end
 		-- 2. a long life: what the money so far could do, at no more than a tenth of the price
 		if GS.buildSpend > 0 and (not eta or eta > 60) and money > (farm.spent or 2) + 1 and money < price then
 			farm.spent = money
@@ -10917,6 +10952,13 @@ do
 			task.wait(E.farming() and 0.05 or 0.5)
 			if E.farming() then
 				local ok, err = pcall(opening, os.clock())
+				do                                                    -- how long each life really took, whoever reincarnated
+					local l, t = E.life(), os.clock()
+					if l ~= farm.seenLife then
+						farm.took = farm.seenLife and l == farm.seenLife + 1 and t - farm.lifeAt or nil
+						farm.seenLife, farm.lifeAt = l, t
+					end
+				end
 				if ok and route.on and os.clock() >= (route.nextTick or 0) then
 					route.nextTick = os.clock() + 0.2
 					ok, err = pcall(route.follow, os.clock())
