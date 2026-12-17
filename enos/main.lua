@@ -312,6 +312,17 @@ new("Frame", { Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), 
 text({ Text = "Enos.", FontFace = SCRIPT, TextSize = 21, TextColor3 = C.g3, Position = UDim2.fromOffset(16, 0),
 	Size = UDim2.new(0, 60, 1, 0), Parent = bar })
 local crumb = text({ Text = "Home", TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(78, 0), Size = UDim2.new(0, 200, 1, 0), Parent = bar })
+local barStatus, barDot
+do
+	local box = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -134, 0.5, 0), Size = UDim2.fromOffset(560, 20),
+		BackgroundTransparency = 1, Parent = bar }, { new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal,
+		HorizontalAlignment = Enum.HorizontalAlignment.Right, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 8),
+		SortOrder = Enum.SortOrder.LayoutOrder }) })
+	barDot = new("Frame", { Size = UDim2.fromOffset(6, 6), BackgroundColor3 = C.g1, LayoutOrder = 1, Parent = box })
+	corner(barDot, 99)
+	barStatus = text({ Text = "", TextSize = 12, TextColor3 = C.g2, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 20),
+		LayoutOrder = 2, Parent = box })
+end
 local ctl = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(3 * 34 + 8, 28),
 	BackgroundTransparency = 1, Parent = bar }, { new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4),
 	HorizontalAlignment = Enum.HorizontalAlignment.Right, VerticalAlignment = Enum.VerticalAlignment.Center }) })
@@ -400,6 +411,31 @@ local function setShown(v)
 	end
 end
 bMin.MouseButton1Click:Connect(function() setShown(false) end)
+
+-- Every live line in the window runs off this one clock, each at its own rate and spread over frames, and none of them
+-- while the window is hidden. A line that fails shows "-" instead of stopping the others.
+local onClock
+do
+local liveLines = {}
+onClock = function(sec, fn, maid)
+	local r = { sec = sec, acc = sec * (0.5 + math.random() * 0.5), fn = fn }
+	liveLines[r] = true
+	maid:add(function() liveLines[r] = nil end)
+	pcall(fn)
+	return r
+end
+root:add(RunService.Heartbeat:Connect(function(dt)
+	if not shown then return end
+	local budget = os.clock() + 0.002                     -- at most 2 ms a frame; the rest wait for the next one
+	for r in pairs(liveLines) do
+		r.acc += dt
+		if r.acc >= r.sec and os.clock() < budget then
+			r.acc = 0
+			pcall(r.fn)
+		end
+	end
+end))
+end
 -- show / hide key: bound with ContextActionService in the engine (CFG.MenuKey), as in the original script
 
 -- toasts (bottom-right of the window)
@@ -444,7 +480,6 @@ new("UIGradient", { Rotation = 90, Color = ColorSequence.new({ ColorSequenceKeyp
 text({ Text = GAME_TITLE, TextSize = 12, FontFace = F(Enum.FontWeight.SemiBold), TextColor3 = C.g2, AnchorPoint = Vector2.new(0.5, 0),
 	Position = UDim2.fromOffset(HERO_W / 2, HERO_H / 2 + 62), Size = UDim2.fromOffset(300, 16), TextXAlignment = Enum.TextXAlignment.Center,
 	ZIndex = 3, Parent = hero })
-text({ Text = "Choose a tab to begin", TextSize = 11, TextColor3 = C.g1, Position = UDim2.new(0, 22, 1, -30), Size = UDim2.fromOffset(300, 14), Parent = hero })
 
 local pool, live = {}, {}
 for i = 1, 120 do
@@ -464,7 +499,7 @@ local tabsLayout = new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = E
 local mini = text({ Text = "Enos.", FontFace = SCRIPT, TextSize = 42, Size = UDim2.new(1, 0, 0, 58), LayoutOrder = 0, Visible = false,
 	Parent = tabsList })
 new("UIPadding", { PaddingLeft = UDim.new(0, 4), Parent = mini })
-local foot = text({ Text = "v1.0", TextSize = 11, TextColor3 = C.g1, Size = UDim2.new(1, 0, 0, 40), LayoutOrder = 99,
+local foot = text({ Text = "v2.0", TextSize = 11, TextColor3 = C.g1, Size = UDim2.new(1, 0, 0, 40), LayoutOrder = 99,
 	TextXAlignment = Enum.TextXAlignment.Right, TextYAlignment = Enum.TextYAlignment.Bottom, Parent = tabsList })
 new("UIPadding", { PaddingRight = UDim.new(0, 14), Parent = foot })
 
@@ -934,6 +969,25 @@ do
 	E.Tiers = gameModule(function() return ReplicatedStorage.Libraries.Tiers end)
 	E.Boxes = gameModule(function() return ReplicatedStorage.Libraries.Boxes end)
 	E.BaseSave = gameModule(function() return ReplicatedStorage.Libraries.BaseSave end)
+	E.Currencies = gameModule(function() return ReplicatedStorage.Libraries.Currencies end)
+	-- The game's own description of an item effect (what its item menu shows), from InspectLibrary.Tags. Effects the game adds
+	-- after this Enos was written are read from these, so new items can be used without a new Enos.
+	local Tags
+	E.effectLibrary = function()
+		if Tags == nil then Tags = gameModule(function() return RF.Client.Libraries.InspectLibrary.Tags end) or false end
+		return Tags or nil
+	end
+	E.describeEffect = function(name, args)
+		local T = E.effectLibrary()
+		if not T then error("the game's effect descriptions aren't loaded", 0) end
+		local f = T[name]
+		if type(f) ~= "function" then return nil end
+		args = type(args) == "table" and args or { args }
+		local n = 0
+		for k in pairs(args) do if type(k) == "number" and k > n then n = k end end
+		local ok, text = pcall(f, table.unpack(args, 1, n))
+		return ok and type(text) == "string" and text or nil
+	end
 	GF.ready = function()
 		local missing = {}
 		for _, k in ipairs({ "Comm", "Data", "Prog", "Gift", "Items", "Upgrades", "Recipes", "Milestones", "Tiers", "Boxes" }) do if not E[k] then missing[#missing + 1] = k end end
@@ -966,7 +1020,9 @@ do
 		if s < 60 then return math.ceil(s) .. " s" end
 		if s < 3600 then return ("%d min %d s"):format(s // 60, s % 60) end
 		if s < 86400 * 3 then return ("%d h %d min"):format(s // 3600, s % 3600 // 60) end
-		return math.floor(s / 86400) .. " days"
+		if s < 86400 * 730 then return math.floor(s / 86400) .. " days" end
+		if s < 86400 * 365 * 1e4 then return math.floor(s / 86400 / 365) .. " years" end
+		return "forever at this rate"
 	end
 	local function get(group, key)
 		local ok, v = pcall(function() return E.Data:Get(group, key) end)
@@ -1521,7 +1577,7 @@ do
 	end
 	GF.moneyLine = function()
 		local r = E.rate()
-		return E.short(E.money()) .. (r and r > 0 and ("  ·  %s/s"):format(E.short(r)) or "")
+		return "$" .. E.short(E.money()) .. (r and r > 0 and ("  ·  $%s/s"):format(E.short(r)) or "")
 	end
 	GF.priceLine = function()
 		local can, price = E.canReincarnate()
@@ -1884,7 +1940,20 @@ do
 		if not it then return GS.buyName == "" and "type a name" or "no match" end
 		return ("%s  ·  %s  ·  own %d"):format(it.name, E.short(it.cost), E.owned(it.id))
 	end
-	GF.walletLine = function(currency) return function() return E.short(E.wallet(currency)) end end
+	GF.walletLine = function(currency)
+		return function()
+			local c = E.Currencies and E.Currencies[currency]
+			return (type(c) == "table" and type(c.Prefix) == "string" and c.Prefix or "") .. E.short(E.wallet(currency))
+		end
+	end
+	-- every currency in the game's Currencies library, Money first, so a new one shows up by itself
+	GF.currencies = function()
+		local list = {}
+		for name, c in pairs(E.Currencies or {}) do if type(name) == "string" and type(c) == "table" then list[#list + 1] = name end end
+		if #list == 0 then return { "Money", "Cosmite", "Reincarnites", "Rocoin", "Ice Chips", "Candy", "Lucky Clover" } end
+		table.sort(list, function(a, b) if (a == "Money") ~= (b == "Money") then return a == "Money" end return a < b end)
+		return list
+	end
 end
 
 ------------------------------------------------------------------------------------------------ box shop
@@ -3795,6 +3864,7 @@ E.effects = function(X)
 		["Ore Stopper"] = "holds ores", Vehicle = "not a machine", Gift = "not a machine" }
 
 	-- worked out below; anything the game adds later is left alone until it's understood
+	local SETS_KNOWN = { ["Density Change"] = true, Compression = true, Transparency = true }
 	local KNOWN = {} for _, k in ipairs({ "Attribute Process Reaction", "Base Multiplier", "Base Upgrade", "Blood Consumption", "Button", "Chance",
 		"Cheaty Roulette", "Cleanse", "Dedicated", "Delay", "Delayed Fortification", "Delayed Multiply", "Destroy Chance", "Destruction Immunity",
 		"Duplicate Ore", "Effect Affinity", "Effect Applications", "Effect Immunity", "Effect Reaction", "Effect Tag Count Reaction", "Empower", "Fire",
@@ -3806,6 +3876,114 @@ E.effects = function(X)
 		"Tailwind", "Time Reaction", "Density Change", "Density Reaction", "Compression", "Random Base Upgrade", "Collection Reaction", "Transparency", "Rekindled",
 		"Life Link", "Marked for Death", "Clear Applications", "Soul Toll", "Anvils", "Unique Fish Scaling", "Vehicle", "Weaken", "Windless Boost", "Wish Scaling" }) do KNOWN[k] = true end
 
+	-- An effect this Enos has no rule for (the game added it later): the game's own description of it (InspectLibrary.Tags,
+	-- through X.describe) is read as the nearest rule there is. "x5 value" is Multiply; chances of x or / are their average;
+	-- "gains x8 over 7s, then destroyed" is Overload; "a 5% chance ... destroyed" is Destroy Chance; anything that destroys
+	-- ores some other way, or sells them for nothing, is left out; the rest doesn't change an ore's value and is ignored.
+	-- E.readEffects keeps what was made of each one, for the window. Only ever guesses on the side of leaving things out.
+	local READ = E.readEffects or {}
+	E.readEffects = READ
+	local function knows(name)
+		return KNOWN[name] or NOTHING[name] or NEVER[name] or SETS_KNOWN[name] or name == "Multiple Applications" or string.sub(name, 1, 5) == "Candy"
+	end
+	F.knows = knows
+	F.read = function(txt)
+		if type(txt) ~= "string" or txt == "" then return "nothing" end      -- the game shows nothing for it: looks, or the ore's path
+		local s = string.lower((string.gsub(string.gsub(txt, "<[^>]->", ""), "%s+", " ")))
+		s = string.gsub(string.gsub(s, "\u{D7}", "*"), "\u{F7}", "/")         -- the game's times and divide signs
+		local function num(p) return tonumber(string.match(s, p)) end
+		if string.find(s, "worth $0", 1, true) or string.find(s, "worth nothing", 1, true) then return nil, "sells ores for nothing" end
+		if string.find(s, "nothing to your ores", 1, true) or string.find(s, "only works on candy", 1, true) or string.find(s, "only for candy", 1, true) then return "nothing" end
+		local secs = num("\u{231B}%s*([%d%.]+)%s*s")
+		-- chances: "50% chance of x10", "50% chance of /2"
+		local avg, total, chances = 0, 0, 0
+		for p, op, x in string.gmatch(s, "([%d%.]+)%% chance of ([%*/])%s*([%d%.]+)") do
+			p, x = tonumber(p), tonumber(x)
+			if p and x and x > 0 then
+				chances += 1
+				total += p / 100
+				avg += p / 100 * (op == "/" and 1 / x or x)
+			end
+		end
+		local times = {} for x in string.gmatch(s, "%*%s*([%d%.]+)") do times[#times + 1] = tonumber(x) end
+		local over = {} for x in string.gmatch(s, "/%s*([%d%.]+)") do over[#over + 1] = tonumber(x) end
+		local scales = string.find(s, "for each", 1, true) or string.find(s, "for every", 1, true) or string.find(s, " per ", 1, true)
+		local deadly = false
+		for _, w in ipairs({ "destroy", "on fire", "enflame", "burn", "explode", "kill", "vanish", "disintegrat" }) do
+			if string.find(s, w, 1, true) then deadly = true break end
+		end
+		local lose = num("lose ([%d%.]+)%%")
+		if deadly then
+			local p = num("([%d%.]+)%% chance")
+			if p and chances == 0 then return "Destroy Chance", { math.clamp(p / 100, 0, 1) } end
+			if secs and secs > 0 then
+				local m = times[1] or 1
+				if lose then m *= math.max(1 - lose / 100, 0.01) end
+				return "Overload", { m, secs }
+			end
+			return nil, "destroys ores in a way Enos can't plan for"
+		end
+		if chances > 0 then return "Multiply", { math.max(avg + math.max(1 - total, 0), 1e-9) } end
+		if scales then return "nothing" end                     -- grows with something Enos can't see: counted as nothing, never as a loss
+		if #times == 1 and #over == 0 and times[1] and times[1] > 0 then return "Multiply", { times[1] } end
+		if #over == 1 and #times == 0 and over[1] and over[1] > 0 then return "Multiply", { 1 / over[1] } end
+		if lose and #times == 0 then return "Multiply", { math.max(1 - lose / 100, 0.01) } end
+		-- several figures (a range, a scale): the least of them, so it's never counted as more than it might be
+		if #times + #over > 1 then
+			local least = math.huge
+			for _, x in ipairs(times) do if x > 0 then least = math.min(least, x) end end
+			for _, x in ipairs(over) do if x > 0 then least = math.min(least, 1 / x) end end
+			if least < math.huge then return "Multiply", { least } end
+		end
+		if lose then return "Multiply", { math.max(1 - lose / 100, 0.01) } end
+		return "nothing"
+	end
+	-- the effect as Enos will treat it: its own name if known, the nearest rule, false for "changes nothing", or a name that's
+	-- left out with the reason (in NEVER). Inside chances and multiple effects, one that can't be planned for counts as a death.
+	local settle
+	local function inner(name, a)
+		local n2, a2 = settle(name, a)
+		if n2 and NEVER[n2] and not knows(name) then return "Destroy Chance", { 1 } end
+		return n2, a2
+	end
+	settle = function(name, a)
+		if knows(name) then
+			if name == "Multiple Applications" then
+				local keep = {}
+				for _, v in pairs(tab(a)) do
+					v = tab(v)
+					local n2, a2 = inner(tostring(v[1]), tab(v[2]))
+					if n2 then keep[#keep + 1] = { n2, a2 } end
+				end
+				return name, keep
+			elseif name == "Chance" or name == "Random Application" then
+				local keep = {}
+				for _, c in pairs(tab(a)) do
+					c = tab(c)
+					local n2, a2
+					if c[2] ~= nil then n2, a2 = inner(tostring(c[2]), tab(c[3])) end
+					keep[#keep + 1] = { c[1], n2 or "Color", a2 or {} }
+				end
+				return name, keep
+			end
+			return name, a
+		end
+		-- no way to ask the game (offline, or its library isn't loaded): left out, as before
+		local ok, txt = pcall(function() if not X.describe then error("no descriptions", 0) end return X.describe(name, a) end)
+		if not ok then
+			local left = "?" .. name
+			NEVER[left] = "has an effect Enos doesn't know: " .. name
+			return left, a
+		end
+		txt = type(txt) == "string" and txt or nil
+		local as, args = F.read(txt)
+		if READ[name] == nil then READ[name] = { text = txt, as = as, args = as and args or nil, why = not as and args or nil } end
+		if as == "nothing" then return false end
+		if as then return as, args end
+		local left = "?" .. name
+		NEVER[left] = (args or "has an effect Enos doesn't know") .. ": " .. name
+		return left, a
+	end
 	-- an item's effects for one of its upgrade zones: { name, values } with shiny bonuses worked in
 	local lists = {}
 	local function effectsOf(id, zone)
@@ -3820,7 +3998,8 @@ E.effects = function(X)
 				local args = type(v) == "table" and table.clone(v) or { v }
 				local which = shiny ~= 1 and tab(it.ShinyTags)[k] or nil
 				for _, i in pairs(type(which) == "table" and which or { which }) do if type(args[i]) == "number" then args[i] *= shiny end end
-				out[#out + 1] = { (string.gsub(tostring(k), "<%d+>$", "")), args }
+				local name, use = settle((string.gsub(tostring(k), "<%d+>$", "")), args)
+				if name then out[#out + 1] = { name, use } end
 			end
 		end
 		add(it.SpecialTags)
@@ -7209,7 +7388,15 @@ E.planner = function(X)
 			plainOnes = plain
 			for _, I in ipairs(keep) do if cost(I.D, I.used) <= X.budget + 1e-9 then shuffle(I, math.floor(tries * 0.15), rng) end end
 			table.sort(keep, function(a, b) return a.s > b.s end)
-			for i = 1, math.min(#keep, 2) do shuffle(keep[i], tries, rng, 0.3) end
+			for i = 1, math.min(#keep, 2) do
+				local I, best = keep[i], nil
+				for _ = 1, 5 do
+					local J = { D = I.D, s = I.s, used = I.used }
+					shuffle(J, math.floor(tries / 5), rng, 0.3)
+					if not best or J.s > best.s then best = J end
+				end
+				I.D, I.s, I.used = best.D, best.s, best.used
+			end
 		end
 		for i = 1, math.min(plainOnes and #plainOnes or 0, 2) do keep[#keep + 1] = plainOnes[i] end
 		-- nothing it can't pay for
@@ -8489,13 +8676,24 @@ do
 	end
 	-- Never hold a frame up: some sums, then let the game draw. FAST while you're waiting for it (a button, a new life with
 	-- nothing on the base), SLOW for what goes on in the background.
-	local FAST, SLOW = 0.04, 0.005
+	local FAST, SLOW = 0.04, 0.01
+	do
+		local gameTime = 0.008                                   -- a frame's own work without the sums, measured
+		E.room = function(cap, fps) return math.clamp(1 / fps - gameTime, 0.003, cap) end
+		E.pause = function()
+			local t = os.clock()
+			task.wait()
+			local back = os.clock()
+			gameTime = gameTime * 0.8 + math.min(back - t, 0.1) * 0.2
+			return back
+		end
+		E.pace = function() return gameTime end
+	end
 	local lastBreath, slice = os.clock(), SLOW
 	local sumsFor                                                -- the life the sums are about: a new one makes them pointless
 	local function breathe()
-		if os.clock() - lastBreath > slice then
-			task.wait()
-			lastBreath = os.clock()
+		if os.clock() - lastBreath > E.room(slice, slice >= FAST and 30 or 55) then
+			lastBreath = E.pause()
 			if sumsFor and E.life() ~= sumsFor then error("a new life began", 0) end
 		end
 	end
@@ -8747,7 +8945,7 @@ do
 		local map, owned = {}, {}
 		for id, it in pairs(raw) do map[tostring(id)] = it end
 		local money = E.lg(E.money()) or -math.huge
-		local X = { Layout = lib.OreSim.Layout, Bake = lib.OreSim.Bake, Lanes = lanes, map = map, lg = E.lg, breathe = breathe,
+		local X = { Layout = lib.OreSim.Layout, Bake = lib.OreSim.Bake, Lanes = lanes, map = map, lg = E.lg, breathe = breathe, describe = E.describeEffect,
 			plateX = p.Size.X, plateZ = p.Size.Z, limit = math.max(E.oreLimit() * 0.95, 1),
 			budget = GS.buildSpend > 0 and money + math.log10(GS.buildSpend / 100) or -math.huge,
 			speed = (tonumber(stat("ConveyorSpeed", 1)) or 1) * (tonumber(ReplicatedStorage:GetAttribute("Speed")) or 1),
@@ -10358,9 +10556,8 @@ do
 		-- its own pace, and it goes on across lives: the next one is what it's for
 		local slice, last = quick and FAST or 0.012, os.clock()
 		X.breathe = function()
-			if os.clock() - last > slice then
-				task.wait()
-				last = os.clock()
+			if os.clock() - last > E.room(slice, slice >= FAST and 30 or 40) then
+				last = E.pause()
 				if not E.farming() then error("stopped", 0) end
 			end
 		end
@@ -10482,9 +10679,8 @@ do
 		X.measure()
 		local last, slice = os.clock(), o.slice or 0.012
 		X.breathe = function()
-			if os.clock() - last > slice then
-				task.wait()
-				last = os.clock()
+			if os.clock() - last > E.room(slice, slice >= FAST and 30 or 40) then
+				last = E.pause()
 				if not E.farming() then error("stopped", 0) end
 			end
 		end
@@ -11130,6 +11326,7 @@ do
 		line("Minigames", E.Minigame ~= nil and E.MiniLib ~= nil, (E.Minigame and E.MiniLib) and "ready" or "the game's minigame modules aren't loaded")
 		local okT, open = pcall(function() return E.Winter.TreeOpen(Workspace:GetServerTimeNow()) end)
 		line("Christmas event", E.Winter ~= nil, E.Winter and (okT and open and "running" or "library loaded, tree closed") or "not loaded")
+		line("Item effects", GF.effectsLine ~= nil, GF.effectsLine and GF.effectsLine() or "not looked at yet")
 		line("Requests sent", true, GF.netText)
 		for _, c in ipairs(GF.checks) do elog(("check  %-16s %s  %s"):format(c.name, c.ok and "ok" or "NO", tostring(c.detail))) end
 		local bad = 0
@@ -11165,6 +11362,104 @@ do
 		elog("connection test: " .. GF.connText)
 	end) end
 	task.delay(8, GF.runCheck)
+end
+
+------------------------------------------------------------------------------------------------ new in the game
+-- Every effect on every item is looked up once, a few seconds after loading: one with no rule in Enos is read from the game's
+-- own description (see ore effects). Items are compared with the ones seen last time (GardenOfEden/enos/seen.json), so the
+-- window can say what the game added. Nothing here changes anything in the game.
+do
+	local SEEN = CACHE .. "/enos/seen.json"
+	local newItems, firstLook, total, fresh = nil, false, 0, {}
+	local function esc(t) return (string.gsub(tostring(t), "[&<>]", { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;" })) end
+	local function look()
+		local map = E.Items and E.Items.GetItemMap and E.Items.GetItemMap()
+		if type(map) ~= "table" or not E.effects then return false end
+		-- the effects, through the planner's own reading of them
+		E.readEffects = E.readEffects or {}
+		local F = E.effects({ map = {}, shiny = function() return 1 end, lg = E.lg, describe = E.describeEffect, cashAdd = -math.huge, cashLow = -math.huge, furnaceBuff = 0 })
+		local names = {}
+		for _, it in pairs(map) do
+			for z = 0, 8 do
+				local tags = it[z == 0 and "SpecialTags" or "SpecialTags" .. z]
+				if type(tags) == "table" then
+					for k, v in pairs(tags) do
+						local name = string.gsub(tostring(k), "<%d+>$", "")
+						if not names[name] then
+							names[name] = true
+							total += 1
+							if not F.knows(name) and E.readEffects[name] == nil then
+								local text = E.describeEffect(name, type(v) == "table" and v or { v })
+								local as, args = F.read(text)
+								E.readEffects[name] = { text = text, as = as, args = as and args or nil, why = not as and args or nil }
+							end
+						end
+					end
+				end
+			end
+		end
+		-- the items
+		local seen = {}
+		if isfile and isfile(SEEN) then
+			local ok, data = pcall(function() return HttpService:JSONDecode(readfile(SEEN)) end)
+			if ok and type(data) == "table" and type(data.items) == "table" then for _, id in ipairs(data.items) do seen[tostring(id)] = true end end
+		end
+		firstLook = next(seen) == nil
+		newItems = {}
+		local all = {}
+		for id, it in pairs(map) do
+			all[#all + 1] = tostring(id)
+			if not firstLook and not seen[tostring(id)] and type(it) == "table" then newItems[#newItems + 1] = tostring(it.Name or id) end
+		end
+		table.sort(newItems)
+		pcall(function()
+			if isfolder and makefolder and not isfolder(CACHE .. "/enos") then makefolder(CACHE .. "/enos") end
+			-- the ones found new stay new for this session; next time they're old news
+			writefile(SEEN, HttpService:JSONEncode({ items = all }))
+		end)
+		return true
+	end
+	local function rule(r)
+		local a = r.args or {}
+		if r.as == "Multiply" then return ("x%s value"):format((string.gsub(("%.3f"):format(tonumber(a[1]) or 1), "%.?0+$", ""))) end
+		if r.as == "Overload" then return ("x%s over %s s, then the ore is destroyed"):format((string.gsub(("%.3f"):format(tonumber(a[1]) or 1), "%.?0+$", "")), tostring(a[2])) end
+		if r.as == "Destroy Chance" then return ("%d%% chance the ore is destroyed"):format(math.floor((tonumber(a[1]) or 0) * 100 + 0.5)) end
+		return tostring(r.as)
+	end
+	GF.effectsLine = function()
+		if total == 0 then return nil end
+		local n = 0 for _ in pairs(E.readEffects or {}) do n += 1 end
+		return n == 0 and ("%d in the game, all known"):format(total) or ("%d in the game, %d new ones read from its descriptions"):format(total, n)
+	end
+	GF.newsText = function()
+		if not newItems then return "Looking..." end
+		local lines = {}
+		local list = {}
+		for name, r in pairs(E.readEffects or {}) do list[#list + 1] = { name, r } end
+		table.sort(list, function(a, b) return a[1] < b[1] end)
+		if #list > 0 then lines[#lines + 1] = "<b>Effects new to Enos</b>" end
+		for _, e in ipairs(list) do
+			local r = e[2]
+			lines[#lines + 1] = ("%s  ·  %s"):format(esc(e[1]), r.as == "nothing" and "doesn't change an ore's value" or r.as and ("used as " .. rule(r)) or ("left out: " .. esc(r.why or "can't be read")))
+		end
+		if firstLook then
+			lines[#lines + 1] = (#lines > 0 and "\n" or "") .. "First look: every item there is now has been noted. Items the game adds from now on show up here."
+		elseif #newItems > 0 then
+			lines[#lines + 1] = (#lines > 0 and "\n" or "") .. ("<b>%d new item%s since last time</b>"):format(#newItems, #newItems == 1 and "" or "s")
+			for i = 1, math.min(#newItems, 15) do lines[#lines + 1] = esc(newItems[i]) end
+			if #newItems > 15 then lines[#lines + 1] = ("and %d more"):format(#newItems - 15) end
+		end
+		if #lines == 0 then return "Nothing new since last time. Every effect in the game has a rule in Enos." end
+		return table.concat(lines, "\n")
+	end
+	task.spawn(function()
+		for _ = 1, 20 do
+			task.wait(6)
+			local ok, done = pcall(look)
+			if ok and done then return end
+			if not ok then elog("new in the game: " .. tostring(done)) end
+		end
+	end)
 end
 
 ------------------------------------------------------------------------------------------------ places, codes, your base
@@ -11521,7 +11816,25 @@ new("UIPadding", { PaddingTop = UDim.new(0, 20), PaddingBottom = UDim.new(0, 20)
 local panelMaid = Maid()
 root:add(function() panelMaid:clean() end)
 
+-- a tab being built: if it has taken 6 ms of this frame, the rest waits for the next; a tab left meanwhile stops building
+local building = { threads = setmetatable({}, { __mode = "k" }), titles = setmetatable({}, { __mode = "k" }) }   -- thread -> { at, content }
+-- the settings search's list: while it's being made, every row's name is noted with its card and tab
+function building.note(card, label, desc)
+	local ix = building.index
+	if ix and type(label) == "string" and label ~= "" then
+		ix[#ix + 1] = { tab = building.tab, card = building.titles[card] or "", label = label, desc = type(desc) == "string" and desc or "" }
+	end
+end
+function building.breathe()
+	local b = building.threads[coroutine.running()]
+	if b and os.clock() - b.at > 0.006 then
+		task.wait()
+		if not b.content.Parent then error("left the tab", 0) end
+		b.at = os.clock()
+	end
+end
 local function Card(parent, titleText, order)
+	building.breathe()
 	local card = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.card,
 		LayoutOrder = order, Parent = parent })
 	corner(card, 12); stroke(card, C.line)
@@ -11529,6 +11842,8 @@ local function Card(parent, titleText, order)
 	new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = card })
 	text({ Text = titleText, TextSize = 11, FontFace = F(Enum.FontWeight.Medium), TextColor3 = C.g2, Size = UDim2.new(1, 0, 0, 27),
 		TextYAlignment = Enum.TextYAlignment.Center, LayoutOrder = 0, Parent = card })
+	building.titles[card] = titleText
+	building.note(card, titleText)
 	return card
 end
 local function Row(card, height, order, first)
@@ -11540,6 +11855,7 @@ end
 -- a row with a name, a description that wraps instead of being cut off, and a control on the right.
 -- Returns the frame the control goes in: as tall as a one-line row, so the control stays beside the name.
 local function NamedRow(card, order, first, label, desc, right)
+	building.note(card, label, desc)
 	local r = Row(card, 52, order, first)
 	r.AutomaticSize = Enum.AutomaticSize.Y
 	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(0, 9), Size = UDim2.new(1, -right, 0, 18), Parent = r })
@@ -11563,6 +11879,7 @@ local function StateToggle(card, order, first, label, desc, key, setter)
 	return ToggleRow(card, order, first, label, desc, S[key], setter or function(v) S[key] = v end, key)
 end
 local function DropRow(card, order, first, label, options, current, onPick, width)
+	building.note(card, label)
 	width = width or 210
 	local r = Row(card, 57, order, first)
 	text({ Text = label, FontFace = F(Enum.FontWeight.Medium), Size = UDim2.new(1, -(width + 15), 1, 0), Parent = r })
@@ -11572,6 +11889,7 @@ local function DropRow(card, order, first, label, options, current, onPick, widt
 	end, panelMaid, width)
 end
 local function SliderRow(card, order, first, def, value, onChange)
+	building.note(card, def[1])
 	local r = Row(card, 64, order, first)
 	local pending                                  -- log where a drag ends, not every step of it
 	return Slider(new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = r }), def, value, function(v, ...)
@@ -11585,6 +11903,7 @@ local function SliderRow(card, order, first, def, value, onChange)
 	end, panelMaid)
 end
 local function ButtonRow(card, order, defs)
+	for _, d in ipairs(defs) do building.note(card, d[1]) end
 	local r = new("Frame", { Size = UDim2.new(1, 0, 0, 55), BackgroundTransparency = 1, LayoutOrder = order, Parent = card })
 	new("UIPadding", { PaddingTop = UDim.new(0, 5), Parent = r })
 	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder, Parent = r })
@@ -11647,18 +11966,14 @@ local function InputRow(card, order, first, label, desc, value, placeholder, onD
 end
 -- a block of text that grows with what's in it
 local function TextBlock(card, order, every, read)
-	local t = text({ Text = read(), RichText = true, TextSize = 12, TextColor3 = C.g3, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
+	local ok0, first = pcall(read)
+	local t = text({ Text = ok0 and tostring(first) or "-", RichText = true, TextSize = 12, TextColor3 = C.g3, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order, Parent = card })
 	new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 10), Parent = t })
-	local acc = 0
-	panelMaid:add(RunService.Heartbeat:Connect(function(dt)
-		acc += dt
-		if acc < every then return end
-		acc = 0
-		t.Text = read()
-	end))
+	onClock(every, function() local v = read() if v ~= t.Text then t.Text = v end end, panelMaid)
 end
 local function StatusRow(card, order, first, label, every, read)
+	building.note(card, label)
 	local r = Row(card, 40, order, first)
 	r.AutomaticSize = Enum.AutomaticSize.Y
 	local nameW = math.min(ulen(label) * 7 + 18, 230)
@@ -11666,14 +11981,11 @@ local function StatusRow(card, order, first, label, every, read)
 	local value = text({ Text = "", Position = UDim2.fromOffset(nameW, 0), Size = UDim2.new(1, -nameW, 0, 40), AutomaticSize = Enum.AutomaticSize.Y,
 		TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Right, Parent = r })
 	new("UIPadding", { PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 12), Parent = value })
-	local acc = every
-	panelMaid:add(RunService.Heartbeat:Connect(function(dt)
-		acc += dt
-		if acc < every then return end
-		acc = 0
-		local now = tostring(read() or "-")
+	onClock(every, function()
+		local ok, v = pcall(read)
+		local now = ok and tostring(v or "-") or "-"
 		if now ~= value.Text then value.Text = now end
-	end))
+	end, panelMaid)
 end
 
 
@@ -11792,7 +12104,7 @@ local function buildShop(cols)
 
 	local w = Card(cols[2], "Wallet", 1)
 	local order = 1
-	for _, c in ipairs({ "Money", "Cosmite", "Reincarnites", "Rocoin", "Ice Chips", "Candy", "Lucky Clover" }) do
+	for _, c in ipairs(GF.currencies()) do
 		StatusRow(w, order, order == 1, c, 1, GF.walletLine(c))
 		order += 1
 	end
@@ -11868,8 +12180,7 @@ local function buildItems(cols)
 	end
 	find:GetPropertyChangedSignal("Text"):Connect(refresh)
 	refresh()
-	local since = 0
-	panelMaid:add(RunService.Heartbeat:Connect(function(dt) since += dt if since > 3 then since = 0 refresh() end end))
+	onClock(3, refresh, panelMaid)
 	StatusRow(w, 4, false, "Still Needed", 1, GF.wantLine)
 	Num(w, 5, false, { "Really Rare Is 1 In", 20, 10000, GS.craftRare, "", 0 }, "craftRare")
 	ButtonRow(w, 6, { { "Clear List", "trash-2", false, function() GF.clearWanted() refresh() end } })
@@ -12068,6 +12379,10 @@ local function buildBuilder(cols)
 
 	local w = Card(cols[2], "The Design", 1)
 	TextBlock(w, 1, 1, function() return GF.designText end)
+
+	local nw = Card(cols[2], "New in the Game", 3)
+	SubLabel(nw, 1, "What the game added that this Enos wasn't written for. New effects are read from the game's own descriptions so the builder can use them straight away; one it can't make sense of is left out, never guessed at.")
+	TextBlock(nw, 2, 2, GF.newsText)
 end
 
 -- Overlord: the challenge
@@ -12145,12 +12460,13 @@ local function buildMisc(cols)
 	local ck = Card(cols[2], "Check Everything", 3)
 	ButtonRow(ck, 1, { { "Check Everything", "check", true, GF.runCheck }, { "Test Connection", "activity", false, GF.testConnection } })
 	StatusRow(ck, 2, false, "Result", 0.5, function() return GF.checkText end)
-	for i, name in ipairs({ "Game libraries", "Game requests", "Blueprint", "Your data", "Your base", "World", "Executor",
-		"Fishing channel", "Fishing rod", "Ice hole", "Minigames", "Christmas event", "Requests sent" }) do
-		StatusRow(ck, 2 + i, false, name, 1, GF.checkLine(i))
-	end
-	StatusRow(ck, 16, false, "Connection", 0.5, function() return GF.connText end)
-	SubLabel(ck, 17,"Check Everything runs by itself a few seconds after Enos loads. Test Connection sends one read-only request. Results also go to Enos's session log.")
+	local names = {}
+	for i, c in ipairs(GF.checks) do names[i] = c.name end
+	if #names == 0 then names = { "Game libraries", "Game requests", "Blueprint", "Your data", "Your base", "World", "Executor",
+		"Fishing channel", "Fishing rod", "Ice hole", "Minigames", "Christmas event", "Item effects", "Requests sent" } end
+	for i, name in ipairs(names) do StatusRow(ck, 2 + i, false, name, 1, GF.checkLine(i)) end
+	StatusRow(ck, 3 + #names, false, "Connection", 0.5, function() return GF.connText end)
+	SubLabel(ck, 4 + #names,"Check Everything runs by itself a few seconds after Enos loads. Test Connection sends one read-only request. Results also go to Enos's session log.")
 
 	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 2)
 	KeyRow(kb, 1, true, "Markers Key", "Turns the markers on and off", function() return CFG.ToggleKey end, E.setToggleKey)
@@ -12214,7 +12530,11 @@ local function buildPanel(t)
 		cols[c] = col
 		tween(col, 0.5, { Position = UDim2.new((c - 1) * 0.5, (c - 1) * 10, 0, 0) }, nil, nil, 0.06 * (c - 1))
 	end
-	t.build(cols)
+	local me = coroutine.running()
+	building.threads[me] = { at = os.clock(), content = content }
+	local ok, err = pcall(t.build, cols)
+	building.threads[me] = nil
+	if not ok and err ~= "left the tab" then elog("tab " .. tostring(t.id) .. " failed to build: " .. tostring(err)) end
 end
 
 ------------------------------------------------------------------------------------------------ tab switching
@@ -12227,7 +12547,7 @@ local function setMode(mode)
 	tabsEdge.Position = home and UDim2.new(0, 0, 0, 0) or UDim2.new(1, -1, 0, 0)
 	for _, tb in pairs(tabButtons) do layoutTab(tb, mode) end
 end
-local setFoot = text({ Text = "v1.0", TextSize = 11, TextColor3 = C.g1, AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 31, 1, -22),
+local setFoot = text({ Text = "v2.0", TextSize = 11, TextColor3 = C.g1, AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 31, 1, -22),
 	Size = UDim2.fromOffset(100, 14), Visible = false, Parent = tabs })
 
 local function go(id)
@@ -12293,6 +12613,163 @@ for i, t in ipairs(TABS) do
 	btn.MouseButton1Click:Connect(function() go(t.id) end)
 end
 paintTab(tabButtons.home, true, false)
+
+-- Search: type part of a setting's name in the title bar and pick it; its tab opens and its card lights up. The list is made
+-- the first time the box is clicked, by building each tab once out of sight (nothing in them runs, and nothing is kept).
+do
+	local index
+	local function makeIndex()
+		local list = {}
+		local savedToggles = table.clone(TOGGLES)
+		for _, t in ipairs(TABS) do
+			if t.build then
+				local own, tmp = panelMaid, Maid()
+				panelMaid = tmp
+				local cols = { new("Frame", { BackgroundTransparency = 1 }), new("Frame", { BackgroundTransparency = 1 }) }
+				building.index, building.tab = list, t
+				pcall(t.build, cols)
+				building.index, building.tab = nil, nil
+				panelMaid = own
+				tmp:clean()
+				for _, c in ipairs(cols) do c:Destroy() end
+				table.clear(TOGGLES)
+				for k, v in pairs(savedToggles) do TOGGLES[k] = v end
+				task.wait()
+			end
+		end
+		return list
+	end
+	local field = new("TextBox", { Position = UDim2.new(0, 168, 0.5, -14), Size = UDim2.fromOffset(230, 28), BackgroundColor3 = C.field,
+		Text = "", PlaceholderText = "Search settings", ClearTextOnFocus = false, TextColor3 = C.ink, PlaceholderColor3 = C.g1, TextSize = 12,
+		FontFace = F(Enum.FontWeight.Medium), Parent = bar })
+	corner(field, 8)
+	local fst = stroke(field, C.line2)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 11), PaddingRight = UDim.new(0, 11), Parent = field })
+	local pop = new("Frame", { Position = UDim2.fromOffset(168, BAR - 4), Size = UDim2.fromOffset(420, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = C.card, Visible = false, ZIndex = 70, Parent = overlay }, {
+		new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 2) }),
+		new("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }) })
+	corner(pop, 10); stroke(pop, C.line2)
+	local rows, found = {}, {}
+	local function light(card)
+		local st = card:FindFirstChildOfClass("UIStroke")
+		if not st then return end
+		st.Color = C.g3
+		tween(st, 1.4, { Color = C.line }, Enum.EasingStyle.Quad, Enum.EasingDirection.In, 0.5)
+	end
+	local function choose(e)
+		pop.Visible = false
+		field.Text = ""
+		field:ReleaseFocus()
+		go(e.tab.id)
+		task.spawn(function()
+			for _ = 1, 30 do
+				task.wait(0.1)
+				for _, d in ipairs(panel:GetDescendants()) do
+					if d:IsA("TextLabel") and d.Text == e.card and d.TextSize == 11 and d.LayoutOrder == 0 and d.Parent and d.Parent:IsA("Frame") then
+						local card = d.Parent
+						local scroll = card:FindFirstAncestorOfClass("ScrollingFrame")
+						if scroll then
+							local y = (card.AbsolutePosition.Y - scroll.AbsolutePosition.Y) / math.max(uiScale.Scale, 0.01) + scroll.CanvasPosition.Y - 8
+							tween(scroll, 0.45, { CanvasPosition = Vector2.new(0, math.max(y, 0)) })
+						end
+						light(card)
+						return
+					end
+				end
+			end
+		end)
+	end
+	local function show(q)
+		for _, r in ipairs(rows) do r:Destroy() end
+		table.clear(rows) table.clear(found)
+		q = string.lower(q)
+		if q == "" or not index then pop.Visible = false return end
+		local seen = {}
+		for _, e in ipairs(index) do
+			local l, c, d = string.lower(e.label), string.lower(e.card), string.lower(e.desc)
+			local score = string.sub(l, 1, #q) == q and 4 or string.find(l, q, 1, true) and 3 or string.find(c, q, 1, true) and 2
+				or string.find(d, q, 1, true) and 1 or string.find(string.lower(e.tab.name), q, 1, true) and 0.5 or nil
+			local key = e.tab.id .. "|" .. e.card .. "|" .. e.label
+			if score and not seen[key] then seen[key] = true found[#found + 1] = { e = e, score = score } end
+		end
+		table.sort(found, function(a, b) if a.score ~= b.score then return a.score > b.score end return a.e.label < b.e.label end)
+		for i = 1, math.min(#found, 8) do
+			local e = found[i].e
+			local b = new("TextButton", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = C.sel, BackgroundTransparency = i == 1 and 0 or 1, LayoutOrder = i,
+				ZIndex = 71, Parent = pop })
+			corner(b, 7)
+			text({ Text = e.label, FontFace = F(Enum.FontWeight.Medium), TextSize = 13, Position = UDim2.fromOffset(10, 4), Size = UDim2.new(1, -20, 0, 18),
+				TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 72, Parent = b })
+			text({ Text = e.tab.name .. "  \u{203A}  " .. e.card, TextSize = 11, TextColor3 = C.g2, Position = UDim2.fromOffset(10, 21), Size = UDim2.new(1, -20, 0, 14),
+				TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 72, Parent = b })
+			b.MouseEnter:Connect(function() tween(b, 0.12, { BackgroundTransparency = 0 }) end)
+			b.MouseLeave:Connect(function() if i ~= 1 then tween(b, 0.12, { BackgroundTransparency = 1 }) end end)
+			b.MouseButton1Click:Connect(function() choose(e) end)
+			rows[#rows + 1] = b
+		end
+		if #found == 0 then
+			rows[1] = text({ Text = "Nothing by that name", TextSize = 12, TextColor3 = C.g2, Size = UDim2.new(1, 0, 0, 34),
+				TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 72, Parent = pop })
+		end
+		pop.Visible = true
+	end
+	field.Focused:Connect(function()
+		tween(fst, 0.2, { Color = C.g2 })
+		if not index then
+			index = {}
+			field.PlaceholderText = "Getting ready..."
+			task.spawn(function()
+				local ok, list = pcall(makeIndex)
+				index = ok and list or {}
+				field.PlaceholderText = "Search settings"
+				if field.Text ~= "" then show(field.Text) end
+			end)
+		elseif field.Text ~= "" then show(field.Text) end
+	end)
+	field:GetPropertyChangedSignal("Text"):Connect(function() show(field.Text) end)
+	field.FocusLost:Connect(function(enter)
+		tween(fst, 0.2, { Color = C.line2 })
+		if enter and found[1] then choose(found[1].e) return end
+		task.delay(0.2, function() if not field:IsFocused() then pop.Visible = false end end)
+	end)
+end
+
+-- the title bar's status and the home page's figures: here, once everything they read from exists
+do
+	local function statusNow()
+		local doing = GF.doingLine and GF.doingLine() or "-"
+		local money = GF.moneyLine and GF.moneyLine() or "-"
+		return doing, money
+	end
+	onClock(1, function()
+		local doing, money = statusNow()
+		if utf8.len(doing) and utf8.len(doing) > 70 then doing = string.sub(doing, 1, utf8.offset(doing, 68) - 1) .. "..." end
+		local t = doing .. "    " .. money
+		if barStatus.Text ~= t then
+			barStatus.Text = t
+			local active = doing ~= "off" and doing ~= "starting in a moment"
+			tween(barDot, 0.4, { BackgroundColor3 = active and C.light or C.g1 })
+		end
+	end, root)
+end
+do
+	local strip = new("Frame", { AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -34), Size = UDim2.fromOffset(HERO_W - 120, 58),
+		BackgroundTransparency = 1, ZIndex = 3, Parent = hero }, { new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center, Padding = UDim.new(0, 10) }) })
+	local function stat(label, read)
+		local f = new("Frame", { Size = UDim2.fromOffset(228, 58), BackgroundColor3 = C.card, BackgroundTransparency = 0.25, ZIndex = 3, Parent = strip })
+		corner(f, 10); stroke(f, C.line)
+		text({ Text = label, TextSize = 11, FontFace = F(Enum.FontWeight.Medium), TextColor3 = C.g2, Position = UDim2.fromOffset(14, 9),
+			Size = UDim2.new(1, -28, 0, 14), ZIndex = 4, Parent = f })
+		local v = text({ Text = "-", TextSize = 14, FontFace = F(Enum.FontWeight.Medium), Position = UDim2.fromOffset(14, 27), Size = UDim2.new(1, -28, 0, 20),
+			TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 4, Parent = f })
+		onClock(1, function() if hero.Visible then local t = tostring(read() or "-") if v.Text ~= t then v.Text = t end end end, root)
+	end
+	stat("MONEY", function() return GF.moneyLine and GF.moneyLine() end)
+	stat("PROGRESS", function() return GF.lifeLine and GF.lifeLine() end)
+	stat("DOING", function() return GF.doingLine and GF.doingLine() end)
+end
 
 ------------------------------------------------------------------------------------------------ animation loop
 local t0 = os.clock()
