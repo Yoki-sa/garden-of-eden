@@ -903,7 +903,7 @@ end
 --  * Hits are worked out by the server from where your character stands and looks: a weapon's swing event and an
 --    ability's event are sent without any arguments. So fighting well means standing in the right place.
 --  * The server also checks how far you move. Teleports, and walking much faster than the normal 16, are undone about
---    every three seconds and nothing you hit meanwhile counts. Kenan therefore only ever walks, at your own speed.
+--    every three seconds and nothing you hit meanwhile counts. Kenan never moves faster than that, on foot or in the air.
 --  * An ability is a Tool in your Backpack: abilitySlot ("q" / "e"), cooldown, damage, healAmount, buffPower. Firing its
 --    localEvent is what the game's own Q / E keys do.
 --  * A dungeon is workspace.dungeon: rooms with an order, an enemyFolder, and a barrier that opens once they're cleared.
@@ -1093,10 +1093,12 @@ do
 		end
 		return true
 	end
-	local path, busy = nil, false
+	local path, busy, noWay = nil, false, 0
+	E.noWay = function() return noWay end                  -- how many plans in a row found no way
 	local lastPos, lastMove, hopped = nil, 0, 0
+	local goalAt, lookAt
 	E.halt = function()
-		path, lastPos = nil, nil
+		path, lastPos, goalAt = nil, nil, nil
 		local _, hum, hrp = E.me()
 		if hum then hum:MoveTo(hrp.Position) end
 	end
@@ -1110,13 +1112,62 @@ do
 				if ok and p.Status == Enum.PathStatus.Success then best = p:GetWaypoints(); break end
 			end
 			path = { goal = goal, pts = best, i = 2, at = os.clock() }
+			noWay = best and 0 or noWay + 1
 			busy = false
 		end)
+	end
+	-- the next point on the way to a place, along the ground; nil while it's being worked out or when there's no way
+	E.route = function(goal)
+		local _, _, hrp = E.me()
+		if not hrp then return nil end
+		local pos, now = hrp.Position, os.clock()
+		if not busy and (not path or (path.goal - goal).Magnitude > 9 or now - path.at > 5 or (path.pts and path.i > #path.pts)) then compute(pos, goal) end
+		if not (path and path.pts) then return nil end
+		local w = path.pts[path.i]
+		while w and ((w.Position - pos) * flat).Magnitude < 3 do path.i += 1; w = path.pts[path.i] end
+		return w and w.Position or nil
+	end
+	-- Flying: the body is moved a little every frame, never faster than you walk, which is all the server allows.
+	E.fly = function(goal, look)
+		if not goalAt then                                    -- taking off: the walk you were on ends here
+			local _, hum, hrp = E.me()
+			if hum then hum:MoveTo(hrp.Position) end
+		end
+		goalAt, lookAt = goal, look
+	end
+	E.land = function() goalAt = nil end
+	E.flying = function() return goalAt ~= nil end
+	root:add(RunService.Heartbeat:Connect(function(dt)
+		if not goalAt then return end
+		local _, hum, hrp = E.me()
+		if not hum then return end
+		local pos = hrp.Position
+		local speed = (hum.WalkSpeed > 0 and math.min(hum.WalkSpeed, 16) or 16) * 0.97
+		local d = goalAt - pos
+		local most = speed * math.min(dt, 0.1)
+		local move = d.Magnitude <= most and d or d.Unit * most
+		if move.Magnitude > 0.001 and Workspace:Raycast(pos, move + move.Unit * 1.6, E.ray) then
+			-- something solid ahead: slide along it
+			local up, side = Vector3.new(0, move.Y, 0), move * flat
+			if side.Magnitude > 0.001 and not Workspace:Raycast(pos, side + side.Unit * 1.6, E.ray) then move = side
+			elseif up.Magnitude > 0.001 and not Workspace:Raycast(pos, up + up.Unit * 3, E.ray) then move = up
+			else move = Vector3.zero end
+		end
+		local to = pos + move
+		local eye = lookAt and lookAt - to or move * flat
+		hrp.CFrame = eye.Magnitude > 0.1 and (eye * flat).Magnitude > 0.05 and CFrame.lookAt(to, to + eye) or hrp.CFrame - pos + to
+		hrp.AssemblyLinearVelocity = move / math.max(dt, 1 / 240)
+	end))
+	-- how far up there's room above a point, up to `most`
+	E.headroom = function(p, most)
+		local hit = Workspace:Raycast(p, Vector3.new(0, most + 3, 0), E.ray)
+		return hit and math.max(hit.Distance - 3.5, 0) or most
 	end
 	-- one step towards a place; true once within `near` studs of it
 	E.walk = function(goal, near)
 		local _, hum, hrp = E.me()
 		if not hum then return false end
+		goalAt = nil
 		local pos = hrp.Position
 		if ((goal - pos) * flat).Magnitude <= (near or 3) then return true end
 		-- stuck: hop first, then plan again
@@ -1147,7 +1198,11 @@ do
 end
 
 ------------------------------------------------------------------------------------------------ the dungeon
+-- Nothing here is written for one dungeon. Rooms are whatever workspace.dungeon holds, in their own order; enemies are
+-- every living body that carries the values the game gives its enemies, wherever it stands; attacks are the shapes the
+-- game names in ReplicatedStorage.enemyProjectiles, which has those of every dungeon.
 do
+	local flat = Vector3.new(1, 0, 1)
 	local rooms, roomsAt, roomsOf = {}, -10, nil
 	E.rooms = function()
 		local d = Workspace:FindFirstChild("dungeon")
@@ -1158,117 +1213,259 @@ do
 		for _, r in ipairs(d:GetChildren()) do
 			if r:IsA("Model") or r:IsA("Folder") then
 				local o = r:FindFirstChild("order")
-				rooms[#rooms + 1] = { model = r, name = r.Name, foes = r:FindFirstChild("enemyFolder"),
-					order = o and o:IsA("ValueBase") and o.Value or (r.Name == "initialRoom" and -1 or r.Name == "bossRoom" and 1000 or 500) }
+				local n = string.lower(r.Name)
+				rooms[#rooms + 1] = { model = r, name = r.Name, foes = r:FindFirstChild("enemyFolder"), boss = string.find(n, "boss", 1, true) ~= nil,
+					order = o and o:IsA("ValueBase") and tonumber(o.Value) or (string.find(n, "initial", 1, true) and -1)
+						or (string.find(n, "boss", 1, true) and 1000) or tonumber(string.match(n, "%d+")) or 500 }
 			end
 		end
 		table.sort(rooms, function(a, b) return a.order < b.order end)
 		return rooms
 	end
+
+	-- bodies: every Humanoid in the world that belongs to an enemy, kept up to date as they come and go
+	local MARKS = { "enemyStyle", "enemyNameplate", "aggroRange", "meleeDistance", "attackSpeed", "exp" }
+	local HOLDERS = { enemies = true, enemyFolder = true, enemyPool = true }
+	local bodies = setmetatable({}, { __mode = "k" })        -- model -> { hum, boss }
+	local function look(hum)
+		local m = hum.Parent
+		if not m or not m:IsA("Model") or Players:GetPlayerFromCharacter(m) then return end
+		local yes, boss = false, m:FindFirstChild("boss") ~= nil
+		for _, n in ipairs(MARKS) do if m:FindFirstChild(n) then yes = true break end end
+		local up = m.Parent
+		for _ = 1, 5 do
+			if not up or up == Workspace then break end
+			if HOLDERS[up.Name] then yes = true end
+			if string.find(string.lower(up.Name), "boss", 1, true) then boss = true end
+			up = up.Parent
+		end
+		if yes then bodies[m] = { hum = hum, boss = boss } end
+	end
+	root:add(Workspace.DescendantAdded:Connect(function(o)
+		if o:IsA("Humanoid") then task.delay(0.1, function() pcall(look, o) end) end
+	end))
+	task.spawn(function()
+		for i, o in ipairs(Workspace:GetDescendants()) do
+			if o:IsA("Humanoid") then pcall(look, o) end
+			if i % 4000 == 0 then task.wait() end
+		end
+	end)
+
 	local foes, foesAt, health = {}, -10, setmetatable({}, { __mode = "k" })
 	E.hurtAt, E.kills = -100, 0
 	-- everything alive that can be fought
 	E.foes = function(maxAge)
-		if os.clock() - foesAt < (maxAge or 0.12) then return foes end
+		if os.clock() - foesAt < (maxAge or 0.1) then return foes end
 		foesAt = os.clock()
 		foes = {}
-		local function take(folder, boss)
-			for _, m in ipairs(folder:GetChildren()) do
-				if m:IsA("Model") then
-					local hum = m:FindFirstChildOfClass("Humanoid")
-					local part = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
-					if hum and part and not Players:GetPlayerFromCharacter(m) then
-						local was = health[m]
-						if was and hum.Health < was then
-							E.hurtAt = os.clock()
-							if hum.Health <= 0 and was > 0 then E.kills += 1 end
-						end
-						health[m] = hum.Health
-						if hum.Health > 0 then foes[#foes + 1] = { m = m, hum = hum, part = part, pos = part.Position, boss = boss } end
-					end
+		for m, b in pairs(bodies) do
+			local hum = b.hum
+			local part = m.Parent and (m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart)
+			if not m.Parent or hum.Parent ~= m then
+				bodies[m] = nil
+			elseif part then
+				local was = health[m]
+				if was and hum.Health < was then
+					E.hurtAt = os.clock()
+					b.hurtAt = os.clock()
+					if hum.Health <= 0 and was > 0 then E.kills += 1 end
+				end
+				health[m] = hum.Health
+				if hum.Health > 0 and m:IsDescendantOf(Workspace) and not m:FindFirstChildOfClass("ForceField") then
+					foes[#foes + 1] = { m = m, hum = hum, part = part, pos = part.Position, boss = b.boss, hurtAt = b.hurtAt or -100 }
 				end
 			end
 		end
-		for _, r in ipairs(E.rooms()) do
-			if not r.foes or not r.foes.Parent then r.foes = r.model:FindFirstChild("enemyFolder") end
-			if r.foes then take(r.foes, r.name == "bossRoom") end
-		end
-		local extra = Workspace:FindFirstChild("enemies")
-		if extra then take(extra, false) end
 		return foes
 	end
-	E.shut = function(room)
+
+	local function shutPart(o) return o:IsA("BasePart") and o.CanCollide end
+	-- the part that keeps a room closed; its name differs between dungeons
+	local function barrier(room)
 		local b = room.model:FindFirstChild("barrier")
-		return b ~= nil and b:IsA("BasePart") and b.CanCollide
+		if b then return b end
+		for _, c in ipairs(room.model:GetChildren()) do
+			local n = string.lower(c.Name)
+			if string.find(n, "barrier", 1, true) or n == "door" or n == "gate" or n == "enddoor" or n == "endgate" then return c end
+		end
+		return nil
 	end
-	-- where to go when nothing is left to fight: through the first room whose barrier is still shut, then the boss room
-	local visited = setmetatable({}, { __mode = "k" })
+	E.hasBarrier = function(room) return barrier(room) ~= nil end
+	E.shut = function(room)
+		local b = barrier(room)
+		if not b then return false end
+		if b:IsA("BasePart") then return b.CanCollide end
+		for _, c in ipairs(b:GetChildren()) do if shutPart(c) then return true end end
+		return false
+	end
+
+	-- where to go when nothing is left to fight. Every room gives its own points, in order: where it starts, its
+	-- checkpoints, where its enemies come from, where it ends.
+	local points = setmetatable({}, { __mode = "k" })
+	local function pointsOf(room)
+		local v = points[room.model]
+		if v then return v end
+		v = { i = 1 }
+		points[room.model] = v
+		local function add(p) if p and p:IsA("BasePart") then v[#v + 1] = p.Position + Vector3.new(0, 3, 0) end end
+		add(room.model:FindFirstChild("startPart"))
+		local mids = {}
+		for _, c in ipairs(room.model:GetDescendants()) do if c.Name == "midCheckPoint" then mids[#mids + 1] = c end end
+		table.sort(mids, function(a, b) return (a:GetAttribute("seq") or 0) < (b:GetAttribute("seq") or 0) end)
+		for _, p in ipairs(mids) do add(p) end
+		if room.foes and not room.boss then
+			local list = room.foes:GetChildren()
+			local last
+			for _, p in ipairs(list) do
+				if p:IsA("BasePart") and (not last or ((p.Position - last) * flat).Magnitude > 40) and #v < 14 then add(p) last = p.Position end
+			end
+		end
+		add(room.model:FindFirstChild("checkPoint"))
+		add(room.model:FindFirstChild("endPart"))
+		if room.boss then
+			if room.foes then add(room.foes:FindFirstChild("spawn")) end
+			add(room.model:FindFirstChild("bossSpawn", true))
+		end
+		return v
+	end
+	local done, skipped = setmetatable({}, { __mode = "k" }), 0
 	E.nextPlace = function(pos)
 		local list = E.rooms()
-		local target
-		for _, r in ipairs(list) do if E.shut(r) then target = r; break end end
+		local target, anyBarrier
+		for _, r in ipairs(list) do
+			if r.order >= 0 and not r.boss and E.hasBarrier(r) then anyBarrier = true end
+			if not target and r.order >= 0 and E.shut(r) then target = r end
+		end
+		if not target and not anyBarrier then
+			-- rooms that don't say when they're cleared: walk through each once, in order
+			for _, r in ipairs(list) do if not done[r.model] and not r.boss and r.order >= 0 and #pointsOf(r) > 0 then target = r break end end
+		end
+		if not target then for _, r in ipairs(list) do if r.boss then target = r end end end
 		if not target then
-			for _, r in ipairs(list) do if r.name == "bossRoom" then target = r end end
+			local b = Workspace:FindFirstChild("bossSpawnPart") or Workspace:FindFirstChild("bossSpawn")
+			if b and b:IsA("BasePart") and ((b.Position - pos) * flat).Magnitude > 25 then return b.Position, "the boss" end
+			return nil
 		end
-		if not target then return nil end
-		local v = visited[target.model]
-		if not v then
-			v = { i = 1, pts = {} }
-			visited[target.model] = v
-			local function add(p) if p and p:IsA("BasePart") then v.pts[#v.pts + 1] = p.Position + Vector3.new(0, 3, 0) end end
-			add(target.model:FindFirstChild("startPart"))
-			local mids = target.model:FindFirstChild("midCheckPoints")
-			if mids then
-				local l = mids:GetChildren()
-				table.sort(l, function(a, b) return (a:GetAttribute("seq") or 0) < (b:GetAttribute("seq") or 0) end)
-				for _, p in ipairs(l) do add(p) end
-			end
-			add(target.model:FindFirstChild("checkPoint"))
-			if target.foes then add(target.foes:FindFirstChild("spawn")) end
+		local v = pointsOf(target)
+		local p = v[v.i]
+		if not p then done[target.model] = true return nil end
+		-- there, or no way to get there: on to the next point
+		local stuck = E.noWay() >= 3 and os.clock() - skipped > 6
+		if stuck then skipped = os.clock() end
+		if stuck or ((p - pos) * flat).Magnitude < 7 then
+			v.i += 1
+			if v.i > #v then v.i = 1; done[target.model] = true end
+			p = v[v.i]
 		end
-		local p = v.pts[v.i]
-		if p and ((p - pos) * Vector3.new(1, 0, 1)).Magnitude < 7 then v.i = v.i % #v.pts + 1; p = v.pts[v.i] end
-		return p, target.name == "bossRoom" and "the boss room" or ("room " .. tostring(target.order))
+		return p, target.boss and "the boss room" or ("room " .. tostring(target.order))
 	end
-	-- attacks the game marks on the floor: neon shapes put straight into the workspace
-	local marks = {}
+
+	-- attacks ------------------------------------------------------------------------------------------------------
+	local enemyMade, mine = {}, {}                          -- names of enemy attacks; names of players' own effects
+	task.spawn(function()
+		local function names(folder, into)
+			if not folder then return end
+			for _, o in ipairs(folder:GetDescendants()) do
+				if o:IsA("Model") and not o:FindFirstAncestorOfClass("Accessory") and not o:FindFirstAncestorOfClass("Tool") then into[o.Name] = true end
+			end
+		end
+		pcall(names, ReplicatedStorage:FindFirstChild("projectiles"), mine)
+		pcall(names, ReplicatedStorage:FindFirstChild("enemyProjectiles"), enemyMade)
+		pcall(names, ReplicatedStorage:FindFirstChild("enemyAssets"), enemyMade)
+	end)
+	local marks, zones = {}, {}                             -- part -> when it came; places the game calls safe
+	local function size2(o)
+		local s = { o.Size.X, o.Size.Y, o.Size.Z }
+		table.sort(s)
+		return s[2], s[3]
+	end
 	local function watch(o)
-		if o:IsA("BasePart") then
-			if o.Anchored and not o.CanCollide and o.Material == Enum.Material.Neon then
-				local s = { o.Size.X, o.Size.Y, o.Size.Z }
-				table.sort(s)
-				if s[2] >= 6 and s[3] <= 160 then marks[o] = os.clock() end
-			end
-		elseif o:IsA("Model") and not o:FindFirstChildOfClass("Humanoid") then
-			for _, c in ipairs(o:GetChildren()) do if c:IsA("BasePart") then watch(c) end end
+		if not o:IsA("BasePart") or not o.Parent then return end
+		local n, holder = string.lower(o.Name), o.Parent
+		local hn = holder == Workspace and "" or holder.Name
+		if string.find(string.lower(hn), "safe", 1, true) then
+			if n == "precast" or n == "primarypart" then zones[o] = os.clock() end
+			return
+		end
+		local ch = LocalPlayer.Character
+		if ch and o:IsDescendantOf(ch) then return end
+		local hit = n == "hitbox"
+		if hit or n == "precast" then
+			-- players' attacks have such parts too: yours comes right after you cast
+			if not enemyMade[hn] and (mine[hn] or os.clock() - (E.lastCast and E.lastCast() or 0) < 0.6) then return end
+			marks[o] = { at = os.clock(), exact = hit, pos = o.Position, seen = os.clock(), v = Vector3.zero }
+		elseif holder == Workspace and o.Anchored and not o.CanCollide and o.Material == Enum.Material.Neon then
+			local a, b = size2(o)
+			if a >= 6 and b <= 160 then marks[o] = { at = os.clock(), exact = false, pos = o.Position, seen = os.clock(), v = Vector3.zero } end
 		end
 	end
-	root:add(Workspace.ChildAdded:Connect(function(o) task.defer(function() pcall(watch, o) end) end))
-	-- the way out of a marked attack you're standing in, or nil
-	E.wayOut = function(pos)
-		for p, at in pairs(marks) do
-			if not p.Parent or os.clock() - at > 8 then
-				marks[p] = nil
-			else
-				local l, s = p.CFrame:PointToObjectSpace(pos), p.Size
-				local best, out
-				local inside = true
-				for _, ax in ipairs({ { "X", p.CFrame.RightVector }, { "Y", p.CFrame.UpVector }, { "Z", p.CFrame.LookVector * -1 } }) do
-					if math.abs(ax[2].Y) < 0.7 then                  -- the two flat directions of the shape
-						local half = s[ax[1]] / 2 + 2
-						local v = l[ax[1]]
-						if math.abs(v) > half then inside = false break end
-						local left = half - math.abs(v)
-						if not best or left < best then best, out = left, ax[2] * (v >= 0 and 1 or -1) end
-					elseif math.abs(l[ax[1]]) > s[ax[1]] / 2 + 14 then
-						inside = false
-						break
-					end
+	root:add(Workspace.DescendantAdded:Connect(function(o) if o:IsA("BasePart") then task.defer(function() pcall(watch, o) end) end end))
+	local function inside(p, k, pos)
+		local l, s = p.CFrame:PointToObjectSpace(pos), p.Size
+		local axes = { { l.X, s.X / 2, p.CFrame.RightVector }, { l.Y, s.Y / 2, p.CFrame.UpVector }, { l.Z, s.Z / 2, p.CFrame.LookVector * -1 } }
+		for _, a in ipairs(axes) do
+			-- a mark on the floor counts as high as a person; a hit box only as high as it is
+			a[4] = math.abs(a[3].Y) > 0.7
+			a[2] += a[4] and (k.exact and 3.5 or 8) or 2.5
+			if math.abs(a[1]) > a[2] then return nil end
+		end
+		return axes
+	end
+	local function live(p, k)
+		if p.Parent and p:IsDescendantOf(Workspace) and os.clock() - k.at < 12 then return true end
+		marks[p] = nil
+		return false
+	end
+	-- is a point inside an attack, now or within the next half second?
+	E.hot = function(pos)
+		for p, k in pairs(marks) do
+			if live(p, k) then
+				local now = os.clock()
+				if now - k.seen > 0.05 then
+					k.v = (p.Position - k.pos) / (now - k.seen)
+					if k.v.Magnitude > 150 then k.v = Vector3.zero end
+					k.pos, k.seen = p.Position, now
 				end
-				if inside and out then return pos + (out * Vector3.new(1, 0, 1)).Unit * (best + 2) end
+				for _, t in ipairs(k.v.Magnitude > 2 and { 0, 0.25, 0.5 } or { 0 }) do
+					local axes = inside(p, k, pos - k.v * t)
+					if axes then return axes, k end
+				end
 			end
 		end
 		return nil
+	end
+	-- the shortest way out of an attack you're standing in, or nil. `air`: upwards counts too
+	E.wayOut = function(pos, air)
+		local axes, k = E.hot(pos)
+		if not axes then return nil end
+		local best, cost
+		for _, a in ipairs(axes) do
+			for _, side in ipairs({ 1, -1 }) do
+				local go = a[3] * side * (a[2] - a[1] * side + 1.5)
+				local rise = go.Y
+				if not a[4] or (air and rise > 0) then
+					if not air then go = go * flat end
+					local to = pos + go
+					local c = go.Magnitude + (E.hot(to) and 40 or 0) + (E.sees(pos, to) and 0 or 60)
+					-- sideways beats running along with something that's moving
+					if k.v.Magnitude > 2 and math.abs(go.Unit:Dot(k.v.Unit)) > 0.7 then c += 25 end
+					if not best or c < cost then best, cost = to, c end
+				end
+			end
+		end
+		return best
+	end
+	-- the nearest place the game marks as safe, while there is one
+	E.safeZone = function(pos)
+		local best, d
+		for p, at in pairs(zones) do
+			if not p.Parent or not p:IsDescendantOf(Workspace) or os.clock() - at > 30 then zones[p] = nil
+			else
+				local x = ((p.Position - pos) * flat).Magnitude
+				if not d or x < d then best, d = p.Position, x end
+			end
+		end
+		return best, d
 	end
 end
 
@@ -1277,14 +1474,23 @@ do
 	GS.farm, GS.style, GS.keepFar, GS.healAt, GS.backOff, GS.dodge, GS.useQ, GS.useE, GS.swing, GS.yieldKeys =
 		false, "Auto", true, 60, 35, true, true, true, true, true
 	GS.reachData = ""
+	-- Out of Reach: fight from the air, above what the enemies can hit. safeHigh is how high that is, learned from getting hurt.
+	GS.air, GS.safeHigh, GS.restAt = true, 12, 60
 	GF.STYLES = { "Auto", "Keep Distance", "Up Close" }
 	GF.farmText = "off"
 	local flat = Vector3.new(1, 0, 1)
 	-- How far away each ability still hits, learned from your own casts. A cast only teaches something when nothing else
 	-- of yours could have done the damage, so one that's still unknown is cast on its own, with nothing 1.5 s either side.
-	local reach = {}
+	-- The same goes for how far up it still hits, found out again in every dungeon so one mistake doesn't stick.
+	local reach, up = {}, {}
 	E.loadReach = function()
 		for name, r in string.gmatch(GS.reachData, "([^=;]+)=(%d+)") do reach[name] = tonumber(r) end
+		GS.safeHigh = math.max(GS.safeHigh - 1, 12)        -- a little lower every time, in case it went up for nothing
+	end
+	E.forgetReach = function()
+		table.clear(reach) table.clear(up)
+		GS.reachData, GS.safeHigh = "", 12
+		if GF.markDirty then GF.markDirty() end
 	end
 	local function saveReach()
 		local t = {}
@@ -1337,27 +1543,43 @@ do
 	local function busyCasting(ch) local b = ch:FindFirstChild("busyCasting") return b ~= nil and b.Value == true end
 
 	local faceAt, faceUntil, swungAt, castAt, pendingCast, retreating = nil, 0, 0, 0, nil, false
+	local aim = { m = nil, since = 0, shots = 0 }            -- who's being fought, and how many attacks without hurting them
+	local missedOn = setmetatable({}, { __mode = "k" })      -- enemy -> misses on it before anything ever hurt it
+	local misses = {}                                      -- ability -> misses in a row from the air
 	local hitAt, learning = -10, {}                        -- your last attack of any kind; what's known so far of new abilities
 	local function unknown(name)
 		if reach[name] == nil and not learning[name] then learning[name] = { n = 0, lo = 0, hi = 41 } end
 		return learning[name] ~= nil and #Players:GetPlayers() == 1
 	end
+	E.lastCast = function() return castAt end
 	local function face(hrp, p)
 		local from = hrp.Position
+		if E.flying() then return end                         -- flying looks where it's told by itself
 		local d = (p - from) * flat
 		if d.Magnitude > 0.5 then hrp.CFrame = CFrame.lookAt(from, from + d) end
 	end
-	local function cast(a, hrp, target, dist)
-		if target then faceAt, faceUntil = target, os.clock() + 0.35; face(hrp, target.part.Position) end
-		local ev = a.tool:FindFirstChild("localEvent")
-		if not ev then return false end
-		ev:Fire()
-		E.fire("abilityUsed", a.slot, a.tool)
+	local function cast(a, hrp, target, dist, high)
+		if target then
+			faceAt, faceUntil = target, os.clock() + 0.35
+			face(hrp, target.part.Position)
+			if high then hrp.CFrame = CFrame.lookAt(hrp.Position, target.part.Position) end
+		end
+		if a.weapon then
+			a.weapon:FireServer()
+			E.fire("weaponUsed")
+			swungAt = os.clock()
+		else
+			local ev = a.tool:FindFirstChild("localEvent")
+			if not ev then return false end
+			ev:Fire()
+			E.fire("abilityUsed", a.slot, a.tool)
+		end
 		castAt = os.clock()
 		if a.kind == "spell" and target then
 			if pendingCast then pendingCast = nil
-			elseif #Players:GetPlayers() == 1 and castAt - hitAt > 1.5 then pendingCast = { name = a.name, d = dist, at = castAt } end
+			elseif #Players:GetPlayers() == 1 and castAt - hitAt > 1.5 then pendingCast = { name = a.name, d = dist, h = high, at = castAt, m = target.m } end
 			hitAt = castAt
+			if aim.m == target.m then aim.shots += 1 end
 		end
 		return true
 	end
@@ -1368,6 +1590,35 @@ do
 		pendingCast = nil
 		local hit = E.hurtAt > c.at
 		local k = learning[c.name]
+		if hit then missedOn[c.m] = nil else
+			-- an enemy nothing can hurt says nothing about your abilities
+			missedOn[c.m] = (missedOn[c.m] or 0) + 1
+			if missedOn[c.m] > 2 then
+				if k then
+					k.n += 1
+					if k.n >= 5 then learning[c.name] = nil; reach[c.name] = reach[c.name] or 15 end
+				end
+				return
+			end
+		end
+		if c.h and c.h > 3.6 then
+			if hit then
+				if up[c.name] and c.h > up[c.name] - 2 then up[c.name] = math.ceil(math.max(up[c.name], c.h)) + 2 end   -- try a little higher next time
+			elseif (k and not k.above) or not k then
+				-- missed from up here, never having hit from here: the height is to blame before the distance is
+				if (misses[c.name] or 0) >= (k and 1 or 2) then
+					up[c.name] = math.max(math.floor(c.h / 2), 3)
+					misses[c.name] = 0
+				else
+					misses[c.name] = (misses[c.name] or 0) + 1
+				end
+				if k then k.n += 0.4 end
+				saveReach()
+				return
+			end
+			if hit and k then k.above = true end
+			if hit then misses[c.name] = 0 end
+		end
 		if k then
 			-- new: close in on the limit from both sides, five tries at most
 			k.n += 1
@@ -1386,7 +1637,7 @@ do
 		return function()
 			local a = E.abilities()[i]
 			if not a then return "-" end
-			return ("%s (%s), %s"):format(a.name, string.upper(a.slot), a.kind == "spell" and ("hits from " .. (reach[a.name] or 20) .. " studs") or a.kind)
+			return ("%s (%s), %s"):format(a.name, string.upper(a.slot), a.kind == "spell" and ("hits from " .. (reach[a.name] or 20) .. " studs" .. (up[a.name] and ", " .. up[a.name] .. " up" or "")) or a.kind)
 		end
 	end
 	-- the direction with the most room away from everything that's after you
@@ -1403,6 +1654,7 @@ do
 		end
 		return best
 	end
+	local airStep
 	local function pick(list, hrp)
 		local pos = hrp.Position
 		for _, f in ipairs(list) do f.d = ((f.pos - pos) * flat).Magnitude end
@@ -1428,6 +1680,157 @@ do
 	local moving = false
 	local function stop() if moving then moving = false; E.halt() end end
 	local rayAt = -10
+	local lastHp, raised, hotAt, quietAt, resting, onFoot, topHigh = nil, -10, -10, nil, false, false, 30
+	GF.hurtCount = 0
+
+	-- Fighting from the air ------------------------------------------------------------------------------------
+	-- Where to hang: around the target at the height that's out of reach, close enough for the ability that's next.
+	-- If that ability doesn't hit from up there, Kenan stays high while it cools down and only dips to cast it.
+	local ignored = setmetatable({}, { __mode = "k" })       -- enemies nothing hurts right now -> until when
+	local spin = 0
+	local homes = setmetatable({}, { __mode = "k" })         -- enemy -> where it stood when first seen: fights stay around there
+	local UP = Vector3.new(0, 1, 0)
+	local function goTo(goal, look)
+		local _, _, hrp = E.me()
+		if not hrp then return end
+		moving = true
+		local pos = hrp.Position
+		local d = goal - pos
+		if d.Magnitude < 1.5 or not Workspace:Raycast(pos, d + d.Unit * 1.5, E.ray) then E.fly(goal, look) return end
+		-- walls in between: up first if that clears them, otherwise along the ground's way, as high as there's room
+		local over = Vector3.new(pos.X, goal.Y, pos.Z)
+		if goal.Y - pos.Y > 2 and E.sees(pos, over) and E.sees(over, goal) then E.fly(over, look) return end
+		local w = E.route(goal - UP * math.max(goal.Y - pos.Y, 0))
+		if w then
+			local h = E.headroom(w + UP * 3, GS.safeHigh)
+			local at = w + UP * (3 + h)
+			E.fly(E.sees(pos, at) and at or w + UP * 3, look)
+		elseif E.noWay() >= 2 then
+			E.fly(goal, look)
+		end
+	end
+	airStep = function(ch, hum, hrp, list, abil, casting, frac)
+		local now, pos = os.clock(), hrp.Position
+		-- everything that can be cast, the weapon included when it's what you fight with
+		local attacks = {}
+		for _, a in ipairs(abil) do if a.kind == "spell" then attacks[#attacks + 1] = a end end
+		local _, swing = E.weapon()
+		if swing and GS.swing and (#attacks == 0 or not E.isMage()) then
+			attacks[#attacks + 1] = { name = "Weapon", kind = "spell", weapon = swing, left = math.max(0, swungAt + 0.35 - now) }
+		end
+		-- who: the closest one that can be hurt
+		local t, best
+		for _, f in ipairs(list) do
+			f.d = (f.pos - pos).Magnitude
+			local style = f.m:FindFirstChild("enemyStyle")
+			homes[f.m] = homes[f.m] or f.pos
+			f.shoots = style ~= nil and style:IsA("StringValue") and style.Value ~= "melee"
+			local c = f.d + (f.m == aim.m and -6 or 0)
+			if not best or c < best then t, best = f, c end
+		end
+		if aim.m ~= t.m then aim.m, aim.since, aim.shots = t.m, now, 0 end
+		if t.hurtAt > aim.since then aim.since, aim.shots = now, 0 end
+		if not t.boss and aim.shots >= 5 and now - aim.since > 9 then ignored[t.m] = now + 25; aim.since, aim.shots = now, 0 end
+		local name = t.m.Name
+
+		-- hurt: up and away until nearly full again. What's on the ground follows, but can't reach.
+		if frac * 100 < (onFoot and GS.backOff or GS.restAt) then resting = true elseif frac >= (onFoot and 0.75 or 0.95) then resting = false end
+		-- attacks come first when choosing where to be; whatever can be cast from there still is
+		local must, why
+		if GS.dodge then
+			must = E.wayOut(pos, true)
+			if must then hotAt = now; why = "dodging" else
+				local zone, zd = E.safeZone(pos)
+				if zone and zd < 120 then must, why = zone + UP * 3, "going to the safe spot" end
+			end
+		end
+		local roof = math.max(E.headroom(Vector3.new(pos.X, t.pos.Y + 1, pos.Z), GS.safeHigh + 8), 3)
+		if resting and not must then
+			GF.farmText = ("recovering, %d%%"):format(math.floor(frac * 100))
+			local from, n = Vector3.zero, 0
+			for _, f in ipairs(list) do if f.d < 60 then from += f.pos n += 1 end end
+			local dir = n > 0 and (pos - from / n) * flat or Vector3.zero
+			if quietAt and ((quietAt - pos) * flat).Magnitude > 8 and (n == 0 or ((quietAt - from / n) * flat).Magnitude > 25) then
+				goTo(Vector3.new(quietAt.X, t.pos.Y + math.min(GS.safeHigh + 4, roof), quietAt.Z))
+			else
+				dir = dir.Magnitude > 1 and dir.Unit or Vector3.new(1, 0, 0)
+				local to = Vector3.new(pos.X, t.pos.Y + math.min(GS.safeHigh + 4, roof), pos.Z) + dir * 8
+				goTo(E.sees(pos, to) and to or Vector3.new(pos.X, to.Y, pos.Z))
+			end
+			return true
+		end
+
+		-- the attack to set up for: one that's ready, else the one that will be soonest
+		local pending = pendingCast ~= nil and unknown(pendingCast.name)
+		local next_
+		for _, a in ipairs(attacks) do
+			a.r = reach[a.name] or (a.weapon and 7 or 15)
+			a.u = math.max(math.min(up[a.name] or 99, a.r * 0.85), 3)
+			a.new = unknown(a.name)
+			a.low = a.u < GS.safeHigh - 0.5
+			-- one that hits from up here always goes before one that makes you dip
+			if not next_ or (next_.low and not a.low) or (a.low == next_.low and a.left < next_.left) then next_ = a end
+		end
+		if not next_ then GF.farmText = "no attack to use" if must then E.fly(must, t.pos) end return must ~= nil end
+		-- nothing that hits from any height: fight on foot, and only recover up here
+		onFoot = next_.u < 6.5
+		topHigh = math.clamp(math.floor(next_.r * 0.85) - 1, 12, 30)      -- never learn to stay so high that nothing hits
+		if onFoot and not must then E.land() return false end
+		local high = math.min(GS.safeHigh, math.max(E.headroom(t.pos + UP, GS.safeHigh + 2), 3))
+		local dips = next_.u < high - 0.5
+		-- no room overhead to be out of reach, or low anyway: distance has to do it, so no staying put
+		local cramped = high < GS.safeHigh - 2
+		local h = high
+		if dips and next_.left <= 0.35 and not pending and not casting then h = math.max(next_.u - 0.5, 1) end
+		local ring = math.sqrt(math.max((next_.r * 0.9) ^ 2 - h * h, dips and h == high and 100 or 4))
+		-- the point on that ring that's nearest, in sight of the target and clear of attacks and of the others
+		local back = (pos - t.pos) * flat
+		local a0 = back.Magnitude > 0.5 and math.atan2(back.Z, back.X) or spin
+		local goal, cost
+		for k = 0, 11 do
+			local a = a0 + (k % 2 == 0 and 1 or -1) * math.ceil(k / 2) * math.pi / 6
+			local p = t.pos + Vector3.new(math.cos(a) * ring, h, math.sin(a) * ring)
+			local c = (p - pos).Magnitude
+			local off = ((p - homes[t.m]) * flat).Magnitude       -- don't get pushed all over the place
+			if off > 25 and not (cramped or dips) then c += (off - 25) * 1.5 end
+			if not E.sees(p, t.pos) then c += 60 end
+			if E.hot(p) then c += 80 end
+			if h < high then
+				for _, f in ipairs(list) do if f.m ~= t.m and ((f.pos - p) * flat).Magnitude < 8 then c += 15 end end
+			elseif cramped then
+				for _, f in ipairs(list) do local x = ((f.pos - p) * flat).Magnitude if x < 10 then c += (10 - x) * 4 end end
+			end
+			if not cost or c < cost then goal, cost = p, c end
+			if k == 0 and c < 12 then break end
+		end
+		-- good where you are, or nothing better while an attack is still on its way: stay
+		local here = pos.Y - t.pos.Y
+		if E.hot(goal) and not E.hot(pos) then goal = pos
+		elseif h == high and not cramped and math.abs(here - h) < 1.5 and t.d <= next_.r * 0.9 and ((pos - t.pos) * flat).Magnitude > 7 and E.sees(pos, t.pos) then goal = Vector3.new(pos.X, t.pos.Y + h, pos.Z) end
+		spin = a0
+		GF.farmText = ("%s %s from the air (%d left)"):format(t.d < next_.r + 6 and "fighting" or "flying to", name, #list)
+		if why == "dodging" then GF.farmText = why moving = true E.fly(must, t.pos)
+		elseif must then GF.farmText = why goTo(must, t.pos)
+		else goTo(goal, t.pos) end
+
+		-- cast
+		local over = pos.Y - t.pos.Y
+		if casting or pending or now - castAt < 0.25 then return true end
+		local sees = E.sees(pos, t.pos)
+		local ready, buff, wait
+		for _, a in ipairs(abil) do if a.kind == "buff" and a.left <= 0 then buff = a end end
+		for _, a in ipairs(attacks) do
+			if a.left <= 0 and sees and t.d <= a.r and over <= a.u + 0.5 then
+				if not a.new then ready = ready or a
+				elseif now - hitAt > 1.5 then ready = a break
+				else wait = true end
+			end
+		end
+		if not ready or (wait and not ready.new) then return true end
+		if buff then cast(buff, hrp) return true end
+		cast(ready, hrp, t, t.d, math.max(over, 0))
+		return true
+	end
 
 	local function step()
 		if not GS.farm then GF.farmText = "off" stop() return end
@@ -1442,8 +1845,33 @@ do
 		local now, pos = os.clock(), hrp.Position
 		if faceAt and now < faceUntil and faceAt.part.Parent then face(hrp, faceAt.part.Position) end
 
+		-- what's in the way of a body: hurt by something that isn't an attack on the floor means they can still reach this high
+		if hum.Health < (lastHp or 0) - 0.5 then
+			E.gotHurt = now
+			GF.hurtCount += 1
+			if GS.air and E.flying() and now - raised > 1 and not E.hot(pos) and now - hotAt > 1 then
+				for _, f in ipairs(list) do
+					if ((f.pos - pos) * flat).Magnitude < 14 and pos.Y - f.pos.Y > GS.safeHigh - 4 and not f.shoots then
+						raised = now
+						GS.safeHigh = math.min(GS.safeHigh + 3, math.max(topHigh, GS.safeHigh))
+						if GF.markDirty then GF.markDirty() end
+						break
+					end
+				end
+			end
+		end
+		lastHp = hum.Health
+		-- leave out for a while what nothing hurts
+		if next(ignored) then
+			local keep = {}
+			for _, f in ipairs(list) do if (ignored[f.m] or 0) <= now then keep[#keep + 1] = f end end
+			list = keep
+		end
+
 		if #list == 0 then
 			retreating = false
+			quietAt = pos
+			if E.flying() then E.land() end
 			if E.world("dungeonProgress", "") == "bossKilled" then GF.farmText = "dungeon cleared" stop() return end
 			local p, name = E.nextPlace(pos)
 			if not p then GF.farmText = "looking for enemies" stop() return end
@@ -1465,8 +1893,9 @@ do
 				if a.kind == "heal" and a.left <= 0 then cast(a, hrp) casting = true break end
 			end
 		end
+		if GS.air and airStep(ch, hum, hrp, list, abil, casting, frac) then return end
 		-- get out of marked attacks first
-		if GS.dodge and (t.boss or nearest.boss) then
+		if GS.dodge then
 			local out = E.wayOut(pos)
 			if out then
 				GF.farmText = "dodging"
@@ -1550,7 +1979,7 @@ do
 		if E.inLobby() then return "in the lobby" end
 		local open, total = 0, 0
 		for _, r in ipairs(E.rooms()) do
-			if r.order >= 0 and r.name ~= "bossRoom" then
+			if r.order >= 0 and not r.boss then
 				total += 1
 				if not E.shut(r) then open += 1 end
 			end
@@ -2556,11 +2985,11 @@ local function buildFarm(cols)
 	SubLabel(ap, 4, "Left to you: selling, spending gold on upgrades and the bonus boss vote. Switching it off only switches off what it switched on.")
 
 	local f = Card(cols[1], "Auto Farm", 2)
-	Flag(f, 1, true, "Clear Dungeons", "Walks from room to room, fights everything and takes on the boss", "farm")
+	Flag(f, 1, true, "Clear Dungeons", "Goes from room to room in any dungeon, fights everything and takes on the boss", "farm")
 	StatusRow(f, 2, false, "Rooms", 0.5, GF.roomLine)
 	StatusRow(f, 3, false, "Enemies", 0.5, GF.foeLine)
 	Flag(f, 4, false, "Let Me Steer", "Pauses while you hold W, A, S or D", "yieldKeys")
-	SubLabel(f, 5, "It walks at your normal speed: this game's server undoes teleports and faster walking, and hits made meanwhile don't count.")
+	SubLabel(f, 5, "It never moves faster than you walk: this game's server undoes teleports and faster moving, and hits made meanwhile don't count.")
 
 	local r = Card(cols[1], "Between Dungeons", 3)
 	Flag(r, 1, true, "Auto Start", "Presses Start when you're the host", "autoStart")
@@ -2597,11 +3026,19 @@ end
 
 -- Fight: how it plays
 local function buildFight(cols)
-	local s = Card(cols[1], "Style", 1)
+	local o = Card(cols[1], "Out of Reach", 1)
+	Flag(o, 1, true, "Fight From the Air", "Hangs above the enemies where they can't hit you, and casts down at them", "air")
+	Num(o, 2, false, { "Height (studs)", 8, 30, GS.safeHigh, "", 0 }, "safeHigh")
+	Num(o, 3, false, { "Recover Below (% health)", 0, 95, GS.restAt, "%", 0 }, "restAt")
+	Flag(o, 4, false, "Dodge Attacks", "Moves out of every attack shape, and into the spots the game marks as safe", "dodge")
+	StatusRow(o, 5, false, "Times Hurt in This Dungeon", 1, function() return tostring(GF.hurtCount) end)
+	ButtonRow(o, 6, { { "Forget What It Learned", "rotate-ccw", false, E.forgetReach } })
+	SubLabel(o, 7, "Gets hurt up there: it stays higher from then on. When nothing you have hits from above, like a sword, it fights on foot and only recovers in the air, so you will take hits then.")
+
+	local s = Card(cols[1], "On Foot", 3)
 	Pick(s, 1, true, "Fight", GF.STYLES, "style", 170)
 	Flag(s, 2, false, "Back Away From Enemies", "When keeping distance: step back when something gets close", "keepFar")
-	Flag(s, 3, false, "Dodge Marked Attacks", "Boss fights: walk out of the shapes drawn on the floor", "dodge")
-	SubLabel(s, 4, "Auto keeps its distance with a spell weapon and goes up close with a physical one.")
+	SubLabel(s, 3, "Auto keeps its distance with a spell weapon and goes up close with a physical one.")
 
 	local a = Card(cols[1], "Attacks", 2)
 	Flag(a, 1, true, "Use Q", "Cast your Q ability when it's ready and in reach", "useQ")
@@ -2610,7 +3047,7 @@ local function buildFight(cols)
 
 	local h = Card(cols[2], "Health", 1)
 	Num(h, 1, true, { "Heal Below (% health)", 0, 95, GS.healAt, "%", 0 }, "healAt")
-	Num(h, 2, false, { "Back Off Below (% health)", 0, 80, GS.backOff, "%", 0 }, "backOff")
+	Num(h, 2, false, { "On Foot: Back Off Below (% health)", 0, 80, GS.backOff, "%", 0 }, "backOff")
 	SubLabel(h, 3, "Healing uses a heal or shield in your Q or E slot. Buffs are always cast before your damage.")
 
 	local r = Card(cols[2], "Your Abilities", 2)
@@ -2726,7 +3163,7 @@ end
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
 	{ id = "farm", icon = "activity", name = "Farm", desc = "Open, clear and replay dungeons, and see what it earns you.", build = buildFarm },
-	{ id = "fight", icon = "shield", name = "Fight", desc = "How it fights: distance, abilities, healing, dodging, enemy markers.", build = buildFight },
+	{ id = "fight", icon = "shield", name = "Fight", desc = "How it fights: from the air or on foot, abilities, healing, dodging, enemy markers.", build = buildFight },
 	{ id = "gear", icon = "sliders-horizontal", name = "Gear", desc = "Best gear, skill points, selling and upgrading.", build = buildGear },
 	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily reward, Christmas calendar and drop chances.", build = buildRewards },
 	{ id = "view", icon = "monitor", name = "View", desc = "Light, field of view and zoom.", build = buildView },
