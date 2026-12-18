@@ -14,7 +14,7 @@ Right Shift hides and shows the window, F4 turns the farm on and off (both can b
 
 ## Notes
 
-- The server checks movement. Measured: 16 studs a second (the game's own speed) is fine, 22 and 28 are pulled back about every 3 seconds, and nothing hit after a teleport counts. So Kenan never moves faster than that, on foot or in the air, and has no speed or teleport.
+- The server checks movement. Measured: 16 studs a second (the game's own speed) is fine, 22 and 28 are pulled back about every 3 seconds, and nothing hit after a teleport counts. So Kenan never moves faster than that, on foot or in the air, and has no speed or teleport. In the air it only sets the body's speed and lets the physics move it: setting the position as well moved it twice, at about 31 studs a second, and the server took it all back. Being put back is noticed: each time it slows down a little, and if that doesn't help it goes on foot for the rest of that dungeon.
 - The server works out hits from where you stand and look; a swing or an ability sends no target.
 - No dungeon is written in. Rooms are whatever `workspace.dungeon` holds (by `order`, or the number in their name), doors are found by name, enemies are every body with the game's enemy values (`enemyStyle`, `aggroRange`, `exp`...), and attacks are the `hitBox` / `precast` parts, whose model names `ReplicatedStorage.enemyProjectiles` lists for every dungeon.
 - Bosses with a puzzle (carrying things, matching colours, standing in the right place together) aren't solved; only spots named as safe are used.

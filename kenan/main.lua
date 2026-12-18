@@ -1127,36 +1127,66 @@ do
 		while w and ((w.Position - pos) * flat).Magnitude < 3 do path.i += 1; w = path.pts[path.i] end
 		return w and w.Position or nil
 	end
-	-- Flying: the body is moved a little every frame, never faster than you walk, which is all the server allows.
+	-- Flying: the body only gets a speed, the physics does the moving, and never faster than you walk: that's all the server
+	-- allows. (Setting its place as well moves it twice, and the server takes all of it back.) Being put back is noticed, and
+	-- every time makes it slower; if that doesn't help, it goes on foot for the rest of the dungeon.
+	GS.pace = 15
+	E.pulls, E.grounded = 0, false
+	local was, wasV, wasOf, pulledAt, recent = nil, Vector3.zero, nil, -100, 0
 	E.fly = function(goal, look)
 		if not goalAt then                                    -- taking off: the walk you were on ends here
 			local _, hum, hrp = E.me()
 			if hum then hum:MoveTo(hrp.Position) end
+			was = nil
 		end
 		goalAt, lookAt = goal, look
 	end
-	E.land = function() goalAt = nil end
+	E.land = function()
+		if goalAt then
+			local _, _, hrp = E.me()
+			if hrp then hrp.AssemblyLinearVelocity = Vector3.new(0, -10, 0) end
+		end
+		goalAt = nil
+	end
 	E.flying = function() return goalAt ~= nil end
+	local function pulled(far)
+		local now = os.clock()
+		recent = now - pulledAt < 20 and recent + 1 or 1
+		pulledAt = now
+		E.pulls += 1
+		GS.pace = math.max(GS.pace - 1.5, 9)
+		elog(("pulled back %d studs in the air, now at %.1f"):format(far, GS.pace))
+		if recent >= 5 and GS.pace <= 9 and not E.grounded then
+			E.grounded = true
+			E.land()
+			notify("Fight From the Air", "The server keeps pulling you back, so it's fighting on foot in this dungeon.")
+		end
+	end
 	root:add(RunService.Heartbeat:Connect(function(dt)
 		if not goalAt then return end
 		local _, hum, hrp = E.me()
-		if not hum then return end
+		if not hum then was = nil return end
 		local pos = hrp.Position
-		local speed = (hum.WalkSpeed > 0 and math.min(hum.WalkSpeed, 16) or 16) * 0.97
-		local d = goalAt - pos
-		local most = speed * math.min(dt, 0.1)
-		local move = d.Magnitude <= most and d or d.Unit * most
-		if move.Magnitude > 0.001 and Workspace:Raycast(pos, move + move.Unit * 1.6, E.ray) then
-			-- something solid ahead: slide along it
-			local up, side = Vector3.new(0, move.Y, 0), move * flat
-			if side.Magnitude > 0.001 and not Workspace:Raycast(pos, side + side.Unit * 1.6, E.ray) then move = side
-			elseif up.Magnitude > 0.001 and not Workspace:Raycast(pos, up + up.Unit * 3, E.ray) then move = up
-			else move = Vector3.zero end
+		if was and wasOf == hrp then                          -- a new body starts somewhere else: that's no pull-back
+			local off = (pos - was - wasV * dt).Magnitude
+			if off > 4 + wasV.Magnitude * 0.15 then pulled(off) end
+			if not goalAt then return end
 		end
-		local to = pos + move
-		local eye = lookAt and lookAt - to or move * flat
-		hrp.CFrame = eye.Magnitude > 0.1 and (eye * flat).Magnitude > 0.05 and CFrame.lookAt(to, to + eye) or hrp.CFrame - pos + to
-		hrp.AssemblyLinearVelocity = move / math.max(dt, 1 / 240)
+		local speed = math.min(hum.WalkSpeed > 0 and hum.WalkSpeed or 16, GS.pace)
+		local d = goalAt - pos
+		local v = d.Magnitude > 0.15 and d.Unit * math.min(speed, d.Magnitude * 6) or Vector3.zero
+		if v.Magnitude > 0.5 and Workspace:Raycast(pos, v.Unit * 2.2, E.ray) then
+			-- something solid ahead: slide along it
+			local up, side = Vector3.new(0, v.Y, 0), v * flat
+			if side.Magnitude > 0.5 and not Workspace:Raycast(pos, side.Unit * 2.2, E.ray) then v = side
+			elseif up.Magnitude > 0.5 and not Workspace:Raycast(pos, up.Unit * 3.5, E.ray) then v = up
+			else v = Vector3.zero end
+		end
+		local eye = lookAt and lookAt - pos or v * flat
+		if eye.Magnitude > 0.1 and (eye * flat).Magnitude > 0.05 then hrp.CFrame = CFrame.lookAt(pos, pos + eye) end
+		hrp.AssemblyLinearVelocity = v + Vector3.new(0, Workspace.Gravity * math.min(dt, 0.05), 0)      -- carries its own weight
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		was, wasV, wasOf = pos, v, hrp
 	end))
 	-- how far up there's room above a point, up to `most`
 	E.headroom = function(p, most)
@@ -1489,7 +1519,8 @@ do
 	end
 	E.forgetReach = function()
 		table.clear(reach) table.clear(up)
-		GS.reachData, GS.safeHigh = "", 12
+		GS.reachData, GS.safeHigh, GS.pace = "", 12, 15
+		E.grounded = false
 		if GF.markDirty then GF.markDirty() end
 	end
 	local function saveReach()
@@ -1893,7 +1924,7 @@ do
 				if a.kind == "heal" and a.left <= 0 then cast(a, hrp) casting = true break end
 			end
 		end
-		if GS.air and airStep(ch, hum, hrp, list, abil, casting, frac) then return end
+		if GS.air and not E.grounded and airStep(ch, hum, hrp, list, abil, casting, frac) then return end
 		-- get out of marked attacks first
 		if GS.dodge then
 			local out = E.wayOut(pos)
@@ -3032,8 +3063,11 @@ local function buildFight(cols)
 	Num(o, 3, false, { "Recover Below (% health)", 0, 95, GS.restAt, "%", 0 }, "restAt")
 	Flag(o, 4, false, "Dodge Attacks", "Moves out of every attack shape, and into the spots the game marks as safe", "dodge")
 	StatusRow(o, 5, false, "Times Hurt in This Dungeon", 1, function() return tostring(GF.hurtCount) end)
-	ButtonRow(o, 6, { { "Forget What It Learned", "rotate-ccw", false, E.forgetReach } })
-	SubLabel(o, 7, "Gets hurt up there: it stays higher from then on. When nothing you have hits from above, like a sword, it fights on foot and only recovers in the air, so you will take hits then.")
+	StatusRow(o, 6, false, "Pulled Back by the Server", 1, function()
+		return ("%d time%s%s"):format(E.pulls, E.pulls == 1 and "" or "s", E.grounded and ", on foot now" or (", speed %.1f"):format(GS.pace))
+	end)
+	ButtonRow(o, 7, { { "Forget What It Learned", "rotate-ccw", false, E.forgetReach } })
+	SubLabel(o, 8, "Gets hurt up there: it stays higher from then on. When nothing you have hits from above, like a sword, it fights on foot and only recovers in the air, so you will take hits then.")
 
 	local s = Card(cols[1], "On Foot", 3)
 	Pick(s, 1, true, "Fight", GF.STYLES, "style", 170)
