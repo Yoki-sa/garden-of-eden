@@ -46,6 +46,12 @@ local PROJECTS = {
 		gameIds = { 7959906233 },
 		placeIds = { 126642046443487 },
 	},
+	kenan = {
+		path = "kenan/main.lua",
+		game = "Dungeon Quest",
+		gameIds = { 9931749389 },
+		placeIds = { 77649408247578, 85776757589518, 115445507767090 },   -- lobby, dungeon, dungeon (level 100+)
+	},
 }
 
 local function forThisGame()
