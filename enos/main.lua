@@ -1272,6 +1272,7 @@ do
 			end
 			GF.netText = ("%d automatic in the last minute"):format(#recent)
 		end
+		if E.note then E.note("request", name, args, ok and a ~= nil and a ~= false, a, b) end
 		return ok and a, ok and b or a, ok and c or nil
 	end
 	-- the next step of something already started (load the blueprint just bought...): never held back
@@ -2603,6 +2604,7 @@ do
 		if r == nil then send("Release") return "no result, let go" end
 		if type(r) == "table" and r.Landed ~= false then GF.fishStats.caught += 1 end
 		local name = info.Fish and info.Fish.Name or tostring(fight.Id)
+		if E.note then E.note("fish", name, info.Tier, type(r) == "table" and r.Landed ~= false) end
 		task.wait(0.3)
 		E.fishStock()
 		return (type(r) == "table" and r.Landed == false and "it got away: " or "caught ") .. name
@@ -8719,7 +8721,9 @@ do
 		"Static Shock", "Sparkling", "Spider Spires", "Mysterious Collisions", "Rougher Times" }
 	local KILLERS = { Fire = true, Poison = true, Overload = true }
 	local watch = { live = {}, done = 0, lost = 0, by = {}, from = 0, from_ = {} }      -- from_: the same for each dropper
-	local function resetOres() watch.live, watch.done, watch.lost, watch.by, watch.from, watch.mine, watch.from_, watch.due = {}, 0, 0, {}, os.clock(), nil, {}, nil end
+	E.note = E.note or function() end                            -- the data log listens here (see "data log"); everything below only tells it
+	E.oreWatch = watch
+	local function resetOres() if watch.tap then watch.tap.ores, watch.tap.live = {}, 0 end watch.live, watch.done, watch.lost, watch.by, watch.from, watch.mine, watch.from_, watch.due = {}, 0, 0, {}, os.clock(), nil, {}, nil end
 	watch.stat = { packets = 0, spawned = 0, mine = 0, gone = 0, from = {}, samples = {} }
 	-- should the game ever name droppers by something other than their Id: look for what it does use, once
 	local function learnNames()
@@ -8778,6 +8782,16 @@ do
 				stat.mine += 1
 				if watch.alias and watch.alias[tostring(from)] then from = watch.alias[tostring(from)] end
 				watch.live[id] = { from = from, on = {}, at = os.clock() }
+				local tap = watch.tap
+				local kind = tap and tap.kind[tonumber(from) or from]
+				if kind then
+					tap.count[kind] = (tap.count[kind] or 0) + 1
+					if tap.live < 16 and os.clock() >= (tap.next[kind] or 0) and not E.baseBusy then
+						local n = (tap.n[kind] or 0) + 1
+						tap.n[kind], tap.next[kind], tap.live = n, os.clock() + math.min(15 + n * 3, 300), tap.live + 1
+						tap.ores[id] = { from = from, kind = kind, base = tap.base, at = os.clock(), log = {}, fx = {} }
+					end
+				end
 				local rec = watch.rec
 				if rec and rec.n < rec.most and (rec.per[from] or 0) < rec.each then
 					rec.n += 1
@@ -8792,6 +8806,8 @@ do
 			local oid = u32()
 			local ore = watch.live[oid]
 			local seen = watch.rec and watch.rec.ores[oid]
+			local tap = watch.tap
+			local also = tap and tap.ores[oid]
 			local f = u8()
 			if bit32.btest(f, 1) then
 				local m, x = buffer.readf64(b, at), nil
@@ -8799,7 +8815,12 @@ do
 				x = buffer.readi32(b, at)
 				if x == -2147483648 then x = buffer.readf64(b, at + 4) at += 12 else at += 4 end
 				if seen and m > 0 and #seen.log < 400 then seen.log[#seen.log + 1] = { math.floor((os.clock() - seen.at) * 100 + 0.5) / 100, math.floor((math.log10(m) + x) * 1e4 + 0.5) / 1e4 } end
+				if also and m > 0 and #also.log < 400 then also.log[#also.log + 1] = { math.floor((os.clock() - also.at) * 100 + 0.5) / 100, math.floor((math.log10(m) + x) * 1e4 + 0.5) / 1e4 } end
 				if sim then at += 2 end
+			end
+			if also and bit32.btest(f, 2) then
+				also.sold = math.floor((os.clock() - also.at) * 100 + 0.5) / 100
+				tap.ores[oid], tap.live, tap.done[#tap.done + 1] = nil, tap.live - 1, also
 			end
 			if bit32.btest(f, 2) then at += 4; if ore then watch.live[oid] = nil if not E.baseBusy then finished(ore, false) end end if seen then seen.sold = math.floor((os.clock() - seen.at) * 100 + 0.5) / 100 seen.gone = seen.sold watch.rec.ores[oid] = nil watch.rec.done += 1 end end
 			if bit32.btest(f, 4) then at += 8 end
@@ -8816,6 +8837,7 @@ do
 					local k = u8()
 					local name = FX_NAMES[bit32.band(k, 127)]
 					if seen and #seen.fx < 60 then seen.fx[#seen.fx + 1] = { math.floor((os.clock() - seen.at) * 100 + 0.5) / 100, name or k, bit32.btest(k, 128) and 1 or 0 } end
+					if also and #also.fx < 60 then also.fx[#also.fx + 1] = { math.floor((os.clock() - also.at) * 100 + 0.5) / 100, name or k, bit32.btest(k, 128) and 1 or 0 } end
 					if ore and name and KILLERS[name] then
 						if bit32.btest(k, 128) then ore.on[name] = { at = os.clock() } elseif ore.on[name] then ore.on[name].off = os.clock() end
 					end
@@ -8839,6 +8861,13 @@ do
 				local due = watch.due and watch.due[tostring(ore.from)]
 				ore.early = due and os.clock() - ore.at < due * 0.9 - 1
 				if due then gone[#gone + 1] = ore end                 -- without a time to go by it says nothing
+				local tap = watch.tap
+				local also = tap and tap.ores[id]
+				if also then
+					also.gone, also.due, also.early = math.floor((os.clock() - also.at) * 100 + 0.5) / 100, due, ore.early or nil
+					tap.ores[id], tap.live = nil, tap.live - 1
+					if not (E.baseBusy or E.reining) then tap.done[#tap.done + 1] = also end
+				end
 			end
 		end
 		-- Ores that all go at once, or while the base is being changed, weren't destroyed by anything on it: the base was cleared.
@@ -9265,6 +9294,7 @@ do
 			return nil, P.why
 		end
 		design = { P = P, X = X, now = now.income, at = os.clock(), life = E.life() }
+		E.note("idea", X.purse and "overlord run" or "builder", P.list, P.result.income, P, X)
 		local more = now.income > -math.huge and P.result.income - now.income or math.huge
 		GF.gainText = perSecond(P.result.income) .. (more == math.huge and "" or more > 0.0043 and ("  ·  %sx more"):format(E.short({ Mantissa = 1, Exponent = more })) or "  ·  no better than now")
 		GF.designText = describe(P, X)
@@ -9279,6 +9309,7 @@ do
 		local ok, err = pcall(atSpeed, speed or FAST, D.P.polish)
 		if not ok and err ~= "a new life began" then elog("builder: packing: " .. tostring(err)) end
 		if design == D then GF.designText = describe(D.P, D.X) end
+		if ok and not D.told then D.told = true E.note("idea", "builder, packed", D.P.list, D.P.result.income, D.P, D.X) end
 	end
 
 	-- Are the sums right? Some of your real ores are watched from dropper to furnace, with every change of their value, and
@@ -9897,6 +9928,7 @@ do
 			GF.tuneText = "the game refused: " .. text
 			return
 		end
+		E.note("idea", "small change", list, start.after, nil, X, text)
 		tuned = { at = os.clock(), before = before, keys = keys, text = text, share = share, rate = rate }
 		GF.tuneText = ("%s  ·  %sx"):format(text, E.short({ Mantissa = 1, Exponent = start.after - (start.income > -math.huge and start.income or start.after) }))
 		tuneAt = os.clock() + 25
@@ -9916,6 +9948,7 @@ do
 	E.expect = function()
 		local n = #E.baseItemIds()
 		if n == 0 or ward.sum and watch.due and ward.count == n then return end
+		local given = {}
 		local ok, J, due = pcall(atSpeed, SLOW, function()
 			local X = E.builderInput()
 			X.goal = nil
@@ -9923,10 +9956,13 @@ do
 			local J, recs = E.planner(setmetatable({ judgeOnly = true, safe = 1, again = false }, { __index = X })).judge(now)
 			local due = {}
 			for _, r in ipairs(recs) do if r.v then local k = tostring(now[r.i].uid) due[k] = math.min(due[k] or math.huge, r.t) end end
+			given.X, given.now = X, now
 			return J, due
 		end)
 		if not ok or E.baseBusy or #E.baseItemIds() ~= n then return end
 		ward.sum, ward.trip, ward.count, watch.due = J.income, J.time or 0, n, due
+		E.standing = { given.X, given.now, J }
+		E.note("base", given.X, given.now, J)
 	end
 	E.builderStep = function(now)
 		if not E.baseBusy and main() and E.base() then E.expect() end
@@ -9946,6 +9982,7 @@ do
 			if r >= w.plan - 0.5 or r >= w.before - 0.046 then
 				watching, retry.fails = nil, 0
 				GF.builderText = ("working: %s, it was %s"):format(perSecond(r), perSecond(w.before))
+				E.note("verdict", "kept", r, w.plan, w.before)
 				return
 			end
 			if not w.second then w.second, w.from = true, now + math.max(w.trip, 20) return end       -- one slow stretch proves nothing
@@ -9953,6 +9990,7 @@ do
 			retry.fails += 1
 			retry.at = now + math.min(120 * 2 ^ (retry.fails - 1), 1800)
 			elog(("builder: earns 10^%.2f instead of 10^%.2f, the old base 10^%.2f"):format(r, w.plan, w.before))
+			E.note("verdict", "undone", r, w.plan, w.before)
 			E.putBack(("it earned less than planned, so the base you had is back. Another design in %s"):format(E.duration(retry.at - now)), w.list)
 			seen = nil
 			return
@@ -10184,7 +10222,7 @@ do
 		if not r then return nil end
 		return r >= ward.sum - 0.4
 	end
-	E.nowStanding = function(list) ward.sum, ward.trip = nil, nil ward.standing, ward.since, ward.tries, ward.looked = list, nil, 0, os.clock() end
+	E.nowStanding = function(list) E.standing = nil ward.sum, ward.trip = nil, nil ward.standing, ward.since, ward.tries, ward.looked = list, nil, 0, os.clock() end
 	local climbStep
 	E.runStep = function(now)
 		local active = E.inRun()
@@ -10573,6 +10611,7 @@ do
 			for _, u in ipairs(D[name]) do table.insert(start[name], { u.id, u.row or 1 }) end
 		end
 		local eta = R.eta or R.time
+		E.note("idea", nextLife and "farming, next life" or "farming, this life", P.list, R.income, P, X)
 		if nextLife and X.budget > -math.huge and #pocket(P.list, true) < #P.list then first += 1.2 eta += 1.2 end      -- what has to be earned first comes a moment later
 		return { seed = X.budget, start = start, list = P.list, income = R.income, time = first, eta = eta, score = P.result.score, price = X.goal and X.goal.need or 0, limit = E.oreLimit(), text = describe(P, X), n = #P.list }
 	end
@@ -10701,6 +10740,7 @@ do
 		table.sort(arr, function(a, b) return a.at < b.at end)
 		local cost = bill(P.list, kept)
 		if not cost or cost > math.max(o.budget, -300) + 0.01 and cost > -math.huge then return nil, "it costs more than that" end
+		E.note("idea", "farming route, " .. o.way, P.list, J.income, P, X)
 		return { list = P.list, arr = arr, flow = math.min(1, 1 / math.max(sum, 1e-300)), full = X.limit / math.max(rate, 1e-9), income = J.income, trip = J.time or 0, time = arr[1] and arr[1].at or 0, cost = cost,
 			budget = o.budget, way = o.way, n = #P.list, laps = P.design.laps, text = describe(P, X) }
 	end
@@ -11459,6 +11499,706 @@ do
 			if ok and done then return end
 			if not ok then elog("new in the game: " .. tostring(done)) end
 		end
+	end)
+end
+
+------------------------------------------------------------------------------------------------ data log
+-- Writes down everything Enos gets to see while you play, in GardenOfEden/enos/data, for later use:
+--   ores/<tier>/<dropper>.json             one file per kind of ore: value, size, speed, effects, and what real ones did
+--   ores/<tier>/<dropper> journeys.jsonl   real ores followed from dropper to furnace, one per line
+--   components/<type>/<tier>/<item>.json   one file per item: multipliers, limits, effects, prices, and what it really gave
+--   effects/<effect>.json                  what each effect does, which items have it, and how it went on real ores
+--   designs/ideas, designs/bases           every design worked out; every base that stood, what it should earn and what it did
+--   lives, income, activity, changes       one file a day; game/: the game's own tables; you/items.json: what you own
+-- It only listens: nothing here sends a request or touches the game. The builder tells it (E.note) what it had worked out
+-- anyway, real ores come from the messages the builder reads anyway, and the writing is done on a thread of its own: a
+-- thousandth of a second per frame at most, one file at a time, and nothing while a base is being placed.
+do
+	GS.dataLog = true
+	local DIR = CACHE .. "/enos/data"
+	local MOST = 500e6                                           -- bytes of history; after that only the item files go on
+	local alive, ready = true, false
+	local index = { v = 1, files = {}, bytes = 0 }               -- what's in each file (a hash), so that only what changed is written
+	local jobs, first, tail, dropped = {}, 1, 0, 0               -- things to do, in order: jobs[first] .. jobs[tail]
+	local lines, order = {}, {}                                  -- history waiting to be written, by file
+	local count = { items = 0, total = 0, ores = 0, ideas = 0, bases = 0, lives = 0 }
+	local last, slice, lastErr = os.clock(), 0.001, nil
+
+	local function busy() return E.baseBusy or E.reining or not GS.dataLog end
+	local function rest()                                         -- the next frame; less of it when frames are slow
+		local dt = task.wait()
+		if slice < 1 then slice = type(dt) == "number" and dt > 1 / 40 and 0.0005 or 0.001 end
+		while alive and busy() do task.wait(0.25) end
+		last = os.clock()
+	end
+	local function breathe() if os.clock() - last > slice then rest() end end
+	local function job(f)
+		if tail - first > 600 then dropped += 1 return end
+		tail += 1
+		jobs[tail] = f
+	end
+	local function complain(what, err)
+		err = what .. ": " .. tostring(err)
+		if lastErr ~= err then lastErr = err elog("data log: " .. err) end
+	end
+	local function now() return os.date("!%Y-%m-%dT%H:%M:%SZ") end
+	local function day() return os.date("%Y-%m-%d") end
+	local function round(x, n) local k = 10 ^ (n or 4) return math.floor(x * k + 0.5) / k end
+
+	-- files ---------------------------------------------------------------------------------------------------------
+	local made = {}
+	local function folder(path)
+		if made[path] or not (isfolder and makefolder) then return end
+		local up = string.match(path, "^(.*)/[^/]+$")
+		if up then folder(up) end
+		if not isfolder(path) then makefolder(path) end
+		made[path] = true
+	end
+	local function clean(s)                                       -- fit for a file name
+		s = string.gsub(string.gsub(tostring(s), "<[^>]->", ""), '[%c<>:"/\\|%?%*]', "")
+		s = string.gsub(string.gsub(s, "^%s+", ""), "[%s%.]+$", "")
+		return s == "" and "unnamed" or string.sub(s, 1, 80)
+	end
+	local function put(path, txt)
+		path = DIR .. "/" .. path
+		folder(string.match(path, "^(.*)/"))
+		writefile(path, txt)
+		if slice < 1 then rest() end
+	end
+	-- readable JSON with the keys in order: the same data always gives the same text
+	local ESC = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+	local function quote(s) return '"' .. string.gsub(s, '[%c"\\]', function(c) return ESC[c] or ("\\u%04x"):format(string.byte(c)) end) .. '"' end
+	local function show(v, pad)
+		local t = type(v)
+		if t == "number" then
+			if v ~= v then return '"nan"' elseif v == math.huge then return '"infinite"' elseif v == -math.huge then return '"-infinite"' end
+			return v % 1 == 0 and math.abs(v) < 1e15 and ("%d"):format(v) or ("%.7g"):format(v)
+		elseif t == "boolean" then return tostring(v)
+		elseif t ~= "table" then return quote(tostring(v)) end
+		if next(v) == nil then return "{}" end
+		local list, deep, out, size = #v > 0, pad .. "\t", {}, 0
+		if list then for i = 1, #v do out[i] = show(v[i], deep) size += #out[i] end
+		else
+			local keys = {}
+			for k in pairs(v) do keys[#keys + 1] = tostring(k) end
+			table.sort(keys)
+			for i, k in ipairs(keys) do
+				local x = v[k]
+				if x == nil then x = v[tonumber(k)] end
+				out[i] = quote(k) .. ": " .. show(x, deep)
+				size += #out[i]
+			end
+		end
+		local a, b = list and "[" or "{", list and "]" or "}"
+		local flat = size < 110
+		if flat then for _, x in ipairs(out) do if string.find(x, "\n", 1, true) then flat = false break end end end
+		if flat then return a .. " " .. table.concat(out, ", ") .. " " .. b end
+		return a .. "\n" .. deep .. table.concat(out, ",\n" .. deep) .. "\n" .. pad .. b
+	end
+	local function hash(s)
+		local h = 5381
+		for i = 1, #s - 3, 4 do h = (h * 33 + (string.unpack("<I4", s, i))) % 4294967296 end
+		for i = #s - #s % 4 + 1, #s do h = (h * 33 + string.byte(s, i)) % 4294967296 end
+		return ("%08x%x"):format(h, #s)
+	end
+	-- history: one line each, kept for a few seconds and then added to the file in one go
+	local function line(path, t)
+		if index.bytes > MOST then return end
+		local ok, txt = pcall(function() return HttpService:JSONEncode(t) end)
+		if not ok then complain("a line", txt) return end
+		if not lines[path] then lines[path] = {} order[#order + 1] = path end
+		table.insert(lines[path], txt)
+	end
+	local function flush(path)
+		local l = lines[path]
+		if not l then return end
+		lines[path] = nil
+		local full, txt = DIR .. "/" .. path, table.concat(l, "\n") .. "\n"
+		folder(string.match(full, "^(.*)/"))
+		index.bytes += #txt
+		if not isfile(full) then writefile(full, txt)
+		elseif appendfile then appendfile(full, txt)
+		else writefile(full, readfile(full) .. txt) end
+	end
+
+	-- the game's values as plain data ---------------------------------------------------------------------------------
+	local function big(l)                                        -- log10 -> readable, and exact enough to count with
+		if not l then return nil end
+		if l == -math.huge then return 0 end
+		if l < 9 and l > -4 then return round(10 ^ l, 5) end
+		return { text = E.short({ Mantissa = 10 ^ (l % 1), Exponent = math.floor(l) }), log10 = round(l, 5) }
+	end
+	local function tidy(v, depth, seen, left)
+		breathe()
+		local t = typeof(v)
+		if t == "number" or t == "boolean" or t == "string" then return v end
+		if t == "Vector3" then return { round(v.X), round(v.Y), round(v.Z) } end
+		if t == "EnumItem" then return v.Name end
+		if t == "Color3" then return "#" .. v:ToHex() end
+		if t ~= "table" or depth > 9 or seen[v] or left.n <= 0 then return nil end
+		left.n -= 1
+		if type(rawget(v, "Mantissa")) == "number" and type(rawget(v, "Exponent")) == "number" then return big(E.lg(v)) end
+		seen[v] = true
+		local out, n, total = {}, #v, 0
+		for _ in pairs(v) do total += 1 end
+		for k, x in pairs(v) do
+			local y = tidy(x, depth + 1, seen, left)
+			if total == n then if y == nil then y = "?" end out[k] = y      -- no holes in a list
+			elseif type(k) == "string" or type(k) == "number" then out[tostring(k)] = y end
+		end
+		seen[v] = nil
+		return out
+	end
+	local function plain(v) return tidy(v, 0, {}, { n = 30000 }) end
+	local function bare(s) return type(s) == "string" and (string.gsub(string.gsub(s, "<[^>]->", ""), "%s+", " ")) or nil end
+
+	-- one file per item -----------------------------------------------------------------------------------------------
+	local docs, dirty = {}, {}                                   -- id -> { path, facts, sum, seen }
+	local fxSeen, fxDirty = {}, {}                               -- effect -> what it did on real ores
+	local FOLDERS = { Upgrader = "Upgraders", Dropper = "Droppers", Processor = "Furnaces", Conveyor = "Conveyors", Decoration = "Decorations" }
+	local function tierOf(it) local t = E.Tiers and E.Tiers[it.Tier] return type(t) == "table" and t.Name ~= nil and tostring(t.Name) or "Tier " .. tostring(it.Tier) end
+	local function pathOf(id, it)
+		local name = ("%s (%s)"):format(clean(it.Name or id), clean(id))
+		if it.Type == "Dropper" then return ("ores/%s/%s"):format(clean(tierOf(it)), name) end
+		local kind = tostring(it.Type or "Other")
+		return ("components/%s/%s/%s"):format(FOLDERS[kind] or clean(kind), clean(tierOf(it)), name)
+	end
+	local function readBack(path)
+		local full = DIR .. "/" .. path
+		if not isfile(full) then return nil end
+		local ok, t = pcall(function() return HttpService:JSONDecode(readfile(full)) end)
+		return ok and type(t) == "table" and t or nil
+	end
+	local function facts(id, it, X, F)
+		local shiny = X.shiny(id)
+		local d = { id = id, name = it.Name, type = it.Type, tier = tierOf(it), about = bare(it.Description), shinyMultiplier = shiny ~= 1 and shiny or nil,
+			keptWhenReincarnating = it.ReincarnationProof == true or not X.shop(it), keptWhenAscending = it.AscensionProof, world = plain(it.World), event = plain(it.Event) }
+		if it.Cost ~= nil then d.price = big(E.lg(it.Cost)) end
+		local value = E.lg(it.Value)
+		if value and value > -math.huge then value += math.log10(shiny) end
+		if it.Type == "Dropper" then
+			local each, every = tonumber(it.DropCount) or 1, math.max(tonumber(it.Delay) or 1, 0.05)
+			d.ore = { value = big(value), size = X.oreSize(id), material = plain(it.Material), perDrop = each, secondsBetween = every,
+				perSecond = round(each / every), valuePerSecond = big(value and value + math.log10(each / every)) }
+		elseif it.Type == "Processor" then d.sellsAt = { multiplier = big(value) } end
+		local okR, rules = pcall(F.rules, id)
+		for zone, q in pairs(okR and rules or {}) do
+			d.upgrades = d.upgrades or {}
+			d.upgrades["part " .. zone] = { does = q.times and "multiplies" or "adds", by = big(q.v), timesPerOre = q.limit, countsTogetherWith = q.tag,
+				worksFromOreValue = q.cash and q.low and q.low > -math.huge and big(q.low) or nil, worksUpToOreValue = q.cash and big(q.high) or nil }
+		end
+		for z = 0, 8 do
+			local tags = it[z == 0 and "SpecialTags" or "SpecialTags" .. z]
+			for k, v in pairs(type(tags) == "table" and tags or {}) do
+				local name = string.gsub(tostring(k), "<%d+>$", "")
+				local args = type(v) == "table" and v or { v }
+				local new = E.readEffects and E.readEffects[name]
+				local ok, says = pcall(E.describeEffect, name, args)
+				d.effects = d.effects or {}
+				table.insert(d.effects, { name = name, part = z > 0 and z or nil, values = plain(args), says = ok and bare(says) or nil, key = tostring(k),
+					usedAs = new and (new.as or "left out: " .. tostring(new.why)) or nil })
+			end
+		end
+		if d.effects then table.sort(d.effects, function(a, b) if a.key ~= b.key then return a.key < b.key end return (a.part or 0) < (b.part or 0) end) end
+		local r = E.Recipes and (E.Recipes[id] or E.Recipes[tonumber(id)])
+		if type(r) == "table" and type(r.Recipe) == "table" then
+			d.madeFrom = {}
+			for _, need in ipairs(r.Recipe) do d.madeFrom[#d.madeFrom + 1] = { item = E.nameOf(tostring(need[1])), id = tostring(need[1]), amount = tonumber(need[2]) or 1 } end
+		end
+		d.raw = {}                                                 -- every field the game has for it, also the ones nobody knows yet
+		for k, v in pairs(it) do if type(k) == "string" and k ~= "Creators" then d.raw[k] = plain(v) end end
+		return d
+	end
+	local function seenOf(id)                                      -- what real ores showed about an item; goes on from the file
+		local D = docs[id]
+		if not D then return nil end
+		if not D.seen then
+			local old = readBack(D.path .. ".json")
+			D.seen = old and type(old.seen) == "table" and old.seen or {}
+		end
+		return D.seen
+	end
+	local function writeItem(id)
+		local D = docs[id]
+		local seen = seenOf(id)
+		D.facts.seen = next(seen) and seen or nil
+		local txt = show(D.facts, "")
+		D.facts.seen = nil
+		put(D.path .. ".json", txt)
+		index.files[D.path] = D.sum
+	end
+	local function changes(id, D)                                 -- the game changed an item: what was it before?
+		local old = readBack(D.path .. ".json")
+		if not (old and type(old.raw) == "table") then return end
+		local raw = HttpService:JSONDecode(show(D.facts.raw, ""))     -- as it reads back
+		local keys, what = {}, {}
+		for k in pairs(old.raw) do keys[k] = true end
+		for k in pairs(raw) do keys[k] = true end
+		for k in pairs(keys) do
+			if show(old.raw[k], "") ~= show(raw[k], "") then what[#what + 1] = { field = k, was = old.raw[k], now = raw[k] } end
+		end
+		if #what > 0 then line("changes/" .. day() .. ".jsonl", { t = now(), version = game.PlaceVersion, id = id, name = D.facts.name, changed = what }) end
+	end
+	local function survey(X)
+		local F = E.effects(X)
+		local map, ids, effects = X.map, {}, {}
+		for id in pairs(map) do ids[#ids + 1] = id end
+		table.sort(ids, function(a, b) return (tonumber(a) or 0) < (tonumber(b) or 0) end)
+		count.total = #ids
+		for i, id in ipairs(ids) do
+			local ok, err = pcall(function()
+				local it = map[id]
+				local D = { path = pathOf(id, it), facts = facts(id, it, X, F) }
+				breathe()
+				D.sum = hash(show(D.facts, ""))
+				docs[id] = D
+				for _, e in ipairs(D.facts.effects or {}) do
+					local x = effects[e.name] or { name = e.name, items = {} }
+					effects[e.name] = x
+					x.rule = e.usedAs and "read from the game's description: " .. e.usedAs or "has its own rule in Enos"
+					table.insert(x.items, { item = it.Name, id = id, type = it.Type, part = e.part, values = e.values, says = e.says })
+				end
+				breathe()
+				if index.files[D.path] ~= D.sum or not isfile(DIR .. "/" .. D.path .. ".json") then
+					changes(id, D)
+					breathe()
+					writeItem(id)
+					task.wait(0.04)
+					last = os.clock()
+				end
+			end)
+			if not ok then complain("item " .. tostring(id), err) end
+			count.items = i
+			if not alive then return end
+		end
+		for name, x in pairs(effects) do
+			local D = { path = "effects/" .. clean(name), facts = x }
+			D.sum = hash(show(x, ""))
+			docs["fx:" .. name] = D
+			breathe()
+			if index.files[D.path] ~= D.sum or not isfile(DIR .. "/" .. D.path .. ".json") then writeItem("fx:" .. name) task.wait(0.04) last = os.clock() end
+			if not alive then return end
+		end
+	end
+	local function keep(path, t)                                  -- a table as it is now, written when it's different
+		local txt = show(t, "")
+		local sum = hash(txt)
+		if txt == "{}" or index.files[path] == sum then return end
+		put(path .. ".json", txt)
+		index.files[path] = sum
+	end
+	local function tables()                                       -- the game's own
+		for name, t in pairs({ tiers = E.Tiers, currencies = E.Currencies, recipes = E.Recipes, upgrades = E.Upgrades, boxes = E.Boxes, milestones = E.Milestones }) do
+			if type(t) == "table" then
+				local out = plain(t) or {}
+				-- some only hand their table out: GetBoxMap, GetTypeMap...
+				for k, f in pairs(t) do
+					if type(f) == "function" and type(k) == "string" and string.find(k, "^Get%a+Map$") then
+						local ok, got = pcall(f)
+						if ok and type(got) == "table" then out[string.sub(k, 4)] = plain(got) end
+					end
+				end
+				keep("game/" .. name, out)
+			end
+		end
+	end
+	local function belongings()
+		local own = {}
+		for id, c in pairs(E.group("Items")) do
+			breathe()
+			local n = math.floor(E.count(c) + 0.5)
+			if n > 0 then own[("%s (%s)"):format(E.nameOf(id), tostring(id))] = n end
+		end
+		keep("you/items", own)
+	end
+
+	-- bases and designs -------------------------------------------------------------------------------------------------
+	local function flat(list)                                      -- a copy, as the builder goes on changing its own
+		local out = {}
+		for i, e in ipairs(list) do out[i] = { e.id, e.x, e.z, e.r, e.state ~= nil and tostring(e.state) or nil } end
+		return out
+	end
+	local function nameOf(items)                                   -- the same layout always has the same name
+		local a, b = 0, 0
+		for _, e in ipairs(items) do
+			local k = (((tonumber(e[1]) or #tostring(e[1])) * 31 + e[2] * 2 + 1000) * 2003 + e[3] * 2 + 1000) * 4 + e[4]
+			a = (a + k * 16777619 % 4294967296) % 4294967296
+			b = (b + (k % 65521) * (k % 65519)) % 4294967296
+		end
+		return ("%08x%08x"):format(a, b)
+	end
+	local function contents(items)
+		local n, out = {}, {}
+		for _, e in ipairs(items) do n[e[1]] = (n[e[1]] or 0) + 1 end
+		for id, c in pairs(n) do out[E.nameOf(id)] = c end
+		return out
+	end
+	local function lg(l) return type(l) == "number" and l > -math.huge and l < math.huge and round(l) or nil end
+	local known, knownN = {}, 0                                    -- layout -> how it was thought of
+	local base                                                     -- the base that stands now
+	local tap = { ores = {}, live = 0, kind = {}, next = {}, n = {}, count = {}, done = {}, base = nil }      -- filled by the builder's reading of the ore messages
+	local function closeBase(why)
+		local b = base
+		base = nil
+		if not b or os.clock() - b.at < 3 then return end
+		count.bases += 1
+		local stood = round(os.clock() - b.at, 1)
+		job(function()
+			line("designs/bases/" .. day() .. ".jsonl", { t = now(), base = b.id, from = b.began, stood = stood, ended = why, by = known[b.id] or (b.ours and "Enos" or "you, or a blueprint"), life = b.life, ascension = b.asc, oreLimit = b.limit,
+				shouldEarn = lg(b.should), earned = lg(b.best), earnedLast = lg(b.last), lost = b.lost, lostTo = b.lostTo, tripSeconds = lg(b.trip), oresAtOnce = lg(b.ores), contents = contents(b.items), items = b.items })
+		end)
+	end
+	local said = {}
+	said.base = function(X, list, J)                              -- what stands now, and what the sums make of it
+		local items = flat(list)
+		local id = nameOf(items)
+		tap.kind, tap.base = {}, { X = X, list = list, stories = {}, n = 0 }
+		for _, e in ipairs(list) do
+			local it = X.map[e.id]
+			if it and it.Type == "Dropper" and tonumber(e.uid) then tap.kind[tonumber(e.uid)] = e.id end
+		end
+		if base and base.id == id and base.life == E.life() then base.should = J.income return end
+		closeBase("changed")
+		base = { id = id, items = items, at = os.clock(), began = now(), life = E.life(), asc = E.ascension(), limit = E.oreLimit(), should = J.income, trip = J.time, ores = J.ores, ours = GS.baseIsOurs }
+	end
+	said.idea = function(how, list, income, P, X, text)           -- a design
+		if tail - first > 300 then dropped += 1 return end
+		local items, D, R = flat(list), P and P.design, P and P.result
+		local t = { t = now(), how = how, what = text, life = E.life(), ascension = E.ascension(), money = lg(E.lg(E.money())), oreLimit = E.oreLimit(), earns = lg(income), items = items }
+		if R then t.tripSeconds, t.oresAtOnce, t.sellsFor, t.space, t.secondsToPrice = lg(R.time), lg(R.ores), lg(R.high), lg(R.share), lg(R.eta) end
+		if P then t.costs, t.furnace = lg(P.cost), P.furnace end
+		if X then t.budget = lg(X.budget) end
+		if D then
+			t.laps = D.laps
+			for _, k in ipairs({ "cash", "loop", "once", "dups" }) do
+				local l = {}
+				for _, u in ipairs(D[k] or {}) do l[#l + 1] = { u.id, u.row or 1 } end
+				if #l > 0 then t[k] = l end
+			end
+		end
+		if how == "builder" and P and P.left then t.leftOut = {} for i, l in ipairs(P.left) do t.leftOut[i] = { l.id, tostring(l.why) } end end
+		job(function()
+			t.base, t.contents = nameOf(items), contents(items)
+			if not known[t.base] then
+				knownN += 1
+				if knownN > 5000 then known, knownN = {}, 1 end
+				known[t.base] = how
+			end
+			t.furnace = t.furnace and E.nameOf(t.furnace)
+			for _, l in ipairs(t.leftOut or {}) do l[1] = E.nameOf(l[1]) end
+			count.ideas += 1
+			line("designs/ideas/" .. day() .. ".jsonl", t)
+		end)
+	end
+	said.verdict = function(what, earns, should, before)
+		local t = { t = now(), base = base and base.id, verdict = what, earned = lg(earns), shouldEarn = lg(should), before = lg(before) }
+		job(function() line("designs/verdicts/" .. day() .. ".jsonl", t) end)
+	end
+	-- what was asked of the game and what came back: crafts, boxes, rerolls, upgrades... (odds can be counted from these)
+	local QUIET = { PlaceItem = true, SellItem = true, ClientSettings = true, GetStatValue = true, GetChallengeBoard = true, WinterFish = true }
+	said.request = function(what, args, worked, a, b)
+		if QUIET[what] then return end
+		local t = { t = now(), life = E.life(), what = what, worked = worked }
+		job(function()
+			t.with = plain({ table.unpack(args, 1, args.n) })
+			local res = worked and (type(a) == "table" or b ~= nil) and plain({ a, b }) or nil
+			if res and #show(res, "") < 6000 then t.got = res end
+			line("activity/" .. day() .. ".jsonl", t)
+		end)
+	end
+	said.fish = function(fish, tier, landed)
+		local t = { t = now(), what = "fish", fish = fish, tier = tier, landed = landed }
+		job(function() line("activity/" .. day() .. ".jsonl", t) end)
+	end
+	E.note = function(what, ...)
+		if not alive or not GS.dataLog or not said[what] then return end
+		local ok, err = pcall(said[what], ...)
+		if not ok then complain(what, err) end
+	end
+
+	-- real ores ------------------------------------------------------------------------------------------------------------
+	local function tally(s, key, x)                                -- least, most, average, last
+		local q = type(s[key]) == "table" and s[key] or { n = 0, average = 0, least = x, most = x }
+		q.n += 1
+		q.average = round(q.average + (x - q.average) / q.n, 5)
+		q.least, q.most, q.last = math.min(q.least, x), math.max(q.most, x), x
+		s[key] = q
+	end
+	local function measured(id, l, expected)                        -- a real ore's value went x 10^l in this item
+		local s = seenOf(id)
+		if not s then return end
+		local x = round(10 ^ l, 4)
+		s.passes = (s.passes or 0) + 1
+		tally(s, "multiplied", x)
+		s.expected = round(10 ^ expected, 4)
+		if math.abs(l - expected) > 0.02 then s.notAsExpected = (s.notAsExpected or 0) + 1 end
+		-- for chances: how often each multiplier came
+		s.times = type(s.times) == "table" and s.times or {}
+		local key, n = "x" .. ("%.3g"):format(x), 0
+		for _ in pairs(s.times) do n += 1 end
+		if s.times[key] or n < 25 then s.times[key] = (s.times[key] or 0) + 1 end
+		s.lastSeen = day()
+		dirty[id] = true
+	end
+	-- Which item did what: the jumps in a real ore's value over time, laid beside the items the sums say it meets on this base and
+	-- when. Both are lined up as a whole (time and size of each jump; boosts for the whole base come in between and stay over). A
+	-- jump only counts for an item when no other item could have had a part in it.
+	local function learn(o)
+		local B = o.base
+		if not B or #o.log == 0 then return nil end
+		local key = tostring(o.from)
+		local s = B.stories[key]
+		if s == nil then
+			if B.n >= 12 then return nil end
+			B.n += 1
+			B.P = B.P or E.planner(setmetatable({ judgeOnly = true, safe = 1, again = false, breathe = breathe }, { __index = B.X }))
+			if slice < 1 then rest() end
+			s = B.P.story(B.list, o.from) or false
+			if s then
+				local ev, v = {}, s.v
+				for _, e in ipairs(s.events) do if e[3] == 1 and math.abs(e[4] - v) > 1e-4 then ev[#ev + 1] = { e[2], e[4] - v, e[1] } v = e[4] end end
+				if s.sold and s.pay and s.last and math.abs(s.pay - s.last) > 1e-4 then ev[#ev + 1] = { s.sold, s.pay - s.last, s.t } end
+				s.ev = ev
+			end
+			B.stories[key] = s
+			if slice < 1 then rest() end
+		end
+		if not s or #s.ev == 0 then return nil end
+		local ev, jumps, prev = s.ev, {}, s.v
+		for _, e in ipairs(o.log) do
+			if math.abs(e[2] - prev) > 1e-4 then jumps[#jumps + 1] = { e[1], e[2] - prev } end
+			prev = e[2]
+		end
+		-- the cheapest way to pair them up, in order; either side may have some left over
+		local cost, way = { [0] = {} }, {}
+		for j = 0, #jumps do cost[0][j] = j == 0 and 0 or cost[0][j - 1] + 0.1 + math.min(math.abs(jumps[j][2]), 1) * 0.6 end
+		for i = 1, #ev do
+			local row, up, w, e, t = {}, cost[i - 1], {}, ev[i][2], ev[i][3]
+			cost[i], way[i] = row, w
+			row[0], w[0] = up[0] + 0.35, 1
+			for j = 1, #jumps do
+				local d, gap = jumps[j][2], math.abs(jumps[j][1] - t)
+				local best, how = up[j] + 0.35, 1
+				local over = row[j - 1] + 0.1 + math.min(math.abs(d), 1) * 0.6
+				if over < best then best, how = over, 2 end
+				if gap < 0.8 then
+					local both = up[j - 1] + math.min(math.abs(d - e), 1.5) + gap
+					if both < best then best, how = both, 3 end
+				end
+				row[j], w[j] = best, how
+			end
+		end
+		local pair, n, i, j = {}, 0, #ev, #jumps
+		while i > 0 do
+			local how = way[i][j]
+			if how == 3 then pair[i] = j n += 1 i -= 1 j -= 1 elseif how == 2 then j -= 1 else i -= 1 end
+		end
+		if n < 3 or n < #ev * 0.6 then return nil end                   -- another way round, a copy, or a base changed meanwhile: says nothing
+		local steps = {}
+		for k, e in ipairs(ev) do
+			local at = pair[k]
+			if at then
+				local d = jumps[at][2]
+				local function apart(m) return ev[m] == nil or pair[m] ~= nil or math.abs(ev[m][3] - e[3]) > 0.6 end
+				if math.abs(d - e[2]) < 0.02 or apart(k - 1) and apart(k + 1) then steps[#steps + 1] = { jumps[at][1], e[1], d, e[2] } end
+			end
+		end
+		for _, e in ipairs(steps) do measured(e[2], e[3], e[4]) end
+		return steps
+	end
+	local function journey(o)
+		local D = docs[o.kind]
+		if not D then return end
+		count.ores += 1
+		local s = seenOf(o.kind)
+		s.followed = (s.followed or 0) + 1
+		local took = o.sold or o.gone
+		local fate = o.sold and "sold" or o.early and "gone too soon, destroyed or cleared away" or o.due and "gone when it was due, so sold" or "gone"
+		s.ended = type(s.ended) == "table" and s.ended or {}
+		s.ended[fate] = (s.ended[fate] or 0) + 1
+		tally(s, "seconds", took)
+		local top = -math.huge
+		for _, e in ipairs(o.log) do top = math.max(top, e[2]) end
+		if top > -math.huge then
+			tally(s, "highestValueLog10", top)
+			s.highestValue = big(s.highestValueLog10.most)
+		end
+		-- effects on it: when each began and ended
+		local open = {}
+		for _, e in ipairs(o.fx) do
+			local n = tostring(e[2])
+			if e[3] == 1 then
+				open[n] = open[n] or e[1]
+				s.effects = type(s.effects) == "table" and s.effects or {}
+				s.effects[n] = (s.effects[n] or 0) + 1
+			elseif open[n] then
+				local f = fxSeen[n] or {} fxSeen[n] = f
+				tally(f, "seconds", round(e[1] - open[n], 2))
+				f.takenOff = (f.takenOff or 0) + 1
+				open[n], fxDirty[n] = nil, true
+			end
+		end
+		for n, at in pairs(open) do
+			local f = fxSeen[n] or {} fxSeen[n] = f
+			tally(f, "seconds", round(took - at, 2))
+			local k = o.early and "oreGoneTooSoon" or "oreReachedTheEnd"
+			f[k] = (f[k] or 0) + 1
+			fxDirty[n] = true
+		end
+		s.lastSeen = day()
+		dirty[o.kind] = true
+		local ok, steps = pcall(learn, o)
+		if not ok then complain("matching an ore", steps) steps = nil end
+		local named = {}
+		for i, e in ipairs(steps or {}) do named[i] = { e[1], E.nameOf(e[2]), round(10 ^ e[3], 4) } end
+		line(D.path .. " journeys.jsonl", { t = now(), base = base and base.id, ended = fate, seconds = took, values = o.log, effects = #o.fx > 0 and o.fx or nil, items = #named > 0 and named or nil })
+	end
+
+	-- now and then -----------------------------------------------------------------------------------------------------------
+	local lifeAt, whole, topMoney = os.clock(), false, -math.huge
+	table.insert(E.onNewLife, function(what)
+		local t = { what = what, took = round(os.clock() - lifeAt, 1), seenFromItsStart = whole, mostMoney = lg(topMoney), lastBase = base and base.id, farming = GS.reinFarm == true }
+		lifeAt, topMoney, whole = os.clock(), -math.huge, true
+		if not GS.dataLog then return end
+		closeBase(what)
+		count.lives += 1
+		t.t, t.life, t.ascension, t.priceNow = now(), E.life(), E.ascension(), lg(E.lg(E.price()))
+		job(function() line("lives/" .. day() .. ".jsonl", t) end)
+	end)
+	local function minute()
+		local out = { t = now(), life = E.life(), ascension = E.ascension(), money = lg(E.lg(E.money())), earns = lg(E.earned and E.earned(45)), should = base and lg(base.should), base = base and base.id,
+			ores = E.oreCount and E.oreCount() or nil, oreLimit = E.oreLimit(), price = lg(E.lg(E.price())) }
+		for c, v in pairs(E.group("Currencies")) do if c ~= "Money" then out.others = out.others or {} out.others[tostring(c)] = big(E.lg(v)) end end
+		line("income/" .. day() .. ".jsonl", out)
+	end
+	local function look()                                          -- every 10 seconds: how the base that stands is doing
+		topMoney = math.max(topMoney, E.lg(E.money()) or -math.huge)
+		if not base then return end
+		local r = E.earned and E.earned(20)
+		if r and r > -math.huge and os.clock() - base.at > 20 then base.last, base.best = r, math.max(base.best or r, r) end
+		local lost, why
+		if E.oreLosses then lost, why = E.oreLosses() end
+		if lost then base.lost, base.lostTo = round(lost), lost > 0.005 and why or nil end
+	end
+	local function keepSeen()                                      -- what was learned goes into the files
+		for kind, n in pairs(tap.count) do
+			local s = seenOf(kind)
+			if s then s.dropped = (s.dropped or 0) + n dirty[kind] = true end
+		end
+		table.clear(tap.count)
+		for n in pairs(fxDirty) do
+			-- an effect no item is listed with still gets its file
+			if not docs["fx:" .. n] then docs["fx:" .. n] = { path = "effects/" .. clean(n), facts = { name = n }, sum = "seen" } end
+			local s = seenOf("fx:" .. n)
+			for k, v in pairs(fxSeen[n]) do
+				local q = s[k]
+				if type(v) ~= "table" then s[k] = (q or 0) + v
+				elseif type(q) ~= "table" then s[k] = v
+				else
+					q.average = round((q.average * q.n + v.average * v.n) / (q.n + v.n), 5)
+					q.n, q.least, q.most, q.last = q.n + v.n, math.min(q.least, v.least), math.max(q.most, v.most), v.last
+				end
+			end
+			dirty["fx:" .. n] = true
+		end
+		table.clear(fxSeen)
+		table.clear(fxDirty)
+		local todo = {}
+		for id in pairs(dirty) do todo[#todo + 1] = id end
+		table.clear(dirty)
+		for _, id in ipairs(todo) do
+			writeItem(id)
+			if slice < 1 then
+				task.wait(0.1)
+				last = os.clock()
+				if not alive then return end
+			end
+		end
+	end
+	local function keepIndex() put("index.json", HttpService:JSONEncode(index)) end
+	GF.dataText = "starting"
+	GF.dataLine = function()
+		if not GS.dataLog then return "off" end
+		if not ready then return count.total > 0 and ("looking at item %d of %d"):format(count.items, count.total) or GF.dataText end
+		return ("%d items on file  ·  %.1f MB of history%s"):format(count.total, index.bytes / 1e6, index.bytes > MOST and ", full: move the data folder away to go on" or "")
+	end
+	GF.dataSession = function() return ("%d ores followed  ·  %d designs  ·  %d bases  ·  %d lives"):format(count.ores, count.ideas, count.bases, count.lives) end
+	E.dataLog = { count = count, tap = tap, docs = docs, index = index, isReady = function() return ready end }
+
+	task.spawn(function()
+		local function try(what, f, ...)
+			local ok, err = pcall(f, ...)
+			if not ok then complain(what, err) end
+			return ok
+		end
+		task.wait(12)                                               -- loading comes first
+		if not (writefile and readfile and isfile) then GF.dataText = "your executor can't write files" return end
+		try("index", function()
+			local old = readBack("index.json")
+			if old and old.v == 1 and type(old.files) == "table" then index.files, index.bytes = old.files, tonumber(old.bytes) or 0 end
+		end)
+		try("read me", function()
+			put("READ ME.txt", table.concat({ "Everything Enos has seen of the game while you played. It stays on this computer.", "",
+				"ores          one file per kind of ore (dropper), by tier: value, size, speed, effects; \"seen\" is what real ones did",
+				"              \"... journeys.jsonl\" next to it: real ores followed to the furnace. values = [seconds, log10 of the value], items = [seconds, item, multiplier]",
+				"components    one file per item, by type and tier: multipliers, limits, effects, prices; \"seen\" is what it really did to ores",
+				"effects       one file per effect: what the game says, the items that have it, how long it stayed on real ores",
+				"designs       ideas: every design worked out. bases: every base that stood. verdicts: new bases kept or undone. items = [id, x, z, quarter turns, setting]",
+				"lives         one line per reincarnation or ascension", "income        one line a minute", "activity      crafts, boxes, upgrades, rerolls, fish: what was asked for and what came of it",
+				"changes       items the game changed, before and after", "game          the game's own tables", "you           what you own", "",
+				"The .jsonl files have one entry per line. shouldEarn, earns, earned, money and price are log10: 12.5 means 10^12.5 (a second)." }, "\r\n"))
+		end)
+		local due = { survey = 0, tables = 0, look = 0, minute = os.clock() + 60, own = 0, seen = os.clock() + 90, lines = 0, index = os.clock() + 60 }
+		while alive do
+			task.wait(0.25)
+			last = os.clock()
+			if E.oreWatch then E.oreWatch.tap = GS.dataLog and tap or nil end
+			if not busy() then
+				local t = os.clock()
+				if not ready and t >= due.survey then
+					due.survey = t + 5
+					local X, why
+					try("items", function() X, why = E.builderInput() end)
+					if X then
+						rest()
+						if try("items", survey, X) and alive then ready = true try("index", keepIndex) end
+					else GF.dataText = "waiting: " .. tostring(why) end
+				end
+				-- what happened, oldest first
+				while first <= tail and alive do
+					local f = jobs[first]
+					jobs[first] = nil
+					first += 1
+					try("note", f)
+					breathe()
+				end
+				if ready then while tap.done[1] and alive do try("ore", journey, table.remove(tap.done, 1)) breathe() end
+				elseif #tap.done > 200 then table.clear(tap.done) end
+				for id, o in pairs(tap.ores) do if os.clock() - o.at > 900 then tap.ores[id] = nil tap.live -= 1 end end
+				t = os.clock()
+				if not alive then break end
+				if not base and E.standing and not E.baseBusy then try("base", said.base, table.unpack(E.standing)) end      -- switched on later
+				if t >= due.look then due.look = t + 10 try("base", look)
+				elseif t >= due.minute then due.minute = t + 60 try("income", minute)
+				elseif t >= due.lines and order[1] then due.lines = t + (#order > 3 and 0.5 or 5) try("writing", flush, table.remove(order, 1))
+				elseif ready and t >= due.seen then due.seen = t + 120 try("ores", keepSeen)
+				elseif ready and t >= due.tables then due.tables = math.huge try("tables", tables)
+				elseif ready and t >= due.own then due.own = t + 300 try("belongings", belongings)
+				elseif ready and t >= due.index then due.index = t + 300 try("index", keepIndex) end
+			end
+		end
+	end)
+	root:add(function()
+		if not alive then return end
+		closeBase("Enos was closed")
+		alive, slice = false, math.huge                           -- what's still waiting is written without any pause
+		if E.oreWatch then E.oreWatch.tap = nil end
+		pcall(function()
+			while first <= tail do pcall(jobs[first]) first += 1 end
+			if ready then pcall(keepSeen) end
+			while order[1] do pcall(flush, table.remove(order, 1)) end
+			if ready then keepIndex() end
+		end)
 	end)
 end
 
@@ -12486,6 +13226,12 @@ local function buildMisc(cols)
 	Flag(af, 2, false, "Auto Rejoin", "Rejoin when you're disconnected", "autoRejoin")
 	Flag(af, 3, false, "Reload Enos", GF.canReload and "Load Enos again after a rejoin or server move" or "Your executor can't run scripts after a teleport", "reload")
 	Num(af, 4, false, { "Automatic Requests a Minute", 20, 300, GS.reqLimit, "", 0 }, "reqLimit")
+
+	local dl = Card(cols[1], "Data Log", 4)
+	Flag(dl, 1, true, "Record Everything", "Writes down every ore, item, effect, design, base and life Enos sees, a little at a time, so it doesn't slow the game", "dataLog")
+	StatusRow(dl, 2, false, "On File", 1, GF.dataLine)
+	StatusRow(dl, 3, false, "This Session", 1, GF.dataSession)
+	SubLabel(dl, 4, "In your executor's workspace: GardenOfEden/enos/data, with folders for ores, components, effects, designs and more. READ ME.txt in it explains the files. It all stays on your computer.")
 
 	local cf = Card(cols[2], "Settings", 3)
 	ButtonRow(cf, 1, { { "Save", "save", true, GF.saveConfig }, { "Load", "undo-2", false, function() GF.loadConfig(false) end } })
