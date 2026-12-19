@@ -4785,7 +4785,7 @@ do
 		local d = Workspace:FindFirstChild("dungeon")
 		if not d then return out end
 		for i, o in ipairs(d:GetDescendants()) do
-			if o:IsA("BasePart") and o.CanCollide and o.Transparency < 1 and math.max(o.Size.X, o.Size.Y, o.Size.Z) > 12 and #out < 900 then
+			if o:IsA("BasePart") and o.CanCollide and o.Transparency < 1 and math.max(o.Size.X, o.Size.Y, o.Size.Z) > 12 then
 				local c, s = o.CFrame, o.Size
 				-- whichever side lies flat; tall things are walls
 				local a, b, h = c.RightVector * s.X / 2, c.LookVector * s.Z / 2, s.Y
@@ -4795,11 +4795,15 @@ do
 				local p = c.Position
 				local r = { p.X + a.X + b.X, p.Z + a.Z + b.Z, p.X + a.X - b.X, p.Z + a.Z - b.Z, p.X - a.X - b.X, p.Z - a.Z - b.Z, p.X - a.X + b.X, p.Z - a.Z + b.Z }
 				for k = 1, 8 do r[k] = math.floor(r[k] + 0.5) end
-				out[#out + 1] = { r = r, wall = h > 6 }
+				out[#out + 1] = { r = r, wall = h > 6, big = a.Magnitude * b.Magnitude + a.Magnitude + b.Magnitude }
 			end
 			if i % 400 == 0 then D.breathe() end
 		end
-		table.sort(out, function(a, b) return not a.wall and b.wall end)
+		-- the biggest 1200 pieces make the plan; floors go under walls
+		table.sort(out, function(a, b) return a.big > b.big end)
+		for i = #out, 1201, -1 do out[i] = nil end
+		for i, q in ipairs(out) do q.big = nil q.n = i end
+		table.sort(out, function(a, b) if a.wall ~= b.wall then return not a.wall end return a.n < b.n end)
 		return out
 	end
 	E.floorPlan = floorPlan
