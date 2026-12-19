@@ -1095,6 +1095,8 @@ do
 		local side = Vector3.new(-d.Z, 0, d.X).Unit * 1.4
 		local low = Vector3.new(0, -1.2, 0)
 		if Workspace:Raycast(a + side + low, d, E.ray) or Workspace:Raycast(a - side + low, d, E.ray) then return false end
+		-- rubble and steps: anything higher than the foot can take isn't a straight walk
+		if Workspace:Raycast(a + low * 1.9, d, E.ray) then return false end
 		for s = 5, d.Magnitude, 5 do
 			if not Workspace:Raycast(a + d.Unit * s, Vector3.new(0, -10, 0), E.ray) then return false end
 		end
@@ -1243,16 +1245,40 @@ do
 		if hum and setSpeed and hum.WalkSpeed == setSpeed then hum.WalkSpeed = 16 end
 	end)
 
+	local stepped = -10
+	local function level(v) return (v * flat).Magnitude end
 	-- walking ------------------------------------------------------------------------------------------------------------
+	-- Places the game's pathfinding thinks you can walk through and you can't: found by getting stuck there. Each gets an
+	-- unseen marker the planning goes round, for a minute.
+	local blocks = {}
+	local function block(at)
+		for i = #blocks, 1, -1 do
+			if os.clock() - blocks[i].at > 60 or #blocks > 12 then blocks[i].part:Destroy() table.remove(blocks, i)
+			elseif level(blocks[i].pos - at) < 2.5 then return end
+		end
+		local p = Instance.new("Part")
+		p.Name, p.Anchored, p.CanCollide, p.CanQuery, p.CanTouch, p.Transparency = randomName(), true, false, false, false, 1
+		p.Size, p.CFrame = Vector3.new(7, 9, 7), CFrame.new(at)
+		local m = Instance.new("PathfindingModifier")
+		m.Label = "Blocked"
+		m.Parent = p
+		p.Parent = Workspace
+		blocks[#blocks + 1] = { part = p, pos = at, at = os.clock() }
+		elog(("stuck at %d, %d: going round it"):format(at.X, at.Z))
+	end
+	root:add(function() for _, b in ipairs(blocks) do b.part:Destroy() end end)
 	local function compute(from, goal)
 		busy = true
 		task.spawn(function()
 			local best
-			for _, r in ipairs({ 2.5, 1.5 }) do
-				local p = PathfindingService:CreatePath({ AgentRadius = r, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 6 })
+			-- round things rather than over them: jumps only when there's no other way
+			for _, r in ipairs({ 2.5, 1.5, -2.5, -1.5 }) do
+				local p = PathfindingService:CreatePath({ AgentRadius = math.abs(r), AgentHeight = 5, AgentCanJump = r < 0, WaypointSpacing = 6, Costs = { Blocked = math.huge } })
 				local ok = pcall(function() p:ComputeAsync(from, goal) end)
 				if ok and p.Status == Enum.PathStatus.Success then best = p:GetWaypoints(); break end
 			end
+			-- no way round: then it's the markers that are in the way
+			if not best and #blocks > 0 then for _, b in ipairs(blocks) do b.part:Destroy() end table.clear(blocks) end
 			path = { goal = goal, pts = best, i = 2, at = os.clock() }
 			noWay = best and 0 or noWay + 1
 			busy = false
@@ -1283,6 +1309,7 @@ do
 		hum:MoveTo(Vector3.new(to.X, to.Y, to.Z))
 	end
 	local cutAt = 0
+	local jamPos, jamAt, pathOnly, loose = nil, 0, -1, 1   -- hardly getting anywhere: since when, and what's done about it
 	-- one step of the way to a place; true once within `near` studs of it
 	E.walk = function(goal, near)
 		local _, hum, hrp = E.me()
@@ -1294,9 +1321,28 @@ do
 		local now = os.clock()
 		if not lastPos or ((pos - lastPos) * flat).Magnitude > 1.2 or now - lastMove > 4 then lastPos, lastMove = pos, now end
 		local stuck = now - lastMove
+		if not jamPos or level(pos - jamPos) > 6 or now - stepped > 1 then jamPos, jamAt = pos, now end
+		stepped = now
+		local jam = now - jamAt
+		-- the straight line only looks free: stay on the planned path for a while
+		if jam > 1.5 then pathOnly = now + 8 end
+		if jam > 2.5 and (jam - 2.5) % 3 < 0.8 then
+			-- still there: back out to one side, the other one next time, then plan from there
+			if path and now - path.at > 1 then
+				local w = path.pts and path.pts[path.i]
+				local ahead = ((w and w.Position or goal) - pos) * flat
+				if ahead.Magnitude > 0.5 then block(pos + ahead.Unit * 4) end
+				path = nil
+				loose = -loose
+			end
+			local d = (goal - pos) * flat
+			local v = turn(d.Unit, loose * (jam % 6 < 3 and 1.8 or 2.6))
+			if not E.blink(pos + v * 8) then hum:MoveTo(pos + v * 8) hum.Jump = jam % 1 < 0.1 end
+			return false
+		end
 		if stuck > 0.8 and now - hopped > 1 then hopped = now; hum.Jump = true end
 		if stuck > 2.4 and path and now - path.at > 1.5 then path = nil end
-		if stuck < 0.8 and E.open(pos, goal) then
+		if stuck < 0.8 and now > pathOnly and E.open(pos, goal) then
 			path = nil
 			show({ goal })
 			E.stepTo(Vector3.new(goal.X, pos.Y, goal.Z), true)
@@ -1308,7 +1354,7 @@ do
 			local w = pts[path.i]
 			while w and ((w.Position - pos) * flat).Magnitude < 2.6 do path.i += 1; w = pts[path.i] end
 			-- cut the corners the plan leaves: go for the furthest point that can be walked to straight
-			if w and now - cutAt > 0.15 and stuck < 0.8 then
+			if w and now - cutAt > 0.15 and stuck < 0.8 and now > pathOnly then
 				cutAt = now
 				for k = math.min(path.i + 4, #pts), path.i + 1, -1 do
 					local hop = false
@@ -1399,6 +1445,13 @@ do
 			local hum = b.hum
 			local part = m.Parent and (m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart)
 			if not m.Parent or hum.Parent ~= m then
+				-- what dies in one hit is gone before its health is ever seen to drop: gone from near you counts as that
+				local _, _, hrp = E.me()
+				if (health[m] or 0) > 0 and b.pos and hrp and (b.pos - hrp.Position).Magnitude < 50 then
+					E.kills += 1
+					E.hurtAt = os.clock()
+					E.goneAt = os.clock()
+				end
 				bodies[m] = nil
 			elseif part then
 				local was = health[m]
@@ -1410,6 +1463,7 @@ do
 					if hum.Health <= 0 and was > 0 then E.kills += 1 end
 				end
 				health[m] = hum.Health
+				b.pos = part.Position
 				if hum.Health > 0 and m:IsDescendantOf(Workspace) and not m:FindFirstChildOfClass("ForceField") then
 					foes[#foes + 1] = { m = m, hum = hum, part = part, pos = part.Position, boss = b.boss, hurtAt = b.hurtAt or -100, lost = b.lost or 0 }
 				end
@@ -1720,7 +1774,7 @@ end
 -- you, H picks enemies by itself. Then reach / width in studs. The rest (damage, cooldown, buffs, heals, taunts) is read
 -- from the skill itself, the size of its hit box from the game while it runs, and the last word is what your own casts hit.
 do
-	GS.class, GS.fit, GS.useQ, GS.useE, GS.swing, GS.useSets = "Auto-Detect", "", true, true, true, true
+	GS.class, GS.skillFit, GS.useQ, GS.useE, GS.swing, GS.useSets = "Auto-Detect", "", true, true, true, true
 	GF.CLASSES = { "Auto-Detect", "Mage", "Warrior" }
 	local SHAPES, KNOWN = { L = "line", S = "spot", A = "around", H = "hunt" }, {}
 	for name, s, r, w in string.gmatch([[
@@ -1844,19 +1898,19 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 	E.fits = fit
 	E.loadReach = function()
 		table.clear(fit)
-		for name, r in string.gmatch(GS.fit, "([^=;]+)=(%d+)") do fit[name] = tonumber(r) end
+		for name, r in string.gmatch(GS.skillFit, "([^=;]+)=(%d+)") do fit[name] = tonumber(r) end
 	end
 	local function saveFit()
 		local t = {}
 		for n, r in pairs(fit) do t[#t + 1] = n .. "=" .. math.floor(r) end
 		table.sort(t)
-		GS.fit = table.concat(t, ";")
+		GS.skillFit = table.concat(t, ";")
 		if GF.markDirty then GF.markDirty() end
 	end
 	E.setFit = function(name, r) fit[name] = r; saveFit() end
 	E.forgetReach = function()
 		table.clear(fit)
-		GS.fit = ""
+		GS.skillFit = ""
 		E.speedCap, E.pace, E.grounded, E.blinkOff, E.lift, E.badBlinks, E.pulls = 20, 15, false, false, nil, 0, 0
 		if GF.markDirty then GF.markDirty() end
 	end
@@ -2586,7 +2640,7 @@ do
 			local dist = (t.pos - pos).Magnitude
 			if not busyCasting(ch) and swing(t, false, dist - 1.5) and not out and not retreating and dist < over + 4 then tried += 1 end
 			-- nothing arrives from up here: a little lower. Found out again in every dungeon
-			if t.hurtAt > hurtThen then hurtThen, tried = t.hurtAt, 0 end
+			if math.max(t.hurtAt, E.goneAt or -1) > hurtThen then hurtThen, tried = math.max(t.hurtAt, E.goneAt or -1), 0 end
 			if tried >= 9 and over > 2.5 then tried = 0; E.lift = (E.lift or 0) - 1.5 end
 			return
 		end
