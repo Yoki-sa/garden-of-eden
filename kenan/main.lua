@@ -1157,6 +1157,7 @@ do
 			what = ("walking, now at %d"):format(E.speedCap)
 		end
 		elog(("pulled back %d studs (%s)"):format(far, what))
+		if E.onPulled then E.onPulled(far, what) end
 	end
 	-- a jump to a place you were at a moment ago is the server putting you back; anywhere else is a knock or a teleporter
 	local function beenHere(p)
@@ -1178,6 +1179,37 @@ do
 		E.blinks += 1
 		return true
 	end
+
+	-- Facing: a skill goes off where the server sees you looking, and it learns of a turn a moment after you make it. So the
+	-- body is turned first and held there, whichever way it's walking, until the skill is out.
+	local aimP, aimTill, held, alignedAt = nil, -1, false, 0
+	E.look = function(p, sec) aimP, aimTill = p, os.clock() + (sec or 0.2) end
+	E.offBy = function(p)                                    -- degrees between where you look and a place
+		local _, _, hrp = E.me()
+		local d = hrp and (p - hrp.Position) * flat
+		if not d or d.Magnitude < 0.3 then return 0 end
+		local l = hrp.CFrame.LookVector * flat
+		if l.Magnitude < 0.01 then return 180 end
+		return math.deg(math.acos(math.clamp(l.Unit:Dot(d.Unit), -1, 1)))
+	end
+	-- looking at it, and has been for long enough that the server knows
+	E.aimed = function(p) return E.offBy(p) < 7 and os.clock() - alignedAt >= 0.15 end
+	local function keepLooking(hum, hrp, now)
+		if aimP and now < aimTill then
+			if not held then held = true; hum.AutoRotate = false end
+			if E.offBy(aimP) > 7 then alignedAt = now end
+			if not goalAt then
+				local pos = hrp.Position
+				local d = (aimP - pos) * flat
+				if d.Magnitude > 0.3 then hrp.CFrame = CFrame.lookAt(pos, pos + d) end
+			end
+		else
+			aimP = nil
+			alignedAt = now
+			if held then held = false; hum.AutoRotate = true end
+		end
+	end
+	root:add(function() local _, hum = E.me() if hum and held then hum.AutoRotate = true end end)
 
 	-- Floating: the body only gets a speed, the physics does the moving. (Setting its place as well moves it twice.)
 	E.fly = function(goal, look)
@@ -1222,6 +1254,7 @@ do
 			log[#log + 1] = { now, gone, pos }
 			if #log > 40 then table.remove(log, 1) end
 		end
+		keepLooking(hum, hrp, now)
 		if not goalAt then was, wasV, wasOf = pos, hrp.AssemblyLinearVelocity, hrp return end
 		local speed = math.min(hum.WalkSpeed > 0 and hum.WalkSpeed or 16, E.pace)
 		local d = goalAt - pos
@@ -1233,7 +1266,7 @@ do
 			elseif up.Magnitude > 0.5 and not Workspace:Raycast(pos, up.Unit * 3.5, E.ray) then v = up
 			else v = Vector3.zero end
 		end
-		local eye = lookAt and lookAt - pos or v * flat
+		local eye = aimP and aimP - pos or lookAt and lookAt - pos or v * flat
 		if eye.Magnitude > 0.1 and (eye * flat).Magnitude > 0.05 then hrp.CFrame = CFrame.lookAt(pos, pos + eye) end
 		hrp.AssemblyLinearVelocity = v + Vector3.new(0, Workspace.Gravity * math.min(dt, 0.05), 0)      -- carries its own weight
 		hrp.AssemblyAngularVelocity = Vector3.zero
@@ -1251,9 +1284,9 @@ do
 	-- Places the game's pathfinding thinks you can walk through and you can't: found by getting stuck there. Each gets an
 	-- unseen marker the planning goes round, for a minute.
 	local blocks = {}
-	local function block(at)
+	local function block(at, keep)
 		for i = #blocks, 1, -1 do
-			if os.clock() - blocks[i].at > 60 or #blocks > 12 then blocks[i].part:Destroy() table.remove(blocks, i)
+			if not blocks[i].keep and os.clock() - blocks[i].at > 60 or #blocks > 12 then blocks[i].part:Destroy() table.remove(blocks, i)
 			elseif level(blocks[i].pos - at) < 2.5 then return end
 		end
 		local p = Instance.new("Part")
@@ -1263,14 +1296,18 @@ do
 		m.Label = "Blocked"
 		m.Parent = p
 		p.Parent = Workspace
-		blocks[#blocks + 1] = { part = p, pos = at, at = os.clock() }
+		blocks[#blocks + 1] = { part = p, pos = at, at = os.clock(), keep = keep }
+		if keep then return end
 		elog(("stuck at %d, %d: going round it"):format(at.X, at.Z))
 	end
 	root:add(function() for _, b in ipairs(blocks) do b.part:Destroy() end end)
+	E.avoid = function(at) if #blocks < 10 then block(at, true) end end           -- a place known from earlier runs
+	E.plans, E.planTime, E.noPlans = 0, 0, 0
 	local function compute(from, goal)
 		busy = true
 		task.spawn(function()
 			local best
+			local t0 = os.clock()
 			-- round things rather than over them: jumps only when there's no other way
 			for _, r in ipairs({ 2.5, 1.5, -2.5, -1.5 }) do
 				local p = PathfindingService:CreatePath({ AgentRadius = math.abs(r), AgentHeight = 5, AgentCanJump = r < 0, WaypointSpacing = 6, Costs = { Blocked = math.huge } })
@@ -1281,6 +1318,8 @@ do
 			if not best and #blocks > 0 then for _, b in ipairs(blocks) do b.part:Destroy() end table.clear(blocks) end
 			path = { goal = goal, pts = best, i = 2, at = os.clock() }
 			noWay = best and 0 or noWay + 1
+			E.plans += 1; E.planTime += os.clock() - t0
+			if not best then E.noPlans += 1 end
 			busy = false
 		end)
 	end
@@ -1309,6 +1348,7 @@ do
 		hum:MoveTo(Vector3.new(to.X, to.Y, to.Z))
 	end
 	local cutAt = 0
+	local jamAhead                                           -- the place in front of you that turned out to be blocked
 	local jamPos, jamAt, pathOnly, loose = nil, 0, -1, 1   -- hardly getting anywhere: since when, and what's done about it
 	-- one step of the way to a place; true once within `near` studs of it
 	E.walk = function(goal, near)
@@ -1321,7 +1361,10 @@ do
 		local now = os.clock()
 		if not lastPos or ((pos - lastPos) * flat).Magnitude > 1.2 or now - lastMove > 4 then lastPos, lastMove = pos, now end
 		local stuck = now - lastMove
-		if not jamPos or level(pos - jamPos) > 6 or now - stepped > 1 then jamPos, jamAt = pos, now end
+		if not jamPos or level(pos - jamPos) > 6 or now - stepped > 1 then
+			if jamPos and now - jamAt >= 3 and now - stepped <= 1 and E.onStuck then E.onStuck(jamPos, now - jamAt, jamAhead) end
+			jamPos, jamAt, jamAhead = pos, now, nil
+		end
 		stepped = now
 		local jam = now - jamAt
 		-- the straight line only looks free: stay on the planned path for a while
@@ -1331,7 +1374,7 @@ do
 			if path and now - path.at > 1 then
 				local w = path.pts and path.pts[path.i]
 				local ahead = ((w and w.Position or goal) - pos) * flat
-				if ahead.Magnitude > 0.5 then block(pos + ahead.Unit * 4) end
+				if ahead.Magnitude > 0.5 then jamAhead = pos + ahead.Unit * 4; block(jamAhead) end
 				path = nil
 				loose = -loose
 			end
@@ -1451,6 +1494,7 @@ do
 					E.kills += 1
 					E.hurtAt = os.clock()
 					E.goneAt = os.clock()
+					if E.onDeath then E.onDeath(m, b.pos) end
 				end
 				bodies[m] = nil
 			elseif part then
@@ -1460,7 +1504,7 @@ do
 					E.hurtAt = os.clock()
 					b.hurtAt = os.clock()
 					b.lost = was - hum.Health
-					if hum.Health <= 0 and was > 0 then E.kills += 1 end
+					if hum.Health <= 0 and was > 0 then E.kills += 1 if E.onDeath then E.onDeath(m, part.Position) end end
 				end
 				health[m] = hum.Health
 				b.pos = part.Position
@@ -1589,7 +1633,7 @@ do
 		local function add(exact)
 			local shape
 			pcall(function() shape = o.Shape.Name end)
-			marks[o] = { at = os.clock(), exact = exact, pos = o.Position, seen = os.clock(), v = Vector3.zero,
+			marks[o] = { name = hn ~= "" and hn or "a marked area", at = os.clock(), exact = exact, pos = o.Position, seen = os.clock(), v = Vector3.zero,
 				round = shape == "Cylinder" and "X" or shape == "Ball" and "all" or nil }
 		end
 		local hit = n == "hitbox"
@@ -1660,7 +1704,7 @@ do
 					local d = m:FindFirstChild("meleeDistance")
 					local _, wide = size2(part)
 					local r = (d and tonumber(d.Value) or 3) + math.max(wide / 2, 1) + 2
-					act[#act + 1] = { swing = m, k = { at = at, exact = false, swing = true, v = Vector3.zero }, c = part.Position, rad = r + 8, r = r }
+					act[#act + 1] = { swing = m, k = { name = m.Name .. "'s swing", at = at, exact = false, swing = true, v = Vector3.zero }, c = part.Position, rad = r + 8, r = r }
 				end
 			end
 		end
@@ -1800,6 +1844,21 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 	end
 	local BUFFS = { ["Inner Rage"] = "physicalBuff", ["Enhanced Inner Rage"] = "physicalBuff", ["Battle Shout"] = "physicalBuff",
 		["Inner Focus"] = "spellBuff", ["Enhanced Inner Focus"] = "spellBuff", Innervate = "spellBuff" }
+	-- who a skill is for. The game's own words ("Scales with ...") decide whenever some account here has owned it; this is for
+	-- the ones nobody here has seen yet, from what several guides agree on
+	local SIDE = {}
+	for side, list in pairs({
+		Warrior = "Whirlwind,Berserk,Phantom Blades,Ground Slam,Rending Slice,Gale Slice,Arcane Barrage,Enchanted Spinning Blades,Blade Barrage",
+		Mage = "Fireball,Blue Fireball,Lightning Strikes,Phantom Striker,Phantom Flames,Infernal Orbs,Fire Bomb,Arcane Spray,Lightning Beam,Piercing Rain,Searing Beam,Poison Cloud,Chain Lightning",
+	}) do for n in string.gmatch(list, "[^,]+") do SIDE[n] = side end end
+	-- how long you're busy with the ones that keep going, from their own scripts
+	local LASTS = { ["Arcane Spray"] = 4.8, ["Demonic Spikes"] = 2.6, ["Searing Beam"] = 6.8, ["Lightning Beam"] = 6.8, ["Rejuvenating Spray"] = 6.8,
+		["Ice Needles"] = 2.6, Sugarstorm = 2.6, ["Void Spheres"] = 2.8, Pulsefire = 6, Berserk = 2.4, ["Flame Cyclone"] = 3.5, ["Glacial Blows"] = 2, ["Gale Slice"] = 1.2 }
+	-- heals: around whom, and whether you have to look at them
+	local HEALS = { ["Universal Heal"] = { reach = 9999, says = "Heals the whole party, wherever they are." }, ["Rejuvenating Spray"] = { reach = 25, aimed = true, says = "Heals whoever stands in front of you." },
+		["Chain Heal"] = { reach = 40, says = "Heals one after the other, jumping from player to player." }, ["Holy Circle"] = { reach = 37, says = "Heals everyone in a wide circle around you." },
+		Redemption = { reach = 37, says = "Heals everyone in a wide circle around you." }, ["Aura of Life"] = { reach = 23, says = "Heals everyone near you for a while." },
+		["Life Pulse"] = { reach = 60, says = "Sends out waves that heal." }, ["Life Dash"] = { reach = 60, says = "A dash that heals." }, Revitalize = { reach = 75, says = "Heals everyone around you." } }
 	local SHIELDS = { ["Holy Barrier"] = true, ["Guardian's Blessing"] = true }
 	local function num(o, name)
 		local v = o:FindFirstChild(name)
@@ -1870,6 +1929,8 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		i = { name = name, said = said, tool = tool ~= nil, dmg = 0, cd = 5, kind = "help", shape = "line", reach = 20, width = 6, taunt = false }
 		infos[name] = i
 		if not t then return i end
+		-- what the game says about a skill is kept for every account on this PC, so it's known before you own it
+		if not said and E.saidBefore then said = E.saidBefore[name]; i.said = said end
 		local low = string.lower(said or "")
 		local dmg, type_ = num(t, "damage"), str(t, "abilityType")
 		i.cd = num(t, "cooldownLength") or 5
@@ -1882,6 +1943,9 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		elseif dmg then i.kind, i.dmg = "spell", dmg end
 		i.side = (BUFFS[name] == "physicalBuff" or string.find(low, "physical", 1, true)) and "Warrior"
 			or (BUFFS[name] == "spellBuff" or string.find(low, "spell", 1, true) or string.find(low, "magic", 1, true)) and "Mage" or nil
+		i.side = i.side or SIDE[name]
+		i.lasts = LASTS[name] or 0.6
+		if i.kind == "heal" then i.heal = HEALS[name] or { reach = 35 } end
 		local k = KNOWN[name]
 		i.known = k ~= nil
 		if k then i.shape, i.reach, i.width = k.shape, k.reach, k.width
@@ -1935,6 +1999,35 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		return out
 	end
 
+	-- What you can do at all. Everything that depends on a skill asks here first: no heal, no healing, for you or anyone else.
+	E.kit = function()
+		local k = { attacks = 0, names = {} }
+		for _, a in ipairs(E.abilities()) do
+			if a.kind == "spell" then k.attacks += 1 else k[a.kind] = k[a.kind] or a end
+			k.names[#k.names + 1] = a.name
+		end
+		return k
+	end
+	GF.kitLine = function()
+		local k = E.kit()
+		local yes, no = {}, {}
+		for _, x in ipairs({ { "heal", "healing" }, { "shield", "shielding" }, { "buff", "buffs" }, { "taunt", "taunting" } }) do table.insert(k[x[1]] and yes or no, x[2]) end
+		return ("%d attack%s%s%s"):format(k.attacks, k.attacks == 1 and "" or "s", #yes > 0 and ", " .. table.concat(yes, ", ") or "", #no > 0 and "; no " .. table.concat(no, ", ") .. ", so it never tries" or "")
+	end
+	GF.healLine = function()
+		local h = E.kit().heal
+		return h and ("with %s (%s)"):format(h.name, string.upper(h.slot)) or "you have no healing skill: it only backs off"
+	end
+	-- skill texts seen on any account of this PC
+	E.saidBefore = {}
+	pcall(function() E.saidBefore = HttpService:JSONDecode(readfile(CACHE .. "/kenan/skilltexts.json")) end)
+	if type(E.saidBefore) ~= "table" then E.saidBefore = {} end
+	E.keepWords = function()
+		local new = false
+		for n, t in pairs(E.words) do if E.saidBefore[n] ~= t then E.saidBefore[n] = t; new = true end end
+		if new then pcall(writefile, CACHE .. "/kenan/skilltexts.json", HttpService:JSONEncode(E.saidBefore)) end
+	end
+
 	-- in words, for the window
 	local SAYS = {
 		line = "Hits along a line in front of you, %d studs far.",
@@ -1962,7 +2055,10 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 			s = (SAYS[i.shape]):format(E.reachOf(i)) .. " " .. DOES[i.shape]
 			if i.taunt then s = s .. " It also draws enemies to you." end
 			if not i.known then s = s .. " (New to Kenan: it finds out how far it hits from your casts.)" end
+		elseif i.kind == "heal" then s = (i.heal.says or "Heals.") .. " Kenan keeps it until you, or someone in its reach, is below the health you set."
 		else s = KINDS[i.kind] end
+		if i.lasts > 1 then s = s .. (" You're busy with it for %s s; Kenan keeps it on the target."):format((string.format("%.1f", i.lasts):gsub("%.0$", ""))) end
+		if i.side and i.kind == "spell" then s = s .. (" It goes by %s power."):format(i.side == "Mage" and "spell" or "physical") .. (i.side ~= E.class() and " That's not your class, so it's weak for you." or "") end
 		return s, i
 	end
 	GF.skillLine = function(n)
@@ -2129,9 +2225,9 @@ do
 	end
 	-- somebody needs a heal: are you the one to give it? One heals at a time, the next only if that didn't come
 	local needSince
-	P.needsHeal = function(pos, below)
+	P.needsHeal = function(pos, below, reach)
 		local low
-		for _, m in ipairs(P.list) do if m.alive and (m.pos - pos).Magnitude < 40 and m.hp * 100 < below then low = low or m end end
+		for _, m in ipairs(P.list) do if m.alive and (m.pos - pos).Magnitude < (reach or 40) and m.hp * 100 < below then low = low or m end end
 		if not low then needSince = nil return nil end
 		needSince = needSince or os.clock()
 		if not P.active() then return low.p == LocalPlayer and low or nil end
@@ -2225,16 +2321,11 @@ do
 	local function busyCasting(ch) local b = ch:FindFirstChild("busyCasting") return b ~= nil and b.Value == true end
 	local function level(v) return (v * flat).Magnitude end
 
-	local swungAt, castAt, aimAt, aimUntil, retreating = 0, 0, nil, 0, false
+	local swungAt, castAt, retreating = 0, 0, false
 	local focus = { m = nil, since = 0, shots = 0 }          -- who's being fought, and how many attacks without hurting them
 	local ignored = setmetatable({}, { __mode = "k" })       -- enemies nothing hurts right now -> until when
 	local used = {}                                          -- skill -> when you last cast it
 	E.lastCast = function() return castAt end
-	local function face(hrp, p)
-		if E.flying() then return end                         -- floating looks where it's told by itself
-		local d = (p - hrp.Position) * flat
-		if d.Magnitude > 0.5 then hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + d) end
-	end
 
 	-- what a cast did ----------------------------------------------------------------------------------------------------
 	-- Only casts that nothing else of yours could be mistaken for teach anything, and only while you're alone.
@@ -2274,22 +2365,23 @@ do
 		local w = t and t > 0 and math.clamp(f.hum.Health / t, 0.2, 1) or 1    -- a big hit is wasted on something nearly dead
 		return f.m == focus.m and w * 1.25 or w
 	end
-	local function plan(a, pos, list, main)
+	local function plan(a, pos, list, main, only)
 		local i = a.i
 		local r, w = E.reachOf(i), i.width + 1.5
 		local best
 		if i.shape == "around" then
 			local sum, n = 0, 0
-			for _, f in ipairs(list) do if f.d <= r and math.abs(f.pos.Y - pos.Y) < 14 then sum += worth(f, a.name); n += 1 end end
-			if n > 0 then best = { sum = sum, n = n, at = main.pos, d = main.d, m = main.m, still = level(main.vel) < 4 } end
+			local who = {}
+			for _, f in ipairs(list) do if f.d <= r and math.abs(f.pos.Y - pos.Y) < 14 then sum += worth(f, a.name); n += 1; who[n] = f.m end end
+			if n > 0 then best = { who = who, sum = sum, n = n, at = main.pos, d = main.d, m = main.m, still = level(main.vel) < 4 } end
 		else
 			for k = 1, math.min(#list, 9) do
 				local f = list[k]
 				local lead = f.pos + (f.vel or Vector3.zero) * 0.2
 				local dir = (lead - pos) * flat
-				if dir.Magnitude > 0.5 and f.d <= r + (i.shape == "spot" and w or 0) and E.sees(pos, f.pos) then
+				if (not only or f.m == only) and dir.Magnitude > 0.5 and f.d <= r + (i.shape == "spot" and w or 0) and E.sees(pos, f.pos) then
 					dir = dir.Unit
-					local sum, n, hitsIt = 0, 0, false
+					local sum, n, hitsIt, who = 0, 0, false, {}
 					local spot = pos + dir * r
 					for _, g in ipairs(list) do
 						local rel = (g.pos - pos) * flat
@@ -2300,9 +2392,9 @@ do
 							local along = rel:Dot(dir)
 							hit = along > -1 and along <= r and level(rel - dir * along) <= w
 						end
-						if hit then sum += worth(g, a.name); n += 1; if g.m == f.m then hitsIt = true end end
+						if hit then sum += worth(g, a.name); n += 1; who[n] = g.m; if g.m == f.m then hitsIt = true end end
 					end
-					if n > 0 and (hitsIt or i.shape == "spot") and (not best or sum > best.sum) then best = { sum = sum, n = n, at = lead, d = f.d, m = f.m, still = level(f.vel or Vector3.zero) < 4 } end
+					if n > 0 and (hitsIt or i.shape == "spot") and (not best or sum > best.sum) then best = { who = who, sum = sum, n = n, at = lead, d = f.d, m = f.m, still = level(f.vel or Vector3.zero) < 4 } end
 				end
 			end
 		end
@@ -2317,12 +2409,23 @@ do
 		used[a.name] = os.clock()
 		return true
 	end
+	-- which skills go where you look; the others don't care
+	local AIMED = { line = true, spot = true }
+	local cue, hold                                          -- the skill being turned for; the one that's just going off
+	-- keep looking at where the skill goes until it's out: a beam is steered along, a shot only until it has left
+	local function holdAim(ch, list)
+		if not hold then return end
+		local t = os.clock() - hold.from
+		if t > 8 or (t > 0.45 and not busyCasting(ch)) then hold = nil return end
+		if not hold.aimed then return end
+		for _, f in ipairs(list) do if f.m == hold.m then hold.at = f.pos break end end
+		E.look(hold.at, 0.2)
+	end
 	local function cast(a, hrp, p)
-		if p then
-			aimAt, aimUntil = p.at, os.clock() + 0.35
-			face(hrp, p.at)
-		end
 		if not useTool(a) then return false end
+		cue = nil
+		if p then hold = { m = p.m, at = p.at, aimed = AIMED[a.i.shape], from = os.clock() } end
+		if E.casted then E.casted(a, p) end
 		local before = math.max(castAt, swungAt)
 		castAt = os.clock()
 		if a.kind == "spell" and p then
@@ -2378,8 +2481,12 @@ do
 		for _, a in ipairs(abil) do
 			if a.kind == "spell" then
 				if a.left <= 0 then
-					local p = plan(a, pos, list, main)
-					if p and (not best or p.score > best.score) then best, bestA = p, a end
+					-- once it's turning for one, it stays with it as long as that still hits something
+					local mine = cue and cue.name == a.name and now - cue.at < 0.8
+					local p = mine and plan(a, pos, list, main, cue.m) or plan(a, pos, list, main)
+					if p and (mine or not best or p.score > best.score) and not (best and cue and cue.name == bestA.name and now - cue.at < 0.8) then best, bestA = p, a end
+				elseif a.left < 0.5 and AIMED[a.i.shape] and not hold then
+					E.look(main.pos, 0.2)                     -- nearly ready: already face them
 				end
 				if a.left <= 0.6 then soon = true end
 			elseif a.kind == "buff" and a.left <= 0 then buff = a end
@@ -2402,6 +2509,12 @@ do
 			return cast(buff, hrp)
 		end
 		GF.nextText = ("%s: hits %d"):format(bestA.name, best.n)
+		if AIMED[bestA.i.shape] then
+			-- turn first; fire once the server has seen it
+			if not (cue and cue.name == bestA.name and cue.m == best.m) then cue = { name = bestA.name, m = best.m, at = now } end
+			E.look(best.at, 0.4)
+			if not E.aimed(best.at) then GF.nextText = "turning for " .. bestA.name return true end
+		end
 		return cast(bestA, hrp, best)
 	end
 	-- how far from the enemy your skills want you: the strongest one that's ready or nearly, a long one before a short one
@@ -2566,11 +2679,12 @@ do
 	local function swing(t, mage, d)
 		if not GS.swing or os.clock() - swungAt < 0.25 or d > (mage and 8 or 11) then return end
 		local _, ev = E.weapon()
-		if not ev then return end
+		if not ev or E.offBy(t.pos) > 40 then return end
 		swungAt = os.clock()
 		if pending then pending.alone = false end
 		ev:FireServer()
 		E.fire("weaponUsed")
+		if E.swung then E.swung(t.m) end
 		if focus.m == t.m then focus.shots += 0.34 end
 		return true
 	end
@@ -2591,7 +2705,7 @@ do
 		if not done then
 			otherSet(abil)
 			if near.d < 8 and not busyCasting(ch) then
-				if os.clock() > aimUntil then aimAt, aimUntil = near.pos, os.clock() + 0.2; face(hrp, near.pos) end
+				if not hold and not cue then E.look(near.pos, 0.3) end
 				swing(near, true, near.d)
 			end
 		end
@@ -2649,7 +2763,7 @@ do
 		if not attack(ch, hrp, abil, list, t, frac, false) then
 			otherSet(abil)
 			if near.d < 9 and not busyCasting(ch) then
-				if now > aimUntil then aimAt, aimUntil = near.pos, now + 0.2; face(hrp, near.pos) end
+				if not hold and not cue then E.look(near.pos, 0.3) end
 				swing(near, false, near.d)
 			end
 		end
@@ -2684,8 +2798,7 @@ do
 		E.party.update()
 		local list = table.clone(E.foes())
 		judge(list)
-		if aimAt and now < aimUntil then face(hrp, aimAt) end
-		if hum.Health < (lastHp or 0) - 0.5 then GF.hurtCount += 1 end
+		if hum.Health < (lastHp or 0) - 0.5 then GF.hurtCount += 1 if E.onHurt then E.onHurt(lastHp - hum.Health, pos) end end
 		lastHp = hum.Health
 		-- leave out for a while what nothing hurts
 		if next(ignored) then
@@ -2708,6 +2821,8 @@ do
 			return
 		end
 		ready(list, pos)
+		holdAim(ch, list)
+		if cue and now - cue.at > 1 then cue = nil end
 		local abil = E.abilities()
 		local frac = hum.Health / math.max(hum.MaxHealth, 1)
 		local t = pick(list, pos)
@@ -2718,7 +2833,11 @@ do
 		if not busyCasting(ch) and now - castAt > 0.25 then
 			for _, a in ipairs(abil) do
 				if a.kind == "heal" and a.left <= 0 then
-					local who = frac * 100 < GS.healAt and not E.party.active() and E.party.me or GS.partyHeal and E.party.needsHeal(pos, GS.healAt) or frac * 100 < GS.healAt - 15 and E.party.me
+					local who = frac * 100 < GS.healAt and not E.party.active() and E.party.me or GS.partyHeal and E.party.needsHeal(pos, GS.healAt, a.i.heal.reach) or frac * 100 < GS.healAt - 15 and E.party.me
+					if who and a.i.heal.aimed and who.p ~= LocalPlayer and who.pos then
+						E.look(who.pos, 0.4)
+						if not E.aimed(who.pos) then break end
+					end
 					if who then GF.nextText = a.name .. ": healing " .. (who.p == LocalPlayer and "you" or who.name); cast(a, hrp) break end
 				end
 			end
@@ -2797,11 +2916,81 @@ do
 		return stats[name]
 	end
 	local ORDER = { "Easy", "Medium", "Hard", "Insane", "Nightmare" }
+	-- How every choice went so far, kept per account: wins and losses in a row, how close it got, what it earned an hour.
+	GS.fullAuto, GS.modifier = false, "None"
+	local BOOK = CACHE .. "/kenan/progress_" .. tostring(LocalPlayer.UserId) .. ".json"
+	local book = {}
+	pcall(function() book = HttpService:JSONDecode(readfile(BOOK)) end)
+	if type(book) ~= "table" then book = {} end
+	E.book = book
+	local function page(name, diff, mod)
+		local k = name .. "|" .. diff .. "|" .. (mod or "None")
+		if type(book[k]) ~= "table" then book[k] = { w = 0, l = 0, inRow = 0, lostRow = 0, clean = 0, low = 1, rate = 0, at = 0 } end
+		return book[k]
+	end
+	E.page = page
+	local function runsSoFar() return type(book.runs) == "number" and book.runs or 0 end
+	-- called once at the end of every run
+	E.noteRun = function(r)
+		if not (r.name and r.diff) then return end
+		local p = page(r.name, r.diff, r.mod)
+		book.runs = runsSoFar() + 1
+		p.at = book.runs
+		if r.won then
+			p.w += 1; p.inRow += 1; p.lostRow = 0
+			p.clean = r.taken <= 0 and p.clean + 1 or 0
+			p.low = r.low or 1
+			if r.sec > 10 then local rate = r.xp / r.sec * 3600 p.rate = p.rate == 0 and rate or p.rate * 0.7 + rate * 0.3 end
+			if r.sec > 10 and r.dealt and r.dealt > 0 then book.dps = math.max(r.dealt / math.max(r.fight or r.sec, 5), (book.dps or 0) * 0.9) end
+		else p.l += 1; p.lostRow += 1; p.inRow, p.clean = 0, 0 end
+		pcall(writefile, BOOK, HttpService:JSONEncode(book))
+	end
+	-- modifiers, from the game's own list: which exist and where each is allowed
+	local Mods
+	pcall(function() Mods = require(ReplicatedStorage.modules.DungeonModifiers) end)
+	GF.MODS = { "Automatic", "None" }
+	pcall(function() for _, id in ipairs(Mods.Ids()) do if id ~= "None" then GF.MODS[#GF.MODS + 1] = id end end end)
+	local function allowed(mod, name, diff)
+		local ok, yes = pcall(function() return Mods.IsAllowed(mod, name, diff, false) end)
+		return ok and yes == true
+	end
+	-- Automatic: only once this dungeon has been beaten again and again without trouble, and not for a while after it went wrong
+	local function modFor(name, diff)
+		if GS.modifier ~= "Automatic" then return GS.modifier ~= "None" and allowed(GS.modifier, name, diff) and GS.modifier or "None" end
+		local p = page(name, diff, "None")
+		local function fine(mod)
+			local m = page(name, diff, mod)
+			return allowed(mod, name, diff) and not (m.lostRow > 0 and runsSoFar() - m.at < 12 * m.lostRow)
+		end
+		-- Hell: more health on everything and one life. No Hit: one touch ends it, so only after five runs without a scratch
+		if p.inRow >= 5 and p.low >= 0.6 and fine("Hell") then return "Hell", "you clear it easily" end
+		if p.clean >= 5 and fine("NoHit") then return "NoHit", "five runs without a scratch" end
+		return "None"
+	end
+	local myHealth = 0
+	-- would it be foolish? From what its enemies do and have, against your health and the damage you've been doing
+	local function tooHard(c, s)
+		local p = page(c.name, c.diff, "None")
+		if p.lostRow >= 2 and runsSoFar() - p.at < 5 * math.min(p.lostRow - 1, 4) then return "lost it " .. p.lostRow .. " times in a row" end
+		if p.w > 0 and p.lostRow == 0 then return nil end
+		local _, hum = E.me()
+		if hum then myHealth = hum.MaxHealth end
+		local boss, mob = type(s.boss) == "table" and s.boss or {}, type(s.melee) == "table" and s.melee or {}
+		if myHealth > 0 then
+			if (tonumber(boss.damage) or 0) > myHealth * 0.45 then return "its boss would take half your health at once" end
+			if (tonumber(mob.damage) or 0) > myHealth * 0.2 then return "its enemies hit too hard" end
+		end
+		if (book.dps or 0) > 0 and (tonumber(boss.health) or 0) / book.dps > 240 then return "its boss would take over four minutes" end
+		return nil
+	end
+
 	-- the dungeon and difficulty your settings ask for at your level right now
+	GF.whyText = "-"
 	E.choice = function()
-		local level = math.max(E.stat("Level") - GS.margin, 1)
+		local auto = GS.fullAuto
+		local level = math.max(E.stat("Level") - (auto and 0 or GS.margin), 1)
 		local names = {}
-		if GS.dungeon == BEST then
+		if auto or GS.dungeon == BEST then
 			for i = #LIST, 1, -1 do
 				if LIST[i][2] <= level and #names < 2 then names[#names + 1] = LIST[i][1] end
 			end
@@ -2814,20 +3003,44 @@ do
 			for _, d in ipairs(ORDER) do
 				local s = st and st[d]
 				local req = type(s) == "table" and tonumber(s.levelReq)
-				if req and (GS.difficulty == BEST or GS.difficulty == d) and req <= level then
-					all[#all + 1] = { name = names[k], diff = d, req = req }
+				if req and (auto or GS.difficulty == BEST or GS.difficulty == d) and req <= level then
+					all[#all + 1] = { name = names[k], diff = d, req = req, s = s }
 				end
 			end
 		end
 		if #all == 0 then return nil end
-		-- after losing the same choice twice Kenan goes one step easier, and tries the harder one again after ten wins
-		return all[math.max(1, #all - (GS.difficulty == BEST and GS.stepDown or 0))]
+		if not auto then
+			-- after losing the same choice twice Kenan goes one step easier, and tries the harder one again after ten wins
+			local c = all[math.max(1, #all - (GS.difficulty == BEST and GS.stepDown or 0))]
+			c.mod = modFor(c.name, c.diff)
+			return c
+		end
+		-- Full Auto: the hardest one your level opens that isn't foolish, unless an easier one has been earning you clearly more
+		local c, why = nil, "the hardest your level allows"
+		for i = #all, 1, -1 do
+			local no = tooHard(all[i], all[i].s)
+			if not no then c = all[i] break end
+			if i == #all then why = ("not %s %s yet: %s"):format(all[i].name, all[i].diff, no) end
+		end
+		c = c or all[1]
+		local mine = page(c.name, c.diff, "None")
+		if mine.w >= 2 and mine.rate > 0 then
+			for _, o in ipairs(all) do
+				local p = page(o.name, o.diff, "None")
+				if p.w >= 2 and p.rate > mine.rate * 1.4 then c, mine, why = o, p, ("earns more XP an hour than %s"):format(c.diff) end
+			end
+		end
+		local mod, mwhy = modFor(c.name, c.diff)
+		c.mod = mod
+		GF.whyText = why .. (mwhy and ("; " .. mod .. " because " .. mwhy) or "")
+		return c
 	end
+	E.sameRun = function(c, info) return c.name == info.dungeonName and c.diff == info.difficulty and (c.mod or "None") == (info.modifier or "None") end
 	local shownChoice = "-"
 	GF.choiceLine = function() return shownChoice end
 	E.job(5, function()
 		local c = E.choice()
-		shownChoice = c and ("%s, %s (level %d)"):format(c.name, c.diff, c.req) or "nothing open at your level"
+		shownChoice = c and ("%s, %s%s (level %d)"):format(c.name, c.diff, c.mod ~= "None" and ", " .. c.mod or "", c.req) or "nothing open at your level"
 	end)
 
 	-- in a dungeon -----------------------------------------------------------------------------------------
@@ -2849,13 +3062,13 @@ do
 	GF.replayText = "-"
 	E.job(3, function()
 		if E.inLobby() then return end
-		if not GS.autoReplay then GF.replayText = "back to the lobby" return end
+		if not GS.autoReplay then GF.replayText = E.value("autoReplay", false) == true and "the game's own Auto Replay" or "back to the lobby" return end
 		if not E.owner() then GF.replayText = "only the host can replay" return end
 		local info = E.runInfo()
 		local want, reason = true, "replaying this one"
 		if GS.autoQueue and info then
 			local c = E.choice()
-			if c and (c.name ~= info.dungeonName or c.diff ~= info.difficulty) then want, reason = false, ("lobby, then %s, %s"):format(c.name, c.diff)
+			if c and not E.sameRun(c, info) then want, reason = false, ("lobby, then %s, %s%s"):format(c.name, c.diff, c.mod ~= "None" and ", " .. c.mod or "")
 			elseif E.gearWaiting and E.gearWaiting() then want, reason = false, "lobby: better gear to put on"
 			elseif GS.lobbyEvery > 0 and E.session.sinceLobby + 1 >= GS.lobbyEvery then want, reason = false, "lobby: regular visit" end
 		end
@@ -2937,8 +3150,8 @@ do
 		if not E.inLobby() then GF.queueText = "only in the lobby" return false end
 		local c = E.choice()
 		if not c then GF.queueText = "nothing open at your level" return false end
-		GF.queueText = ("opening %s, %s"):format(c.name, c.diff)
-		local ok = E.ask("createLobby", c.name, c.diff, 0, GS.hardcore, GS.private, false, "None")
+		GF.queueText = ("opening %s, %s%s"):format(c.name, c.diff, c.mod ~= "None" and ", " .. c.mod or "")
+		local ok = E.ask("createLobby", c.name, c.diff, 0, GS.hardcore and (c.mod == "None" or c.mod == "BossBlitz"), GS.private, false, c.mod or "None")
 		if ok ~= true then GF.queueText = "the game didn't open it (" .. tostring(ok) .. ")" return false end
 		task.wait(1.2)
 		E.gather()
@@ -3069,6 +3282,7 @@ do
 			if type(r) == "table" and type(r.weapons) == "table" then
 				bag, bagAt = r, os.clock()
 				for _, a in pairs(r.abilities or {}) do if type(a) == "table" and a.name and type(a.description) == "string" then E.words[a.name] = a.description end end
+				E.keepWords()
 			end
 		end
 		return bag
@@ -3083,6 +3297,20 @@ do
 	end
 	-- how good a piece is for your class: the power you use, and a little for the health on it
 	local function score(it, mage) return power(it, mage) + (tonumber(it.health) or 0) * (mage and 0.05 or 0.12) end
+	-- for the report: how much better a piece is than what you wear, or nil; and whether Auto Sell would take it
+	E.betterBy = function(kind, it)
+		local mage = E.isMage()
+		local on = worn(bag and bag[kind])
+		local a, b = score(it, mage), on and score(on, mage) or 0
+		return a > b * 1.001 and (b > 0 and ("%d%%"):format(math.floor((a / b - 1) * 100 + 0.5)) or "much") or nil
+	end
+	E.willSell = function(kind, it)
+		if not GS.autoSell or rank(it) > (RANK[GS.sellUpTo] or 1) then return false end
+		if kind == "abilities" then return GS.sellAbilities end
+		local mage = E.isMage()
+		local on = worn(bag and bag[kind])
+		return on ~= nil and it.equipped == false and power(it, mage) <= power(on, mage) and score(it, mage) <= score(on, mage)
+	end
 	local function better(kind, mage, level)
 		local on = worn(bag and bag[kind])
 		local best, key, top = nil, nil, on and score(on, mage) or 0
@@ -3465,6 +3693,15 @@ end
 do
 	GS.autopilot, GS.autoSet = false, ""
 	local LIST = { "farm", "autoStart", "autoReplay", "autoQueue", "autoReady", "autoEquip", "autoSkill", "autoDaily", "autoCalendar" }
+	-- Full Auto: the autopilot, plus which dungeon, difficulty and modifier to play as you level up
+	GF.setFullAuto = function(v)
+		GS.fullAuto = v
+		if v then
+			GS.modifier = "Automatic"
+			if not GS.autopilot then GF.setAutopilot(true) if TOGGLES.autopilot then TOGGLES.autopilot.set(true) end end
+		elseif GS.modifier == "Automatic" then GS.modifier = "None" end
+		if GF.markDirty then GF.markDirty() end
+	end
 	GF.setAutopilot = function(v)
 		GS.autopilot = v
 		if v then
@@ -3596,6 +3833,1342 @@ do
 			task.wait((GS.showPath or GS.showHits) and GS.farm and 0.05 or 0.25)
 		end
 	end)
+end
+
+
+------------------------------------------------------------------------------------------------ pictures
+-- The reports are pictures drawn right here: a canvas, the game's item icons (PNG files from Roblox), letters, and a PNG at
+-- the end. Everything gives the game its turn every few milliseconds, so nothing stutters while one is made.
+do
+	local D = {}
+	E.draw = D
+	local band, bor, bxor, shl, shr = bit32.band, bit32.bor, bit32.bxor, bit32.lshift, bit32.rshift
+	local r8, w8 = buffer.readu8, buffer.writeu8
+	local turn = 0
+	local function breathe() if os.clock() - turn > 0.004 then task.wait() turn = os.clock() end end
+	D.breathe = breathe
+
+	-- unpacking (deflate) -------------------------------------------------------------------------------------------------
+	local LEN, LENX, DIST, DISTX = {}, {}, {}, {}
+	do
+		local base = 3
+		for i = 0, 28 do
+			local x = i < 8 and 0 or (i - 4) // 4
+			if i == 28 then base, x = 258, 0 end
+			LEN[i], LENX[i] = base, x
+			base += 2 ^ x
+		end
+		base = 1
+		for i = 0, 29 do local x = i < 4 and 0 or (i - 2) // 2 DIST[i], DISTX[i] = base, x base += 2 ^ x end
+	end
+	local function tree(lens, n)
+		local count, nextc, t = {}, {}, {}
+		for i = 0, 15 do count[i] = 0 end
+		for i = 0, n - 1 do count[lens[i] or 0] += 1 end
+		count[0] = 0
+		local code = 0
+		for b = 1, 15 do code = (code + count[b - 1]) * 2 nextc[b] = code end
+		for i = 0, n - 1 do
+			local l = lens[i] or 0
+			if l > 0 then t[bor(shl(1, l), nextc[l])] = i nextc[l] += 1 end       -- a leading one keeps lengths apart
+		end
+		return t
+	end
+	local fixedL, fixedD
+	D.inflate = function(src, at, size)                      -- buffer, where the packed bytes begin, how big it gets
+		local out, n = buffer.create(size), 0
+		local bits, have, p = 0, 0, at
+		local function take(k)
+			while have < k do bits = bor(bits, shl(r8(src, p), have)) p += 1 have += 8 end
+			local v = band(bits, shl(1, k) - 1)
+			bits = shr(bits, k) have -= k
+			return v
+		end
+		local function sym(t)
+			local c = 1
+			for _ = 1, 15 do
+				if have == 0 then bits = r8(src, p) p += 1 have = 8 end
+				c = c * 2 + band(bits, 1)
+				bits = shr(bits, 1) have -= 1
+				local s = t[c]
+				if s then return s end
+			end
+			error("bad picture data")
+		end
+		repeat
+			local last, kind = take(1), take(2)
+			if kind == 0 then
+				bits, have = 0, 0
+				local l = buffer.readu16(src, p) p += 4
+				buffer.copy(out, n, src, p, l)
+				n += l p += l
+			else
+				local L, Dt
+				if kind == 1 then
+					if not fixedL then
+						local a, b = {}, {}
+						for i = 0, 287 do a[i] = i < 144 and 8 or i < 256 and 9 or i < 280 and 7 or 8 end
+						for i = 0, 29 do b[i] = 5 end
+						fixedL, fixedD = tree(a, 288), tree(b, 30)
+					end
+					L, Dt = fixedL, fixedD
+				else
+					local nl, nd, nc = take(5) + 257, take(5) + 1, take(4) + 4
+					local c = {}
+					for i, o in ipairs({ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 }) do c[o] = i <= nc and take(3) or 0 end
+					local ct, all, i = tree(c, 19), {}, 0
+					while i < nl + nd do
+						local s = sym(ct)
+						if s < 16 then all[i] = s i += 1
+						else
+							local v, k = 0, 0
+							if s == 16 then v, k = all[i - 1], 3 + take(2) elseif s == 17 then k = 3 + take(3) else k = 11 + take(7) end
+							for _ = 1, k do all[i] = v i += 1 end
+						end
+					end
+					local dl = {}
+					for j = 0, nd - 1 do dl[j] = all[nl + j] end
+					L, Dt = tree(all, nl), tree(dl, nd)
+				end
+				while true do
+					local s = sym(L)
+					if s < 256 then w8(out, n, s) n += 1
+					elseif s == 256 then break
+					else
+						local l = LEN[s - 257] + (LENX[s - 257] > 0 and take(LENX[s - 257]) or 0)
+						local d = sym(Dt)
+						d = DIST[d] + (DISTX[d] > 0 and take(DISTX[d]) or 0)
+						if d >= l then buffer.copy(out, n, out, n - d, l) n += l
+						else for _ = 1, l do w8(out, n, r8(out, n - d)) n += 1 end end
+						if n % 512 < 8 then breathe() end
+					end
+				end
+			end
+		until last == 1
+		return out, n
+	end
+
+	-- a PNG file -> { w, h, px = buffer of red, green, blue, opacity }
+	local function u32(b, p) return r8(b, p) * 16777216 + r8(b, p + 1) * 65536 + r8(b, p + 2) * 256 + r8(b, p + 3) end
+	D.chunks = function(b)
+		local out, p = {}, 8
+		while p + 8 <= buffer.len(b) do
+			local n = u32(b, p)
+			out[#out + 1] = { kind = buffer.readstring(b, p + 4, 4), at = p + 8, n = n }
+			p += n + 12
+		end
+		return out
+	end
+	D.decode = function(file)
+		if string.sub(file, 2, 4) ~= "PNG" then error("not a PNG") end
+		local b = buffer.fromstring(file)
+		local w, h, depth, color, lace, pal, trans
+		local parts, total = {}, 0
+		for _, c in ipairs(D.chunks(b)) do
+			if c.kind == "IHDR" then w, h, depth, color, lace = u32(b, c.at), u32(b, c.at + 4), r8(b, c.at + 8), r8(b, c.at + 9), r8(b, c.at + 12)
+			elseif c.kind == "PLTE" then pal = c.at
+			elseif c.kind == "tRNS" then trans = c
+			elseif c.kind == "IDAT" then parts[#parts + 1] = c total += c.n end
+		end
+		if depth ~= 8 or lace ~= 0 then error("a kind of PNG this can't read") end
+		local z, at = buffer.create(total), 0
+		for _, c in ipairs(parts) do buffer.copy(z, at, b, c.at, c.n) at += c.n end
+		local ch = ({ [0] = 1, [2] = 3, [3] = 1, [4] = 2, [6] = 4 })[color]
+		local line = w * ch
+		local raw = D.inflate(z, 2, (line + 1) * h)
+		for y = 0, h - 1 do
+			local f, o, up = r8(raw, y * (line + 1)), y * (line + 1) + 1, (y - 1) * (line + 1) + 1
+			if f > 0 then
+				for x = 0, line - 1 do
+					local a = x >= ch and r8(raw, o + x - ch) or 0
+					local u = y > 0 and r8(raw, up + x) or 0
+					local add
+					if f == 1 then add = a elseif f == 2 then add = u elseif f == 3 then add = (a + u) // 2
+					else
+						local c = x >= ch and y > 0 and r8(raw, up + x - ch) or 0
+						local q = a + u - c
+						local pa, pb, pc = math.abs(q - a), math.abs(q - u), math.abs(q - c)
+						add = (pa <= pb and pa <= pc) and a or pb <= pc and u or c
+					end
+					w8(raw, o + x, band(r8(raw, o + x) + add, 255))
+				end
+			end
+			if y % 8 == 0 then breathe() end
+		end
+		local px = buffer.create(w * h * 4)
+		for y = 0, h - 1 do
+			for x = 0, w - 1 do
+				local s, t = y * (line + 1) + 1 + x * ch, (y * w + x) * 4
+				local r, g, bl, a
+				if color == 6 then r, g, bl, a = r8(raw, s), r8(raw, s + 1), r8(raw, s + 2), r8(raw, s + 3)
+				elseif color == 2 then r, g, bl, a = r8(raw, s), r8(raw, s + 1), r8(raw, s + 2), 255
+				elseif color == 3 then
+					local i = r8(raw, s)
+					r, g, bl, a = r8(b, pal + i * 3), r8(b, pal + i * 3 + 1), r8(b, pal + i * 3 + 2), trans and i < trans.n and r8(b, trans.at + i) or 255
+				else r = r8(raw, s) g, bl, a = r, r, color == 4 and r8(raw, s + 1) or 255 end
+				w8(px, t, r) w8(px, t + 1, g) w8(px, t + 2, bl) w8(px, t + 3, a)
+			end
+			if y % 8 == 0 then breathe() end
+		end
+		return { w = w, h = h, px = px }
+	end
+
+	-- packing: repeats are found with a small table of the last place every three bytes were seen; fixed codes ---------------------
+	local CRC = {}
+	for i = 0, 255 do local c = i for _ = 1, 8 do c = band(c, 1) == 1 and bxor(0xEDB88320, shr(c, 1)) or shr(c, 1) end CRC[i] = c end
+	local function rev(v, n) local o = 0 for _ = 1, n do o = o * 2 + band(v, 1) v = shr(v, 1) end return o end
+	local LC, LN = {}, {}
+	for i = 0, 287 do
+		if i < 144 then LC[i], LN[i] = rev(48 + i, 8), 8 elseif i < 256 then LC[i], LN[i] = rev(400 + i - 144, 9), 9
+		elseif i < 280 then LC[i], LN[i] = rev(i - 256, 7), 7 else LC[i], LN[i] = rev(192 + i - 280, 8), 8 end
+	end
+	local DC = {}
+	for i = 0, 29 do DC[i] = rev(i, 5) end
+	local LS = {}                                            -- match length -> its code
+	for i = 0, 28 do for l = LEN[i], math.min(LEN[i] + 2 ^ LENX[i] - 1, 258) do LS[l] = i end end
+	LS[258] = 28
+	local function distCode(d) local lo, hi = 0, 29 while lo < hi do local m = (lo + hi + 1) // 2 if DIST[m] <= d then lo = m else hi = m - 1 end end return lo end
+	D.deflate = function(src, n)
+		local out, o = buffer.create(n + n // 8 + 64), 0
+		local bits, have = 0, 0
+		local function put(v, k)
+			bits = bor(bits, shl(v, have)) have += k
+			while have >= 8 do w8(out, o, band(bits, 255)) o += 1 bits = shr(bits, 8) have -= 8 end
+		end
+		put(1, 1) put(1, 2)
+		local last = table.create(16384, -1)
+		local i = 0
+		while i < n do
+			local l, d = 0, 0
+			if i + 3 < n then
+				local a, b, c = r8(src, i), r8(src, i + 1), r8(src, i + 2)
+				local k = band(a * 2053 + b * 331 + c * 17, 16383) + 1
+				local p = last[k]
+				last[k] = i
+				if p >= 0 and i - p <= 32000 and r8(src, p) == a and r8(src, p + 1) == b and r8(src, p + 2) == c then
+					l = 3
+					local most = math.min(258, n - i)
+					while l < most and r8(src, p + l) == r8(src, i + l) do l += 1 end
+					d = i - p
+				end
+			end
+			if l >= 3 then
+				local s = LS[l]
+				put(LC[257 + s], LN[257 + s])
+				if LENX[s] > 0 then put(l - LEN[s], LENX[s]) end
+				local dc = distCode(d)
+				put(DC[dc], 5)
+				if DISTX[dc] > 0 then put(d - DIST[dc], DISTX[dc]) end
+				i += l
+			else
+				local v = r8(src, i)
+				put(LC[v], LN[v])
+				i += 1
+			end
+			if i % 256 < 4 then breathe() end
+		end
+		put(LC[256], LN[256])
+		if have > 0 then put(0, 8 - have) end
+		return out, o
+	end
+	-- the finished file; `note` is text stored inside it where no viewer shows it
+	D.encode = function(cv, note)
+		local w, h, px = cv.w, cv.h, cv.px
+		local line = w * 3
+		local raw = buffer.create((line + 1) * h)
+		for y = 0, h - 1 do
+			local o, s = y * (line + 1), y * line
+			if y == 0 then buffer.copy(raw, 1, px, 0, line)
+			else
+				w8(raw, o, 2)
+				for x = 0, line - 1 do w8(raw, o + 1 + x, band(r8(px, s + x) - r8(px, s + x - line), 255)) end
+			end
+			if y % 4 == 0 then breathe() end
+		end
+		local n = (line + 1) * h
+		local a, b = 1, 0
+		for i = 0, n - 1 do a += r8(raw, i) b += a if i % 3000 == 0 then a %= 65521 b %= 65521 breathe() end end
+		a %= 65521 b %= 65521
+		local z, zn = D.deflate(raw, n)
+		local out = { "\137PNG\r\n\26\n" }
+		local function chunk(kind, data)
+			local c = 0xFFFFFFFF
+			local body = kind .. data
+			local bb = buffer.fromstring(body)
+			for i = 0, #body - 1 do c = bxor(CRC[band(bxor(c, r8(bb, i)), 255)], shr(c, 8)) if i % 4096 == 0 then breathe() end end
+			out[#out + 1] = string.pack(">I4", #data) .. body .. string.pack(">I4", bxor(c, 0xFFFFFFFF))
+		end
+		chunk("IHDR", string.pack(">I4I4BBBBB", w, h, 8, 2, 0, 0, 0))
+		if note then chunk("knDt", note) end
+		chunk("IDAT", "\120\1" .. buffer.readstring(z, 0, zn) .. string.pack(">I4", b * 65536 + a))
+		chunk("IEND", "")
+		return table.concat(out)
+	end
+	D.note = function(file)
+		local b = buffer.fromstring(file)
+		for _, c in ipairs(D.chunks(b)) do if c.kind == "knDt" then return buffer.readstring(b, c.at, c.n) end end
+		return nil
+	end
+
+	-- the canvas --------------------------------------------------------------------------------------------------------------
+	local function rgb(c) return shr(c, 16), band(shr(c, 8), 255), band(c, 255) end
+	D.canvas = function(w, h, color)
+		local cv = { w = w, h = h, px = buffer.create(w * h * 3) }
+		local r, g, b = rgb(color or 0)
+		for x = 0, w - 1 do w8(cv.px, x * 3, r) w8(cv.px, x * 3 + 1, g) w8(cv.px, x * 3 + 2, b) end
+		for y = 1, h - 1 do buffer.copy(cv.px, y * w * 3, cv.px, 0, w * 3) end
+		return cv
+	end
+	local function blend(px, i, r, g, b, a)
+		if a >= 0.996 then w8(px, i, r) w8(px, i + 1, g) w8(px, i + 2, b) return end
+		w8(px, i, (r8(px, i) + (r - r8(px, i)) * a) // 1)
+		w8(px, i + 1, (r8(px, i + 1) + (g - r8(px, i + 1)) * a) // 1)
+		w8(px, i + 2, (r8(px, i + 2) + (b - r8(px, i + 2)) * a) // 1)
+	end
+	-- how much of a pixel lies inside a rounded box
+	local function cover(x, y, w, h, rad)
+		local dx = x < rad and rad - x - 0.5 or x >= w - rad and x - (w - rad) + 0.5 or 0
+		local dy = y < rad and rad - y - 0.5 or y >= h - rad and y - (h - rad) + 0.5 or 0
+		if dx <= 0 or dy <= 0 then return 1 end
+		return math.clamp(rad - math.sqrt(dx * dx + dy * dy) + 0.5, 0, 1)
+	end
+	-- a box; `to` fades into a second colour downwards, `rad` rounds it
+	D.box = function(cv, x, y, w, h, color, alpha, rad, to)
+		x, y, w, h = x // 1, y // 1, w // 1, h // 1
+		alpha, rad = alpha or 1, math.min(rad or 0, w / 2, h / 2)
+		local r, g, b = rgb(color)
+		local r2, g2, b2 = rgb(to or color)
+		for j = math.max(0, -y), math.min(h, cv.h - y) - 1 do
+			local t = h > 1 and j / (h - 1) or 0
+			local R, G, B = r + (r2 - r) * t, g + (g2 - g) * t, b + (b2 - b) * t
+			local edge = rad > 0 and (j < rad or j >= h - rad)
+			for i = math.max(0, -x), math.min(w, cv.w - x) - 1 do
+				local a = edge and alpha * cover(i, j, w, h, rad) or alpha
+				if a > 0 then blend(cv.px, ((y + j) * cv.w + x + i) * 3, R, G, B, a) end
+			end
+			if j % 8 == 0 then breathe() end
+		end
+	end
+	-- only its outline
+	D.frame = function(cv, x, y, w, h, color, alpha, rad, thick)
+		thick = thick or 1
+		local r, g, b = rgb(color)
+		for j = 0, h - 1 do
+			for i = 0, w - 1 do
+				local near = math.min(i, j, w - 1 - i, h - 1 - j)
+				if near >= math.max(thick, rad or 0) then
+					if i < w / 2 then continue end
+				else
+					local a = cover(i, j, w, h, rad or 0)
+					if i >= thick and j >= thick and i < w - thick and j < h - thick then a -= cover(i - thick, j - thick, w - 2 * thick, h - 2 * thick, math.max((rad or 0) - thick, 0)) end
+					if a > 0 and x + i >= 0 and x + i < cv.w and y + j >= 0 and y + j < cv.h then blend(cv.px, ((y + j) * cv.w + x + i) * 3, r, g, b, a * (alpha or 1)) end
+				end
+			end
+			if j % 8 == 0 then breathe() end
+		end
+	end
+	-- a picture fitted into a box, whole ("fit") or filling it; `dark` dims it, `rad` rounds the box
+	D.image = function(cv, im, x, y, w, h, o)
+		o = o or {}
+		local s = o.fill and math.max(w / im.w, h / im.h) or math.min(w / im.w, h / im.h)
+		local iw, ih = im.w * s, im.h * s
+		local ox, oy = (w - iw) / 2, (h - ih) * (o.top or 0.5)
+		local dim, al = 1 - (o.dark or 0), o.alpha or 1
+		for j = math.max(0, math.floor(oy)), math.min(h, math.ceil(oy + ih)) - 1 do
+			local v = math.clamp((j + 0.5 - oy) / s - 0.5, 0, im.h - 1)
+			local v0 = v // 1
+			local v1, fv = math.min(v0 + 1, im.h - 1), v - v0
+			local edge = o.rad and (j < o.rad or j >= h - o.rad)
+			for i = math.max(0, math.floor(ox)), math.min(w, math.ceil(ox + iw)) - 1 do
+				local X, Y = x + i, y + j
+				if X >= 0 and Y >= 0 and X < cv.w and Y < cv.h then
+					local u = math.clamp((i + 0.5 - ox) / s - 0.5, 0, im.w - 1)
+					local u0 = u // 1
+					local u1, fu = math.min(u0 + 1, im.w - 1), u - u0
+					local a00, a10, a01, a11 = (v0 * im.w + u0) * 4, (v0 * im.w + u1) * 4, (v1 * im.w + u0) * 4, (v1 * im.w + u1) * 4
+					local k00, k10, k01, k11 = (1 - fu) * (1 - fv) * r8(im.px, a00 + 3), fu * (1 - fv) * r8(im.px, a10 + 3), (1 - fu) * fv * r8(im.px, a01 + 3), fu * fv * r8(im.px, a11 + 3)
+					local a = k00 + k10 + k01 + k11
+					if a > 1 then
+						local px = im.px
+						local r = (r8(px, a00) * k00 + r8(px, a10) * k10 + r8(px, a01) * k01 + r8(px, a11) * k11) / a * dim
+						local g = (r8(px, a00 + 1) * k00 + r8(px, a10 + 1) * k10 + r8(px, a01 + 1) * k01 + r8(px, a11 + 1) * k11) / a * dim
+						local b = (r8(px, a00 + 2) * k00 + r8(px, a10 + 2) * k10 + r8(px, a01 + 2) * k01 + r8(px, a11 + 2) * k11) / a * dim
+						local c = a / 255 * al * (edge and cover(i, j, w, h, o.rad) or 1)
+						blend(cv.px, (Y * cv.w + X) * 3, r, g, b, c)
+					end
+				end
+			end
+			if j % 4 == 0 then breathe() end
+		end
+	end
+	D.line = function(cv, x0, y0, x1, y1, color, alpha, thick)
+		local r, g, b = rgb(color)
+		local half = (thick or 2) / 2
+		local dx, dy = x1 - x0, y1 - y0
+		local len2 = dx * dx + dy * dy
+		for y = math.max(0, math.floor(math.min(y0, y1) - half - 1)), math.min(cv.h - 1, math.ceil(math.max(y0, y1) + half + 1)) do
+			for x = math.max(0, math.floor(math.min(x0, x1) - half - 1)), math.min(cv.w - 1, math.ceil(math.max(x0, x1) + half + 1)) do
+				local t = len2 > 0 and math.clamp(((x - x0) * dx + (y - y0) * dy) / len2, 0, 1) or 0
+				local ex, ey = x - x0 - dx * t, y - y0 - dy * t
+				local a = math.clamp(half + 0.5 - math.sqrt(ex * ex + ey * ey), 0, 1)
+				if a > 0 then blend(cv.px, (y * cv.w + x) * 3, r, g, b, a * (alpha or 1)) end
+			end
+		end
+		breathe()
+	end
+	D.dot = function(cv, x, y, rad, color, alpha, ring)
+		local r, g, b = rgb(color)
+		for j = math.max(0, math.floor(y - rad - 1)), math.min(cv.h - 1, math.ceil(y + rad + 1)) do
+			for i = math.max(0, math.floor(x - rad - 1)), math.min(cv.w - 1, math.ceil(x + rad + 1)) do
+				local d = math.sqrt((i - x) ^ 2 + (j - y) ^ 2)
+				local a = math.clamp(rad + 0.5 - d, 0, 1)
+				if ring then a -= math.clamp(rad - ring + 0.5 - d, 0, 1) end
+				if a > 0 then blend(cv.px, (j * cv.w + i) * 3, r, g, b, a * (alpha or 1)) end
+			end
+		end
+	end
+	-- a filled four-cornered shape, for the floor plan
+	D.quad = function(cv, pts, color, alpha)
+		local r, g, b = rgb(color)
+		local top, bottom = math.huge, -math.huge
+		for _, p in ipairs(pts) do top = math.min(top, p[2]) bottom = math.max(bottom, p[2]) end
+		for y = math.max(0, math.ceil(top)), math.min(cv.h - 1, math.floor(bottom)) do
+			local lo, hi = math.huge, -math.huge
+			for i = 1, #pts do
+				local p, q = pts[i], pts[i % #pts + 1]
+				if (p[2] <= y and q[2] >= y or q[2] <= y and p[2] >= y) and p[2] ~= q[2] then
+					local x = p[1] + (y - p[2]) / (q[2] - p[2]) * (q[1] - p[1])
+					lo = math.min(lo, x) hi = math.max(hi, x)
+				end
+			end
+			for x = math.max(0, math.ceil(lo)), math.min(cv.w - 1, math.floor(hi)) do blend(cv.px, (y * cv.w + x) * 3, r, g, b, alpha or 1) end
+		end
+		breathe()
+	end
+
+	-- letters -----------------------------------------------------------------------------------------------------------------
+	local faces
+	D.loadFont = function(data)
+		local b = buffer.fromstring(data)
+		if string.sub(data, 1, 3) ~= "KF1" then error("not the letters file") end
+		local n, hl = r8(b, 3), buffer.readu32(b, 4)
+		local p, base = 8, 8 + hl
+		faces = {}
+		for _ = 1, n do
+			local f = { size = r8(b, p + 1), asc = r8(b, p + 2), line = r8(b, p + 3), g = {}, b = b }
+			faces[r8(b, p)] = f
+			local k = buffer.readu16(b, p + 4)
+			p += 6
+			for _ = 1, k do
+				f.g[buffer.readu16(b, p)] = { w = r8(b, p + 2), h = r8(b, p + 3), x = buffer.readi8(b, p + 4), y = buffer.readi8(b, p + 5), adv = buffer.readu16(b, p + 6) / 64, at = base + buffer.readu32(b, p + 8) }
+				p += 12
+			end
+		end
+	end
+	D.font = function(id) return faces[id] end
+	local function codes(s)
+		local t = {}
+		if not pcall(function() for _, c in utf8.codes(s) do t[#t + 1] = c end end) then t = {} for i = 1, #s do t[i] = string.byte(s, i) end end
+		return t
+	end
+	D.width = function(s, id)
+		local f, w = faces[id], 0
+		for _, c in ipairs(codes(tostring(s))) do local g = f.g[c] or f.g[63] w += g.adv end
+		return w
+	end
+	D.cut = function(s, id, most)
+		s = tostring(s)
+		if D.width(s, id) <= most then return s end
+		while #s > 1 and D.width(s .. "...", id) > most do s = string.sub(s, 1, #s - 1) end
+		return s .. "..."
+	end
+	-- lines that fit a width
+	D.wrap = function(s, id, most, lines)
+		local out, cur = {}, ""
+		for word in string.gmatch(tostring(s), "%S+") do
+			local try = cur == "" and word or cur .. " " .. word
+			if D.width(try, id) <= most then cur = try
+			else out[#out + 1] = cur cur = word if lines and #out >= lines then out[#out] = D.cut(out[#out] .. " " .. word .. " ...", id, most) return out end end
+		end
+		if cur ~= "" then out[#out + 1] = cur end
+		return out
+	end
+	D.text = function(cv, s, x, y, id, color, align, alpha)
+		s = tostring(s)
+		local f = faces[id]
+		local r, g, b = rgb(color or 0xFFFFFF)
+		if align == "right" then x -= D.width(s, id) elseif align == "center" then x -= D.width(s, id) / 2 end
+		for _, c in ipairs(codes(s)) do
+			local q = f.g[c] or f.g[63]
+			local X, Y = (x + q.x + 0.5) // 1, y // 1 + q.y
+			for j = 0, q.h - 1 do
+				if Y + j >= 0 and Y + j < cv.h then
+					for i = 0, q.w - 1 do
+						local a = r8(f.b, q.at + j * q.w + i)
+						if a > 0 and X + i >= 0 and X + i < cv.w then blend(cv.px, ((Y + j) * cv.w + X + i) * 3, r, g, b, a / 255 * (alpha or 1)) end
+					end
+				end
+			end
+			x += q.adv
+		end
+		breathe()
+		return x
+	end
+end
+
+------------------------------------------------------------------------------------------------ what happened in a run
+-- Everything the reports tell: who did what, what dropped and what became of it, where it walked and where it got stuck.
+do
+	local flat = Vector3.new(1, 0, 1)
+	local R
+	E.run = function() return R end
+	local function now() return Workspace:GetServerTimeNow() end
+	local function r1(x) return math.floor(x * 10 + 0.5) / 10 end
+	local function roomAt(pos)
+		local best, d
+		for _, r in ipairs(E.rooms()) do
+			local p = r.model:FindFirstChild("startPart") or r.model:FindFirstChild("checkPoint")
+			if p and p:IsA("BasePart") then local x = ((p.Position - pos) * flat).Magnitude if not d or x < d then best, d = r, x end end
+		end
+		return best and (best.boss and "boss room" or "room " .. tostring(best.order)) or "?"
+	end
+	local function gameStat(kind)                             -- the game's own count, for everyone in the dungeon
+		local s = Workspace:FindFirstChild("stats")
+		s = s and s:FindFirstChild(kind)
+		local out = {}
+		for _, v in ipairs(s and s:GetChildren() or {}) do if v:IsA("ValueBase") then out[v.Name] = tonumber(v.Value) or 0 end end
+		return out
+	end
+	E.gameStat = gameStat
+
+	-- places it got stuck in before, on any account of this PC: kept per dungeon, and walked round from the second time on
+	local STUCK = CACHE .. "/kenan/stuck.json"
+	local spots = {}
+	pcall(function() spots = HttpService:JSONDecode(readfile(STUCK)) end)
+	if type(spots) ~= "table" then spots = {} end
+	E.stuckSpots = function(name) return type(spots[name]) == "table" and spots[name] or {} end
+	local function remember(name, s)
+		pcall(function() spots = HttpService:JSONDecode(readfile(STUCK)) end)         -- another client may have written meanwhile
+		if type(spots) ~= "table" then spots = {} end
+		spots[name] = type(spots[name]) == "table" and spots[name] or {}
+		local key
+		for k, o in pairs(spots[name]) do if math.abs(o.x - s.x) < 7 and math.abs(o.z - s.z) < 7 then key = k break end end
+		key = key or ("%d,%d"):format(s.x, s.z)
+		local o = spots[name][key] or { x = s.x, z = s.z, n = 0, sec = 0, most = 0, room = s.room }
+		o.n += 1; o.sec = r1(o.sec + s.sec); o.most = math.max(o.most, s.sec); o.last = os.time()
+		if s.ax then o.ax, o.ay, o.az = s.ax, s.ay, s.az end
+		spots[name][key] = o
+		pcall(writefile, STUCK, HttpService:JSONEncode(spots))
+		return o
+	end
+
+	local rewards, shout = {}, {}
+	local ev = E.remote("cloneRewardGui")
+	if ev and ev:IsA("RemoteEvent") then
+		root:add(ev.OnClientEvent:Connect(function(d) if type(d) == "table" and not d.isDailyReward then rewards[#rewards + 1] = { at = os.clock(), d = d } end end))
+	end
+	ev = E.remote("AnnounceDrop")
+	if ev and ev:IsA("RemoteEvent") then
+		root:add(ev.OnClientEvent:Connect(function(t, rarity) if type(t) == "string" then shout[#shout + 1] = { at = os.clock(), text = t, rarity = tostring(rarity) } end end))
+	end
+	local KIND = { weapons = "weapon", chests = "chest", helmets = "helmet", abilities = "ability" }
+	local function owned()
+		local b, t = E.bag(true), {}
+		if not b then return nil end
+		for box in pairs(KIND) do for key, it in pairs(b[box] or {}) do if type(it) == "table" then t[it.UniqueItemID or (box .. key)] = { box = box, key = key, it = it } end end end
+		return t
+	end
+
+	local function begin()
+		local info = E.runInfo() or {}
+		local _, hum = E.me()
+		R = { id = tostring(info.dungeonMatchID or game.JobId), dungeon = info.dungeonName or E.world("dungeonName", "?"), diff = info.difficulty or "?",
+			mod = info.modifier or "None", hardcore = E.world("hardcore", false) == true, at = now(), clock = os.clock(), time = os.time(),
+			level = E.stat("Level"), gold = E.stat("Gold"), xp = E.session.xp, low = 1, fight = 0, most = hum and hum.MaxHealth or 0,
+			route = {}, stuck = {}, hurt = {}, pulls = {}, kills = {}, rooms = {}, deaths = 0 }
+		task.spawn(function() local r, had = R, owned() r.had = had end)
+		-- what's known to be impassable here from earlier runs
+		for _, s in pairs(E.stuckSpots(R.dungeon)) do if s.n >= 2 and s.ax then E.avoid(Vector3.new(s.ax, s.ay or 3, s.az)) R.known = (R.known or 0) + 1 end end
+	end
+	E.newRun = function() R = nil end
+	E.onStuck = function(pos, sec, ahead)
+		if not R then return end
+		local s = { x = math.floor(pos.X), z = math.floor(pos.Z), sec = r1(sec), room = roomAt(pos), t = r1(os.clock() - R.clock) }
+		if ahead then s.ax, s.ay, s.az = r1(ahead.X), r1(ahead.Y), r1(ahead.Z) end
+		local o = remember(R.dungeon, s)
+		s.before = o.n - 1
+		R.stuck[#R.stuck + 1] = s
+	end
+	E.onPulled = function(far, what)
+		local _, _, hrp = E.me()
+		if R and hrp then R.pulls[#R.pulls + 1] = { x = math.floor(hrp.Position.X), z = math.floor(hrp.Position.Z), far = math.floor(far), what = what, t = r1(os.clock() - R.clock) } end
+	end
+	E.onHurt = function(loss, pos)
+		if not R then return end
+		local _, k = E.hot(pos)
+		local by = k and k.name
+		if not by then
+			for _, f in ipairs(E.foes(0.2)) do if (f.pos - pos).Magnitude < 9 then by = f.m.Name .. ", up close" break end end
+		end
+		if #R.hurt < 60 then R.hurt[#R.hurt + 1] = { x = math.floor(pos.X), z = math.floor(pos.Z), loss = math.floor(loss + 0.5), by = by or "something unseen", t = r1(os.clock() - R.clock) } end
+	end
+	-- whose kill: the one who hit it last. Each Kenan notes when its own skills and swings went to an enemy; the report
+	-- settles kills that two of them noted
+	local touched = setmetatable({}, { __mode = "k" })
+	local aimed = {}                                         -- where your last attacks went: what stood right beside it got hit too
+	E.casted = function(_, p)
+		if not p then return end
+		for _, m in ipairs(p.who or {}) do touched[m] = now() end
+		table.insert(aimed, 1, { at = now(), p = p.at })
+		aimed[6] = nil
+	end
+	E.swung = function(m) touched[m] = now() end
+	E.onDeath = function(m, pos)
+		local t = touched[m]
+		if not t or now() - t >= 3.5 then
+			for _, a in ipairs(aimed) do if now() - a.at < 2.5 and ((a.p - pos) * flat).Magnitude < 13 then t = a.at break end end
+			if #Players:GetPlayers() == 1 then t = now() end      -- alone, it can only have been you
+		end
+		if R and not R.over and t and now() - t < 3.5 and #R.kills < 600 then
+			R.kills[#R.kills + 1] = { math.floor(pos.X), math.floor(pos.Z), r1(now() - 1.7e9), r1(t - 1.7e9), m:FindFirstChild("boss") and 1 or string.find(string.lower(m.Name), "giant", 1, true) and 1 or 0 }
+		end
+	end
+
+	-- what becomes of a drop: the same rules the gear page follows, put into words
+	local RANK = { common = 1, uncommon = 2, rare = 3, epic = 4, legendary = 5, ultimate = 6 }
+	local function decide(box, key, it)
+		local level, mage = E.stat("Level"), E.isMage()
+		local needs = tonumber(it.levelReq) or 0
+		if box == "abilities" then
+			for slot, on in pairs(type(it.equipped) == "table" and it.equipped or {}) do if on == true then return "worn", "Put in your " .. string.upper(slot) .. " slot" end end
+			local i = E.skill(it.name)
+			if i.side and i.side ~= E.class() then return E.willSell("abilities", it) and "sell" or "keep", "For a " .. string.lower(i.side) .. ", not for you" end
+			if needs > level then return "keep", "Waits for level " .. needs end
+			if E.willSell("abilities", it) then return "sell", "Sold on the next lobby visit" end
+			return "keep", i.kind ~= "spell" and "A " .. i.kind .. " skill, yours to place" or "Your own skills do more"
+		end
+		if it.equipped == true then return "worn", "Put on: better than what you wore" end
+		local by = E.betterBy(box, it)
+		if by and needs > level then return "keep", ("Waits for level %d, %s better"):format(needs, by) end
+		if by then return "keep", by .. " better, waiting to be put on" end
+		if E.willSell(box, it) then return "sell", ("Sold on the next lobby visit, %s gold"):format(E.short(tonumber(it.sellPrice) or 0)) end
+		if not GS.autoSell then return "keep", "Not better; selling is off, worth " .. E.short(tonumber(it.sellPrice) or 0) end
+		return "keep", (RANK[string.lower(tostring(it.rarity))] or 9) > (RANK[GS.sellUpTo] or 1) and "Not better, but rarer than you sell" or "Not better"
+	end
+	local function drops(had)
+		local out, seen = {}, {}
+		local have = had and owned()
+		if have then
+			if GS.autoEquip then
+				local new = false
+				for id in pairs(have) do if not had[id] then new = true end end
+				if new then pcall(E.equipBetter) have = owned() or have end
+			end
+			for id, o in pairs(have) do
+				if not had[id] then
+					local it = o.it
+					local todo, why = decide(o.box, o.key, it)
+					out[#out + 1] = { name = it.name, kind = KIND[o.box], rarity = string.lower(tostring(it.rarity or "common")), image = tostring(it.imageId or ""), sp = tonumber(it.spellPower), pp = tonumber(it.physicalDamage or it.physicalPower),
+						hp = tonumber(it.health), up = tonumber(it.currentUpgrade), max = tonumber(it.maxUpgrades), level = tonumber(it.levelReq), sell = tonumber(it.sellPrice), text = it.description, todo = todo, why = why }
+					seen[it.name] = (seen[it.name] or 0) + 1
+				end
+			end
+		end
+		-- shown as a reward, but not found in the bag (it was full, or the bag couldn't be read)
+		for _, r in ipairs(rewards) do
+			for _, it in pairs(type(r.d.items) == "table" and r.d.items or {}) do
+				local n = type(it) == "table" and (it.itemName or it.name)
+				-- gold and the like come as items too; those are counted elsewhere
+				if n and (tostring(it.imageId or "") ~= "" or it.rarity) and string.lower(n) ~= "gold" then
+					if (seen[n] or 0) > 0 then seen[n] -= 1
+					else out[#out + 1] = { name = tostring(n), kind = tostring(it.itemType or "item"), rarity = string.lower(tostring(it.rarity or "common")), image = tostring(it.imageId or ""), todo = "keep", why = have and "Not in your bag: it may be full" or "Couldn't read your bag" } end
+				end
+			end
+		end
+		table.sort(out, function(a, b) local x, y = RANK[a.rarity] or 0, RANK[b.rarity] or 0 if x ~= y then return x > y end return a.name < b.name end)
+		return out
+	end
+
+	-- the run is over: put everything together and hand it on
+	local function finish(won)
+		local r = R
+		r.over = true
+		r.sec = os.clock() - r.clock
+		local t = os.clock()
+		while won and #rewards == 0 and os.clock() - t < 7 and E.alive() do task.wait(0.2) end
+		if #rewards > 0 then task.wait(1) end
+		local list = drops(r.had)
+		local taken, dealt = gameStat("taken")[LocalPlayer.Name] or 0, gameStat("dealt")[LocalPlayer.Name] or 0
+		local money = {}
+		local gold = 0
+		for _, w in ipairs(rewards) do
+			gold += tonumber(w.d.gold) or 0
+			for k, v in pairs(type(w.d.eventCurrency) == "table" and w.d.eventCurrency or {}) do if type(v) == "number" and v > 0 then money[tostring(k)] = (money[tostring(k)] or 0) + v end end
+		end
+		local xp = E.session.xp - r.xp
+		E.noteRun({ name = r.dungeon, diff = r.diff, mod = r.mod, won = won, taken = taken, low = r.low, sec = r.sec, fight = r.fight, xp = xp, dealt = dealt })
+		local route = {}
+		for i, p in ipairs(r.route) do route[i] = p end
+		local part = { v = 1, id = r.id, uid = LocalPlayer.UserId, name = LocalPlayer.Name, shown = LocalPlayer.DisplayName, class = E.class(), level = { r.level, E.stat("Level") }, won = won,
+			dungeon = r.dungeon, diff = r.diff, mod = r.mod, hardcore = r.hardcore, image = r.image, sec = r1(r.sec), time = r.time, xp = math.floor(xp), gold = math.floor(math.max(gold, 0)), money = money,
+			kills = r.kills, drops = list, dealt = dealt, taken = taken, healed = gameStat("healed")[LocalPlayer.Name] or 0, low = r1(r.low * 100), deaths = r.deaths,
+			all = { dealt = gameStat("dealt"), taken = gameStat("taken"), healed = gameStat("healed") }, skills = E.kit().names, next = GF.replayText, runs = E.session.runs, plan = GS.fullAuto and GF.whyText or nil }
+		local path = { v = 1, id = r.id, uid = LocalPlayer.UserId, name = LocalPlayer.Name, class = E.class(), won = won, dungeon = r.dungeon, diff = r.diff, sec = r1(r.sec), time = r.time, route = route, stuck = r.stuck, hurt = r.hurt, pulls = r.pulls,
+			rooms = r.rooms, blinks = E.blinks, plans = E.plans, planMs = E.plans > 0 and math.floor(E.planTime / E.plans * 1000) or 0, noPlans = E.noPlans, speed = math.min(GS.walkSpeed, E.speedCap), grounded = E.grounded, known = r.known or 0,
+			idle = r1(r.idle or 0), walked = math.floor(r.walked or 0) }
+		if E.report then E.report(part, path) end
+	end
+	E.finishRun = finish
+
+	local lastPos, lastRoom, roomAtT, wasDead = nil, nil, 0, false
+	task.spawn(function()
+		while E.alive() do
+			pcall(function()
+				if E.inLobby() then return end
+				if not R and E.world("start", false) == true and E.world("dungeonProgress", "") ~= "bossKilled" then begin() end
+				if not R or R.over then return end
+				local _, hum, hrp = E.me()
+				if hum then
+					wasDead = false
+					R.low = math.min(R.low, hum.Health / math.max(hum.MaxHealth, 1))
+					local p = hrp.Position
+					if not lastPos or ((p - lastPos) * flat).Magnitude > 4 then
+						if lastPos then R.walked = (R.walked or 0) + math.min(((p - lastPos) * flat).Magnitude, 40) end
+						lastPos = p
+						if #R.route < 900 then R.route[#R.route + 1] = { math.floor(p.X), math.floor(p.Z), math.floor(os.clock() - R.clock) } end
+					elseif GS.farm then R.idle = (R.idle or 0) + 0.25 end
+					for _, f in ipairs(E.foes(0.3)) do if ((f.pos - p) * flat).Magnitude < 40 then R.fight += 0.25 break end end
+					local n = roomAt(p)
+					if n ~= lastRoom then
+						if lastRoom then R.rooms[#R.rooms + 1] = { lastRoom, r1(os.clock() - roomAtT) } end
+						lastRoom, roomAtT = n, os.clock()
+					end
+				elseif not wasDead then wasDead = true; R.deaths += 1 end
+				if E.world("dungeonProgress", "") == "bossKilled" then
+					if lastRoom then R.rooms[#R.rooms + 1] = { lastRoom, r1(os.clock() - roomAtT) } end
+					R.over = true
+					task.spawn(function() local ok, err = pcall(finish, true) if not ok then elog("run report failed: " .. tostring(err)) end end)
+				end
+			end)
+			task.wait(0.25)
+		end
+	end)
+	ev = E.remote("loadFailedGui")
+	if ev then
+		root:add(ev.OnClientEvent:Connect(function()
+			if R and not R.over then R.over = true task.spawn(function() local ok, err = pcall(finish, false) if not ok then elog("run report failed: " .. tostring(err)) end end) end
+		end))
+	end
+	-- the dungeon's picture, for the top of the report
+	E.job(6, function()
+		if R and not R.image and not E.inLobby() then local st = E.dungeonStats(R.dungeon) R.image = st and st.imageId or "" end
+	end)
+end
+
+------------------------------------------------------------------------------------------------ reports
+-- Two webhooks: one picture per run with everybody's results and drops, and one about the way it took. One message per run,
+-- however many accounts play it: on one PC they put their parts in a folder and one of them sends; on several PCs the first
+-- message is found again through the webhook itself, and the others' parts are added to it.
+do
+	GS.hookRun, GS.hookPath, GS.sendRuns, GS.sendPaths, GS.pathWhen, GS.mergePCs = "", "", true, true, "Every Run", true
+	GF.PATHWHEN = { "Every Run", "Only When It Got Stuck" }
+	GF.reportText, GF.pathText = "-", "-"
+	local D = E.draw
+	local DIR = CACHE .. "/kenan/runs"
+	local FONT = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/kenan/font.bin"
+	local ask = request or http_request or (syn and syn.request)
+	E.canReport = ask ~= nil
+	local function folder(d) pcall(function() if not isfolder(d) then makefolder(d) end end) end
+	local function read(f) local ok, s = pcall(function() return isfile(f) and readfile(f) or nil end) return ok and s or nil end
+	local function json(s) local ok, d = pcall(function() return HttpService:JSONDecode(s) end) return ok and type(d) == "table" and d or nil end
+	E.goodHook = function(u)
+		if type(u) ~= "string" then return false end
+		local host, rest = string.match(u, "^https://([%w%.]+)(/.+)$")
+		if host then
+			return (host == "discord.com" or host == "discordapp.com" or host == "canary.discord.com" or host == "ptb.discord.com") and string.match(rest, "^/api/v?%d*/?webhooks/%d+/[%w_%-]+$") ~= nil
+		end
+		return string.match(u, "^http://127%.0%.0%.1:%d+/webhooks/%d+/[%w_%-]+$") ~= nil      -- your own PC, for trying things out
+	end
+
+	-- pictures from Roblox, kept in the cache folder ---------------------------------------------------------------------------
+	local ready = false
+	local function letters()
+		if ready then return end
+		local f = CACHE .. "/kenan/font.bin"
+		local s = read(f)
+		if not s or string.sub(s, 1, 3) ~= "KF1" then
+			s = game:HttpGet(FONT)
+			if string.sub(s, 1, 3) ~= "KF1" then error("couldn't get the letters") end
+			pcall(writefile, f, s)
+		end
+		D.loadFont(s)
+		ready = true
+	end
+	local pics = {}
+	local function picture(kind, id, size)                   -- "asset" or "head"
+		id = string.match(tostring(id), "(%d+)%D*$")
+		if not id then return nil end
+		local key = kind .. "_" .. id .. "_" .. size
+		if pics[key] ~= nil then return pics[key] or nil end
+		local f = CACHE .. "/kenan/icons/" .. key .. ".png"
+		local s = read(f)
+		pcall(function()
+			if not s then
+				folder(CACHE .. "/kenan/icons")
+				local url = kind == "head" and "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=" .. id .. "&size=" .. size .. "&format=Png&isCircular=false"
+					or "https://thumbnails.roblox.com/v1/assets?assetIds=" .. id .. "&size=" .. size .. "&format=Png"
+				for _ = 1, 3 do
+					local d = json(game:HttpGet(url))
+					local e = d and d.data and d.data[1]
+					if e and e.state == "Completed" and e.imageUrl then s = game:HttpGet(e.imageUrl) break end
+					if not e or e.state ~= "Pending" then break end
+					task.wait(0.7)
+				end
+				if s and string.sub(s, 2, 4) == "PNG" then pcall(writefile, f, s) else s = nil end
+			end
+		end)
+		local ok, im = pcall(function() return s and D.decode(s) end)
+		pics[key] = ok and im or false
+		return pics[key] or nil
+	end
+
+	-- colours --------------------------------------------------------------------------------------------------------------------
+	local BG, CARD, EDGE, INK, SOFT, FAINT = 0x0A0A0C, 0x141417, 0x26262C, 0xF4F4F6, 0xA3A3AD, 0x7A7A86
+	local RARE = { common = { 0x9A9A9A, 0x2A2A2C }, uncommon = { 0x5BC250, 0x17301A }, rare = { 0x4B6DE0, 0x141C40 }, epic = { 0xA850C0, 0x2C1235 }, legendary = { 0xF49A09, 0x3D2606 }, ultimate = { 0xFF2A2A, 0x400A0A } }
+	local DIFF = { Easy = 0x3FA34C, Medium = 0xB8922A, Hard = 0xD0682A, Insane = 0xC93A36, Nightmare = 0x8B3AD0 }
+	local TODO = { worn = { 0x3DBB6B, "WEARING" }, keep = { 0x6C93F5, "KEPT" }, sell = { 0xE0A63A, "SELL" } }
+	local GREEN, RED, PURPLE, GOLD = 0x4FD07A, 0xFF4B55, 0xB026FF, 0xF2C14E
+	local short = E.short
+	local function clock(s) s = math.floor(s + 0.5) return s >= 60 and ("%dm %02ds"):format(s // 60, s % 60) or s .. "s" end
+	local function chip(cv, x, y, s, color)
+		local w = math.ceil(D.width(s, 7)) + 22
+		D.box(cv, x, y, w, 24, color, 1, 12)
+		D.text(cv, s, x + 11, y + 3, 7, 0xFFFFFF)
+		return x + w + 8
+	end
+	local function upper(s) return string.upper(tostring(s)) end
+	local function header(cv, W, H, r, kicker, image)
+		local im = image and image ~= "" and picture("asset", image, "768x432")
+		if im then D.image(cv, im, 0, 0, W, H, { fill = true, dark = 0.1 }) else D.box(cv, 0, 0, W, H, 0x2A1238, 1, 0, BG) end
+		for y = 0, H - 1 do D.box(cv, 0, y, W, 1, BG, math.clamp((y / H) ^ 1.5 * 1.05 + 0.1, 0, 1)) end
+		D.box(cv, 0, 0, W, 4, DIFF[r.diff] or PURPLE)
+		D.text(cv, "KENAN", 36, 26, 3, INK)
+		D.text(cv, kicker, 36 + D.width("KENAN", 3) + 12, 31, 1, INK, nil, 0.7)
+		D.text(cv, r.dungeon, 34, H - 106, 5, INK)
+		local x = chip(cv, 36, H - 44, upper(r.diff), DIFF[r.diff] or PURPLE)
+		if r.mod and r.mod ~= "None" then x = chip(cv, x, H - 44, upper(r.mod), 0x4660FF) end
+		if r.hardcore then x = chip(cv, x, H - 44, "HARDCORE", 0xB42D2D) end
+		x = chip(cv, x, H - 44, r.won and "CLEARED" or "FAILED", r.won and 0x1F7A41 or 0x8E2430)
+		chip(cv, x, H - 44, clock(r.sec), 0x2B2B33)
+	end
+
+	-- who gets which kill: the same death noted by two of them goes to the one who hit it last
+	local function settle(parts)
+		local all = {}
+		for i, p in ipairs(parts) do
+			p.count, p.bosses = 0, 0
+			for _, k in ipairs(p.kills or {}) do all[#all + 1] = { i = i, x = k[1], z = k[2], at = k[3], hit = k[4], boss = k[5] == 1 } end
+		end
+		table.sort(all, function(a, b) return a.at < b.at end)
+		for i, a in ipairs(all) do
+			if not a.gone then
+				for j = i + 1, #all do
+					local b = all[j]
+					if b.at - a.at > 1.5 then break end
+					if not b.gone and b.i ~= a.i and math.abs(a.x - b.x) < 6 and math.abs(a.z - b.z) < 6 then
+						if b.hit > a.hit then a.i = b.i; a.hit = b.hit end
+						b.gone = true
+					end
+				end
+				local p = parts[a.i]
+				p.count += 1
+				if a.boss then p.bosses += 1 end
+			end
+		end
+	end
+	E.settleKills = settle
+
+	local function drawRun(parts)
+		letters()
+		local W, PAD, COLS = 1000, 28, 2
+		local r = parts[1]
+		settle(parts)
+		local CW = (W - PAD * 2 - 24 - 12 * (COLS - 1)) // COLS
+		local DH, HEAD = 148, 236
+		local H = HEAD + 16
+		for _, p in ipairs(parts) do
+			p.h = 118 + (#p.drops > 0 and math.ceil(#p.drops / COLS) * (DH + 12) or 40)
+			H += p.h + 16
+		end
+		H += 44
+		local cv = D.canvas(W, H, BG)
+		header(cv, W, HEAD, r, "run report", r.image)
+		-- what the whole party got
+		local kills, xp, gold, items = 0, 0, 0, 0
+		for _, p in ipairs(parts) do kills += p.count; xp += p.xp; gold += p.gold; items += #p.drops end
+		local x = W - 36
+		for _, s in ipairs({ { "DROPS", tostring(items) }, { "GOLD", short(gold) }, { "XP", short(xp) }, { "KILLS", tostring(kills) } }) do
+			local w = math.max(D.width(s[2], 4), D.width(s[1], 7))
+			D.text(cv, s[2], x, HEAD - 100, 4, INK, "right")
+			D.text(cv, s[1], x, HEAD - 62, 7, SOFT, "right")
+			x -= w + 34
+		end
+		local y = HEAD + 16
+		for _, p in ipairs(parts) do
+			D.box(cv, PAD, y, W - PAD * 2, p.h, CARD, 1, 18)
+			D.frame(cv, PAD, y, W - PAD * 2, p.h, EDGE, 1, 18, 1)
+			local head = picture("head", p.uid, "150x150")
+			D.box(cv, PAD + 18, y + 18, 76, 76, 0x3A2150, 1, 16, 0x1A1024)
+			if head then D.image(cv, head, PAD + 18, y + 18, 76, 76, { fill = true, rad = 16 }) end
+			D.text(cv, D.cut(p.shown or p.name, 4, 250), PAD + 110, y + 14, 4, INK)
+			local e = D.text(cv, ("%s  ·  level %d"):format(p.class, p.level[1]), PAD + 111, y + 54, 1, SOFT)
+			if p.level[2] > p.level[1] then D.text(cv, "  up to " .. p.level[2], e, y + 54, 2, GREEN) end
+			if p.deaths and p.deaths > 0 then D.text(cv, ("died %d time%s"):format(p.deaths, p.deaths == 1 and "" or "s"), PAD + 111, y + 77, 6, RED)
+			else D.text(cv, ("lowest health %d%%"):format(math.floor(p.low or 100)), PAD + 111, y + 77, 6, FAINT) end
+			-- its numbers
+			local nums = { { "KILLS", tostring(p.count), INK }, { "DAMAGE", short(p.dealt), INK }, { "TAKEN", short(p.taken), p.taken > 0 and RED or GREEN }, { "HEALED", short(p.healed), INK }, { "XP", short(p.xp), INK }, { "GOLD", short(p.gold), GOLD } }
+			for k, v in pairs(p.money or {}) do if #nums < 7 then nums[#nums + 1] = { upper(string.sub(k, 1, 8)), short(v), 0x8FD8FF } end end
+			local from = PAD + 372
+			local each = (W - PAD - 18 - from) / #nums
+			for i, n in ipairs(nums) do
+				D.text(cv, n[2], from + each * (i - 0.5), y + 30, 3, n[3], "center")
+				D.text(cv, n[1], from + each * (i - 0.5), y + 62, 7, FAINT, "center")
+				if i > 1 then D.box(cv, from + each * (i - 1), y + 34, 1, 46, EDGE) end
+			end
+			local top = y + 110
+			if #p.drops == 0 then D.text(cv, "Nothing dropped this time.", PAD + 22, top + 4, 1, FAINT) end
+			for i, d in ipairs(p.drops) do
+				local c = RARE[d.rarity] or RARE.common
+				local X, Y = PAD + 12 + ((i - 1) % COLS) * (CW + 12), top + ((i - 1) // COLS) * (DH + 12)
+				D.box(cv, X, Y, CW, DH, 0x1B1B20, 1, 14)
+				-- the picture as the game shows it: on its rarity's colour
+				D.box(cv, X + 10, Y + 10, 92, 92, c[1], 1, 12, c[2])
+				D.frame(cv, X + 10, Y + 10, 92, 92, c[1], 1, 12, 2)
+				local im = d.image ~= "" and picture("asset", d.image, "150x150")
+				if im then D.image(cv, im, X + 18, Y + 18, 76, 76) else D.text(cv, "?", X + 56, Y + 34, 4, INK, "center") end
+				local tx, tw = X + 112, CW - 122
+				local ly = Y + 8
+				for _, l in ipairs(D.wrap(d.name, 2, tw, 2)) do D.text(cv, l, tx, ly, 2, INK) ly += 20 end
+				D.text(cv, upper(d.rarity) .. "  " .. d.kind, tx, ly + 1, 7, c[1])
+				ly += 21
+				local st = {}
+				if d.pp then st[#st + 1] = short(d.pp) .. " physical" end
+				if d.sp then st[#st + 1] = short(d.sp) .. " spell" end
+				if d.hp then st[#st + 1] = short(d.hp) .. " health" end
+				if d.max then st[#st + 1] = ("%d/%d upgrades"):format(d.up or 0, d.max) end
+				if d.level then st[#st + 1] = "level " .. d.level end
+				if d.sell then st[#st + 1] = "sells for " .. short(d.sell) end
+				local say = table.concat(st, " · ")
+				if d.kind == "ability" and d.text then say = d.text .. (d.level and " Level " .. d.level .. "." or "") end
+				for _, l in ipairs(D.wrap(say, 6, tw, math.max((Y + 108 - ly) // 16, 1))) do D.text(cv, l, tx, ly, 6, SOFT) ly += 16 end
+				-- and what became of it
+				local t = TODO[d.todo] or TODO.keep
+				D.box(cv, X + 10, Y + DH - 34, CW - 20, 25, t[1], 0.16, 8)
+				D.box(cv, X + 10, Y + DH - 34, 4, 25, t[1], 1, 2)
+				local ex = D.text(cv, t[2], X + 22, Y + DH - 30, 7, t[1])
+				D.text(cv, D.cut(d.why, 6, X + CW - 18 - ex - 8), ex + 8, Y + DH - 30, 6, INK)
+			end
+			y += p.h + 16
+		end
+		local foot = ("Run %d of this session"):format(r.runs or 1) .. (r.next and r.next ~= "-" and "   ·   next: " .. r.next or "")
+		D.text(cv, D.cut(foot, 6, W - 2 * PAD - 200), PAD + 4, H - 34, 6, FAINT)
+		D.text(cv, os.date("%d %b %Y  %H:%M", r.time), W - PAD - 4, H - 34, 6, FAINT, "right")
+		return cv
+	end
+	E.drawRun = drawRun
+
+	-- the way it took ------------------------------------------------------------------------------------------------------------
+	local HUES = { PURPLE, 0x38C6F4, 0xF4B638, 0x5BE08A, 0xFF7AC6 }
+	local BLUE = 0x38C6F4
+	local function floorPlan()
+		local out = {}
+		local d = Workspace:FindFirstChild("dungeon")
+		if not d then return out end
+		for i, o in ipairs(d:GetDescendants()) do
+			if o:IsA("BasePart") and o.CanCollide and o.Transparency < 1 and math.max(o.Size.X, o.Size.Y, o.Size.Z) > 12 and #out < 900 then
+				local c, s = o.CFrame, o.Size
+				-- whichever side lies flat; tall things are walls
+				local a, b, h = c.RightVector * s.X / 2, c.LookVector * s.Z / 2, s.Y
+				if math.abs(c.UpVector.Y) <= 0.7 then
+					if math.abs(c.RightVector.Y) > 0.7 then a, h = c.UpVector * s.Y / 2, s.X else b, h = c.UpVector * s.Y / 2, s.Z end
+				end
+				local p = c.Position
+				local r = { p.X + a.X + b.X, p.Z + a.Z + b.Z, p.X + a.X - b.X, p.Z + a.Z - b.Z, p.X - a.X - b.X, p.Z - a.Z - b.Z, p.X - a.X + b.X, p.Z - a.Z + b.Z }
+				for k = 1, 8 do r[k] = math.floor(r[k] + 0.5) end
+				out[#out + 1] = { r = r, wall = h > 6 }
+			end
+			if i % 400 == 0 then D.breathe() end
+		end
+		table.sort(out, function(a, b) return not a.wall and b.wall end)
+		return out
+	end
+	E.floorPlan = floorPlan
+	local function drawPath(parts, plan)
+		letters()
+		local W, HEAD, PAD = 1000, 200, 28
+		local r = parts[1]
+		local x0, x1, z0, z1 = math.huge, -math.huge, math.huge, -math.huge
+		for _, p in ipairs(parts) do for _, q in ipairs(p.route) do x0, x1, z0, z1 = math.min(x0, q[1]), math.max(x1, q[1]), math.min(z0, q[2]), math.max(z1, q[2]) end end
+		if x0 > x1 then x0, x1, z0, z1 = -10, 10, -10, 10 end
+		x0 -= 45; x1 += 45; z0 -= 45; z1 += 45
+		-- the long side lies across
+		local turned = (z1 - z0) > (x1 - x0)
+		local wide, tall = turned and z1 - z0 or x1 - x0, turned and x1 - x0 or z1 - z0
+		local MW = W - PAD * 2
+		local s = MW / wide
+		local MH = math.clamp(math.floor(tall * s) + 30, 190, 560)
+		s = math.min(s, (MH - 30) / tall)
+		local ox, oz = PAD + (MW - wide * s) / 2, HEAD + 16 + (MH - 30 - tall * s) / 2
+		local function at(x, z)
+			if turned then return ox + (z - z0) * s, oz + (x - x0) * s end
+			return ox + (x - x0) * s, oz + (z - z0) * s
+		end
+		local rows = {}
+		for _, p in ipairs(parts) do for _, k in ipairs(p.stuck) do rows[#rows + 1] = { sec = k.sec, k = k, who = p.name } end end
+		table.sort(rows, function(a, b) return a.sec > b.sec end)
+		local hits, byWhat = 0, {}
+		for _, p in ipairs(parts) do
+			for _, k in ipairs(p.hurt) do
+				hits += 1
+				local o = byWhat[k.by] or { 0, 0 }
+				o[1] += 1; o[2] += k.loss
+				byWhat[k.by] = o
+			end
+		end
+		local hl = {}
+		for k, v in pairs(byWhat) do hl[#hl + 1] = { k, v[1], v[2] } end
+		table.sort(hl, function(a, b) return a[3] > b[3] end)
+		local rooms = r.rooms
+		local left = 46 + math.max(1, math.min(#rows, 8)) * 46
+		local right = 42 + math.max(1, math.min(#rooms, 9)) * 24 + 16 + 24 + math.max(1, math.min(#hl, 5)) * 22
+		local BH = math.max(left, right) + 16
+		local H = HEAD + 16 + MH + 16 + 92 + 16 + BH + 52
+		local cv = D.canvas(W, H, BG)
+		header(cv, W, HEAD, r, "path report", r.image)
+		D.box(cv, PAD, HEAD + 16, MW, MH, 0x101013, 1, 16)
+		for _, q in ipairs(plan or {}) do
+			local t = {}
+			for i = 1, 7, 2 do local X, Y = at(q.r[i], q.r[i + 1]) t[#t + 1] = { math.clamp(X, PAD + 2, PAD + MW - 3), math.clamp(Y, HEAD + 18, HEAD + 13 + MH) } end
+			D.quad(cv, t, q.wall and 0x4A4A55 or 0x2A2A31, q.wall and 0.55 or 0.5)
+		end
+		D.frame(cv, PAD, HEAD + 16, MW, MH, EDGE, 1, 16, 1)
+		for i, p in ipairs(parts) do
+			local c = HUES[(i - 1) % #HUES + 1]
+			local lx, ly
+			for _, q in ipairs(p.route) do
+				local X, Y = at(q[1], q[2])
+				if lx and math.abs(X - lx) + math.abs(Y - ly) < 90 then D.line(cv, lx, ly, X, Y, c, 0.9, 3) end
+				lx, ly = X, Y
+			end
+			if lx then
+				local X, Y = at(p.route[1][1], p.route[1][2])
+				D.dot(cv, X, Y, 6, GREEN)
+				D.dot(cv, lx, ly, 6, INK)
+			end
+			for _, k in ipairs(p.hurt) do local X, Y = at(k.x, k.z) D.dot(cv, X, Y, 4, RED) end
+			for _, k in ipairs(p.pulls) do local X, Y = at(k.x, k.z) D.dot(cv, X, Y, 7, BLUE, 1, 2) end
+		end
+		for i, k in ipairs(rows) do
+			local X, Y = at(k.k.x, k.k.z)
+			local rad = math.clamp(8 + k.sec, 11, 30)
+			D.dot(cv, X, Y, rad, GOLD, 0.25)
+			D.dot(cv, X, Y, rad, GOLD, 1, 2)
+			if i <= 8 then D.text(cv, tostring(i), X, Y - 10, 2, INK, "center") end
+		end
+		local lx = PAD + 14
+		for _, l in ipairs({ { GREEN, "start" }, { INK, "end" }, { GOLD, "got stuck" }, { RED, "got hurt" }, { BLUE, "put back by the server" } }) do
+			D.dot(cv, lx + 5, HEAD + MH - 2, 5, l[1])
+			lx = D.text(cv, l[2], lx + 16, HEAD + MH - 11, 6, SOFT) + 18
+		end
+		for i, p in ipairs(#parts > 1 and parts or {}) do
+			D.dot(cv, lx + 5, HEAD + MH - 2, 5, HUES[(i - 1) % #HUES + 1])
+			lx = D.text(cv, p.name, lx + 16, HEAD + MH - 11, 7, HUES[(i - 1) % #HUES + 1]) + 14
+		end
+		local y = HEAD + 16 + MH + 16
+		-- numbers
+		local lost, walked, plans, none, blinks, pulls, ms = 0, 0, 0, 0, 0, 0, 0
+		for _, k in ipairs(rows) do lost += k.sec end
+		for _, p in ipairs(parts) do walked += p.walked; plans += p.plans; none += p.noPlans; blinks += p.blinks; pulls += #p.pulls; ms = math.max(ms, p.planMs) end
+		local nums = { { "STUCK", clock(lost), lost > 0 and GOLD or GREEN }, { "PLACES", tostring(#rows), #rows > 0 and GOLD or GREEN }, { "WALKED", short(walked), INK }, { "ROUTES", tostring(plans), INK }, { "NO WAY", tostring(none), none > 0 and RED or INK },
+			{ "PLANNING", ms .. " ms", INK }, { "BLINKS", tostring(blinks), INK }, { "PUT BACK", tostring(pulls), pulls > 0 and RED or GREEN }, { "HITS", tostring(hits), hits > 0 and RED or GREEN } }
+		D.box(cv, PAD, y, MW, 92, CARD, 1, 16)
+		D.frame(cv, PAD, y, MW, 92, EDGE, 1, 16, 1)
+		local each = MW / #nums
+		for i, n in ipairs(nums) do
+			D.text(cv, n[2], PAD + each * (i - 0.5), y + 22, 3, n[3], "center")
+			D.text(cv, n[1], PAD + each * (i - 0.5), y + 55, 7, FAINT, "center")
+		end
+		y += 92 + 16
+		-- where it got stuck
+		local LW = 560
+		D.box(cv, PAD, y, LW, BH, CARD, 1, 16)
+		D.frame(cv, PAD, y, LW, BH, EDGE, 1, 16, 1)
+		D.text(cv, "WHERE IT GOT STUCK", PAD + 20, y + 14, 7, FAINT)
+		if #rows == 0 then D.text(cv, "Nowhere. It kept moving the whole way.", PAD + 20, y + 44, 1, GREEN) end
+		for i = 1, math.min(#rows, 8) do
+			local k, Y = rows[i].k, y + 44 + (i - 1) * 46
+			D.dot(cv, PAD + 33, Y + 14, 13, GOLD, 0.2)
+			D.dot(cv, PAD + 33, Y + 14, 13, GOLD, 1, 2)
+			D.text(cv, tostring(i), PAD + 33, Y + 4, 2, INK, "center")
+			D.text(cv, ("%s  at %d, %d"):format(k.room, k.x, k.z), PAD + 58, Y - 2, 2, INK)
+			local often = (k.before or 0) > 0 and (" · %d time%s before%s"):format(k.before, k.before == 1 and "" or "s", k.ax and ", now avoided" or "") or " · first time here"
+			D.text(cv, D.cut((#parts > 1 and rows[i].who .. " · " or "") .. ("after %s"):format(clock(k.t)) .. often, 6, LW - 180), PAD + 58, Y + 19, 6, SOFT)
+			D.text(cv, clock(k.sec), PAD + LW - 20, Y + 3, 3, k.sec > 10 and RED or GOLD, "right")
+		end
+		-- time per room, and what hurt
+		local RX, RW = PAD + LW + 16, MW - LW - 16
+		D.box(cv, RX, y, RW, BH, CARD, 1, 16)
+		D.frame(cv, RX, y, RW, BH, EDGE, 1, 16, 1)
+		D.text(cv, "TIME PER ROOM", RX + 18, y + 14, 7, FAINT)
+		local most = 1
+		for _, o in ipairs(rooms) do most = math.max(most, o[2]) end
+		for i = 1, math.min(#rooms, 9) do
+			local Y = y + 42 + (i - 1) * 24
+			D.text(cv, D.cut(rooms[i][1], 6, 96), RX + 18, Y, 6, SOFT)
+			D.box(cv, RX + 122, Y + 4, RW - 206, 10, 0x24242A, 1, 5)
+			D.box(cv, RX + 122, Y + 4, math.max(10, (RW - 206) * rooms[i][2] / most), 10, PURPLE, 1, 5)
+			D.text(cv, clock(rooms[i][2]), RX + RW - 18, Y, 7, INK, "right")
+		end
+		local Y = y + 42 + math.max(1, math.min(#rooms, 9)) * 24 + 16
+		D.text(cv, "WHAT HURT", RX + 18, Y, 7, FAINT)
+		if #hl == 0 then D.text(cv, "Nothing at all.", RX + 18, Y + 24, 6, GREEN) end
+		for i = 1, math.min(#hl, 5) do
+			D.text(cv, D.cut(hl[i][1], 6, RW - 130), RX + 18, Y + 24 + (i - 1) * 22, 6, SOFT)
+			D.text(cv, ("%dx  -%s"):format(hl[i][2], short(hl[i][3])), RX + RW - 18, Y + 24 + (i - 1) * 22, 7, RED, "right")
+		end
+		local foot = ("Walked at %s studs a second%s%s"):format(tostring(r.speed), r.grounded and ", floating was refused here" or "", (r.known or 0) > 0 and (" · %d known bad place%s avoided"):format(r.known, r.known == 1 and "" or "s") or "")
+		D.text(cv, foot, PAD + 4, H - 34, 6, FAINT)
+		D.text(cv, os.date("%d %b %Y  %H:%M", r.time), W - PAD - 4, H - 34, 6, FAINT, "right")
+		return cv
+	end
+	E.drawWay = drawPath
+
+	-- sending --------------------------------------------------------------------------------------------------------------------
+	local function call(o)
+		for _ = 1, 4 do
+			local ok, r = pcall(ask, o)
+			if not ok or type(r) ~= "table" then return nil, "no answer" end
+			local code = tonumber(r.StatusCode) or 0
+			if code == 429 then
+				local d = json(r.Body)
+				task.wait(math.clamp(tonumber(d and d.retry_after) or 2, 0.5, 30) + 0.2)
+			elseif code >= 200 and code < 300 then return json(r.Body) or {}, nil
+			else return nil, code == 404 and "Discord doesn't know that webhook" or code == 401 and "Discord doesn't accept that webhook" or code == 0 and "no connection" or "Discord answered " .. code end
+		end
+		return nil, "Discord is busy"
+	end
+	local function post(method, url, file, embed)
+		local b = "kenan" .. string.gsub(HttpService:GenerateGUID(false), "%-", "")
+		local payload = { embeds = { embed }, attachments = { { id = 0, filename = "report.png" } }, allowed_mentions = { parse = {} } }
+		if method == "POST" then payload.username = "Kenan" end
+		local body = table.concat({ "--", b, "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n", HttpService:JSONEncode(payload), "\r\n--", b,
+			"\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"report.png\"\r\nContent-Type: image/png\r\n\r\n", file, "\r\n--", b, "--\r\n" })
+		return call({ Url = url, Method = method, Headers = { ["Content-Type"] = "multipart/form-data; boundary=" .. b }, Body = body })
+	end
+	local function embedFor(kind, parts)
+		local r = parts[1]
+		local color = DIFF[r.diff] or PURPLE
+		local lines = {}
+		if kind == "run" then
+			for _, p in ipairs(parts) do
+				local best = p.drops[1]
+				lines[#lines + 1] = ("**%s** · %s · %d kill%s · %d drop%s%s"):format(p.shown or p.name, p.class, p.count or 0, (p.count or 0) == 1 and "" or "s", #p.drops, #p.drops == 1 and "" or "s", best and (" · best: " .. best.name .. " (" .. best.rarity .. ")") or "")
+			end
+			if not r.won then color = 0x8E2430 end
+		else
+			local lost, n = 0, 0
+			for _, p in ipairs(parts) do for _, k in ipairs(p.stuck) do lost += k.sec; n += 1 end end
+			lines[1] = n == 0 and "Kept moving the whole way." or ("Got stuck in %d place%s, %s in all."):format(n, n == 1 and "" or "s", clock(lost))
+			color = n == 0 and GREEN or GOLD
+		end
+		return { title = ("%s · %s%s%s"):format(r.dungeon, r.diff, r.mod and r.mod ~= "None" and " · " .. r.mod or "", r.won and " · cleared in " .. clock(r.sec) or " · failed"), description = table.concat(lines, "\n"), color = color,
+			image = { url = "attachment://report.png" }, footer = { text = kind == "run" and "Kenan · run report" or "Kenan · path report" }, timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ", r.time) }
+	end
+	local function union(a, b)
+		local have = {}
+		for _, p in ipairs(a) do have[p.uid] = true end
+		for _, p in ipairs(b) do if type(p) == "table" and p.uid and not have[p.uid] then a[#a + 1] = p; have[p.uid] = true end end
+		table.sort(a, function(p, q) return p.uid < q.uid end)
+		return a
+	end
+	-- One message per run. `apart`: someone in the party isn't on this PC, so another Kenan may be reporting it too. The
+	-- webhook's own name is where they find each other: it carries the run and the message that's already there. The parts
+	-- travel inside the picture file itself.
+	local function deliver(kind, hook, parts, plan, apart, turnNo)
+		local id = string.sub((string.gsub(tostring(parts[1].id), "%W", "")), 1, 12)
+		local function make()
+			local cv = kind == "run" and drawRun(parts) or drawPath(parts, plan)
+			return D.encode(cv, HttpService:JSONEncode(parts)), embedFor(kind, parts)
+		end
+		local function merge(msg)
+			local m = call({ Url = hook .. "/messages/" .. msg, Method = "GET" })
+			local url = m and m.attachments and m.attachments[1] and m.attachments[1].url or m and m.embeds and m.embeds[1] and m.embeds[1].image and m.embeds[1].image.url
+			local r = url and ask({ Url = url, Method = "GET" })
+			local ok, note = pcall(function() return D.note(r.Body) end)
+			local old = ok and note and json(note)
+			if not old then return nil, "couldn't read the first report" end
+			parts = union(parts, old)
+			local file, embed = make()
+			return post("PATCH", hook .. "/messages/" .. msg, file, embed)
+		end
+		local function theirs()
+			local w = call({ Url = hook, Method = "GET" })
+			local rid, msg = string.match(w and tostring(w.name) or "", "Kenan (%w+) (%d+)$")
+			return rid == id and msg or nil
+		end
+		if apart then
+			task.wait(turnNo * 7)
+			local msg = theirs()
+			if msg then return merge(msg) end
+		end
+		local file, embed = make()
+		if apart then local msg = theirs() if msg then return merge(msg) end end          -- it may have come while this was drawn
+		local m, err = post("POST", hook .. "?wait=true", file, embed)
+		if m and apart and m.id then call({ Url = hook, Method = "PATCH", Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode({ name = "Kenan " .. id .. " " .. tostring(m.id) }) }) end
+		return m, err
+	end
+	E.deliver = deliver
+
+	-- the accounts on this PC ----------------------------------------------------------------------------------------------------
+	local me = LocalPlayer.UserId
+	local function partFile(kind, id, uid) return ("%s/%s_%s_%s.json"):format(DIR, kind, id, tostring(uid)) end
+	local function names()
+		local ok, list = pcall(listfiles, DIR)
+		local out = {}
+		for _, f in ipairs(ok and type(list) == "table" and list or {}) do out[#out + 1] = string.match((string.gsub(f, "\\", "/")), "([^/]+)$") end
+		return out
+	end
+	local function partsOf(kind, id)
+		local out = {}
+		for _, n in ipairs(names()) do
+			if string.find(n, kind .. "_" .. id .. "_", 1, true) == 1 then
+				local d = json(read(DIR .. "/" .. n))
+				if d and d.uid then out[#out + 1] = d end
+			end
+		end
+		table.sort(out, function(a, b) return a.uid < b.uid end)
+		return out
+	end
+	local function sent(id) return read(DIR .. "/sent_" .. id .. ".txt") ~= nil end
+	local function claim(id)                                  -- two clients may come at the same moment: the last to write it has it
+		local f = DIR .. "/claim_" .. id .. ".txt"
+		local who, at = string.match(read(f) or "", "^(%d+) (%d+)$")
+		if who and tonumber(who) ~= me and os.time() - tonumber(at) < 60 then return false end
+		pcall(writefile, f, me .. " " .. os.time())
+		task.wait(0.4 + math.random() * 0.4)
+		return string.match(read(f) or "", "^(%d+)") == tostring(me)
+	end
+	local function send(id, plan, apart, turnNo)
+		if sent(id) or not claim(id) or sent(id) then return end
+		local runs, paths = partsOf("run", id), partsOf("path", id)
+		local ok = true
+		if GS.sendRuns and E.goodHook(GS.hookRun) and #runs > 0 then
+			GF.reportText = "drawing the run report"
+			local n = #runs
+			local good, m, err = pcall(deliver, "run", GS.hookRun, runs, nil, apart, turnNo)
+			if not good then m, err = nil, "couldn't draw it: " .. tostring(m) end
+			if not m then elog("run report: " .. tostring(err)) end
+			ok = m ~= nil
+			GF.reportText = m and ("sent, %d account%s"):format(n, n == 1 and "" or "s") or "not sent: " .. tostring(err)
+		end
+		local stuck = false
+		for _, p in ipairs(paths) do if #p.stuck > 0 or #p.pulls > 0 then stuck = true end end
+		if GS.sendPaths and E.goodHook(GS.hookPath) and #paths > 0 and (GS.pathWhen == "Every Run" or stuck) then
+			GF.pathText = "drawing the path report"
+			plan = plan or json(read(DIR .. "/plan_" .. id .. ".json") or "")
+			for _, p in ipairs(paths) do p.image = runs[1] and runs[1].image; p.mod = runs[1] and runs[1].mod end
+			local good, m, err = pcall(deliver, "path", GS.hookPath, paths, plan, apart, 0)
+			if not good then m, err = nil, "couldn't draw it: " .. tostring(m) end
+			if not m then elog("path report: " .. tostring(err)) end
+			GF.pathText = m and "sent" or "not sent: " .. tostring(err)
+		end
+		if ok then pcall(writefile, DIR .. "/sent_" .. id .. ".txt", tostring(os.time())) end
+	end
+	E.mates = function()
+		local mates, apart, order = {}, false, { me }
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p ~= LocalPlayer then
+				order[#order + 1] = p.UserId
+				if E.party.noteOf(p.UserId) then mates[#mates + 1] = p.UserId else apart = GS.mergePCs end
+			end
+		end
+		table.sort(order)
+		return mates, apart, order
+	end
+	E.report = function(run, path)
+		if not ask or not (E.goodHook(GS.hookRun) or E.goodHook(GS.hookPath)) then return end
+		folder(CACHE .. "/kenan")
+		folder(DIR)
+		local id = string.sub((string.gsub(tostring(run.id), "%W", "")), 1, 40)
+		pcall(writefile, partFile("run", id, me), HttpService:JSONEncode(run))
+		pcall(writefile, partFile("path", id, me), HttpService:JSONEncode(path))
+		local plan = GS.sendPaths and E.goodHook(GS.hookPath) and floorPlan() or nil
+		if plan then pcall(writefile, DIR .. "/plan_" .. id .. ".json", HttpService:JSONEncode(plan)) end      -- in case the server closes first
+		-- who else of this party is on this PC, and who isn't
+		local mates, apart, order = E.mates()
+		local mine = 0
+		for _, u in ipairs(mates) do if u < me then mine += 1 end end
+		-- the first of them sends, once the others' parts are there; the next one only if nothing came of that
+		local t = os.clock()
+		while os.clock() - t < (mine == 0 and 9 or 22 * mine) do
+			if sent(id) then GF.reportText = "sent by another account" return end
+			if mine == 0 then
+				local n = 0
+				for _, u in ipairs(mates) do if read(partFile("run", id, u)) then n += 1 end end
+				if n == #mates then break end
+			end
+			task.wait(0.3)
+		end
+		send(id, plan, apart, math.max((table.find(order, me) or 1) - 1, 0))
+	end
+	-- left over from a server that was gone before its report was: sent from here
+	E.sendLeft = function()
+		local ids = {}
+		local list = names()
+		for _, n in ipairs(list) do
+			local id = string.match(n, "^run_(%w+)_%d+%.json$")
+			if id and not ids[id] then
+				ids[id] = true
+				local p = partsOf("run", id)
+				local age = p[1] and os.time() - (p[1].time + p[1].sec) or 1e9
+				if age > 86400 then
+					for _, g in ipairs(list) do if string.find(g, id, 1, true) then pcall(delfile, DIR .. "/" .. g) end end
+				elseif not sent(id) and age < 3600 then
+					for k, q in ipairs(p) do if q.uid == me then task.wait((k - 1) * 25) send(id, nil, false, 0) break end end
+				end
+			end
+		end
+	end
+	task.spawn(function() task.wait(9) if E.alive() and (E.goodHook(GS.hookRun) or E.goodHook(GS.hookPath)) then pcall(E.sendLeft) end end)
+
+	-- try it out with a made-up run, marked as a test
+	E.testReport = function(kind)
+		local hook = kind == "run" and GS.hookRun or GS.hookPath
+		local function say(s) if kind == "run" then GF.reportText = s else GF.pathText = s end end
+		if not ask then say("your executor can't send anything") return end
+		if not E.goodHook(hook) then say("that's not a Discord webhook address") return end
+		say("drawing a test")
+		local st = E.dungeonStats("Desert Temple") or {}
+		local l = {}
+		for _, t in pairs(st.possibleDrops and st.possibleDrops.Insane or {}) do l[#l + 1] = t end
+		table.sort(l, function(a, b) return (tonumber(a.chance) or 0) < (tonumber(b.chance) or 0) end)
+		local part = { v = 1, id = "test", uid = me, name = LocalPlayer.Name, shown = LocalPlayer.DisplayName, class = E.class(), won = true, dungeon = "Desert Temple", diff = "Insane", mod = "None", image = st.imageId, sec = 94, time = os.time() }
+		if kind == "run" then
+			local drops = {}
+			for i, t in ipairs({ { "worn", "Put on: better than what you wore" }, { "keep", "Kept until level 27: 34% better" }, { "sell", "Sold on the next lobby visit, 350 gold" }, { "keep", "Kept: your skills do more" } }) do
+				local d = l[i * 4] or { name = "Test Item", rarity = "rare", itemType = "weapon", imageId = "" }
+				drops[i] = { name = d.name, kind = tostring(d.itemType), rarity = string.lower(tostring(d.rarity)), image = tostring(d.imageId), sp = 12 * i, pp = 31 * i, hp = d.itemType ~= "weapon" and 65 * i or nil, up = 0, max = 4, level = 6 + i, sell = 350, todo = t[1], why = t[2], text = d.itemType == "ability" and E.saidBefore[d.name] or nil }
+			end
+			for k, v in pairs({ level = { E.stat("Level"), E.stat("Level") + 1 }, xp = 1840, gold = 2650, money = {}, kills = {}, drops = drops, dealt = 18400, taken = 120, healed = 0, low = 82, deaths = 0, runs = E.session.runs, next = "this is only a test" }) do part[k] = v end
+		else
+			local route = {}
+			for i = 0, 60 do route[#route + 1] = { -i * 14, math.floor(math.sin(i / 6) * 45), i * 2 } end
+			for k, v in pairs({ route = route, stuck = { { x = -420, z = 28, sec = 12, room = "room 3", t = 41, before = 2, ax = 1 }, { x = -210, z = -40, sec = 4.5, room = "room 1", t = 20, before = 0 } }, hurt = { { x = -600, z = 5, loss = 40, by = "a made-up attack", t = 70 } }, pulls = {},
+				rooms = { { "room 1", 21 }, { "room 2", 26 }, { "room 3", 32 }, { "boss room", 15 } }, blinks = 2, plans = 34, planMs = 41, noPlans = 1, speed = 16, grounded = false, known = 1, idle = 3, walked = 1240 }) do part[k] = v end
+		end
+		local good, m, err = pcall(deliver, kind, hook, { part }, kind == "path" and floorPlan() or nil, false, 0)
+		say(good and m and "test sent" or "not sent: " .. tostring(good and err or m))
+	end
 end
 
 
@@ -4048,13 +5621,46 @@ local function Pick(card, order, first, label, options, key, width)
 	return DropRow(card, order, first, label, options, GS[key], function(v) GS[key] = v end, width)
 end
 
+-- a row to paste a secret address into: only its end is shown
+local function SecretRow(card, order, first, label, desc, key, good)
+	local r = NamedRow(card, order, first, label, desc, 210)
+	local box = new("TextBox", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(196, 34), BackgroundColor3 = C.field,
+		ClearTextOnFocus = true, Text = "", PlaceholderText = "paste it here", PlaceholderColor3 = C.g2, TextColor3 = C.ink, TextSize = 13, FontFace = F(), ClipsDescendants = true, Parent = r })
+	corner(box, 8)
+	new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = box })
+	local edge = stroke(box, C.line2)
+	local function show()
+		local v = GS[key]
+		box.Text = v == "" and "" or "saved, ends in " .. string.sub(v, -6)
+		edge.Color = C.line2
+	end
+	show()
+	box.Focused:Connect(function() KEYCAP.active = true tween(edge, 0.2, { Color = C.g1 }) end)
+	box.FocusLost:Connect(function()
+		task.defer(function() KEYCAP.active = false end)
+		local v = string.gsub(box.Text, "%s", "")
+		if v == "" then show() return end                      -- nothing typed: what was there stays
+		if good(v) then
+			GS[key] = v
+			if GF.markDirty then GF.markDirty() end
+			notify(label, "Saved. Press Send a Test to try it.")
+			show()
+		else
+			notify(label, "That isn't a Discord webhook address.")
+			show()
+			tween(edge, 0.2, { Color = Color3.fromRGB(200, 70, 70) })
+		end
+	end)
+end
+
 -- Farm: the loop and what it earns
 local function buildFarm(cols)
 	local ap = Card(cols[1], "Autopilot", 1)
 	ToggleRow(ap, 1, true, "Automate Everything", "Opens dungeons, clears them, replays, spends skill points and collects rewards", GS.autopilot, GF.setAutopilot, "autopilot")
-	StatusRow(ap, 2, false, "Features", 1, GF.autoLine)
-	StatusRow(ap, 3, false, "Doing", 0.5, GF.doingLine)
-	SubLabel(ap, 4, "Left to you: selling, spending gold on upgrades and the bonus boss vote. Switching it off only switches off what it switched on.")
+	ToggleRow(ap, 2, false, "Full Auto", "Also picks the dungeon, difficulty and modifier by itself, and moves up as you level", GS.fullAuto, GF.setFullAuto, "fullAuto")
+	StatusRow(ap, 3, false, "Features", 1, GF.autoLine)
+	StatusRow(ap, 4, false, "Doing", 0.5, GF.doingLine)
+	SubLabel(ap, 5, "Left to you: selling, spending gold on upgrades and the bonus boss vote. Switching it off only switches off what it switched on.")
 
 	local f = Card(cols[1], "Auto Farm", 2)
 	Flag(f, 1, true, "Clear Dungeons", "Goes from room to room in any dungeon, fights everything and takes on the boss", "farm")
@@ -4088,12 +5694,14 @@ local function buildFarm(cols)
 	StatusRow(q, 3, false, "Now", 0.5, function() return E.inLobby() and GF.queueText or "in a dungeon" end)
 	Pick(q, 4, false, "Dungeon", GF.DUNGEONS, "dungeon", 200)
 	Pick(q, 5, false, "Difficulty", GF.DIFFS, "difficulty", 200)
+	Pick(q, 5, false, "Modifier", GF.MODS, "modifier", 200)
+	StatusRow(q, 5, false, "Why", 1, function() return GS.fullAuto and GF.whyText or "your own choice" end)
 	Num(q, 6, false, { "Stay This Many Levels Below Mine", 0, 20, GS.margin, "", 0 }, "margin")
 	Flag(q, 7, false, "Private", "Nobody can join on their own", "private")
 	Flag(q, 8, false, "Hardcore", "One life, better loot", "hardcore")
 	Num(q, 9, false, { "Visit the Lobby Every (dungeons, 0 = never)", 0, 50, GS.lobbyEvery, "", 0 }, "lobbyEvery")
 	ButtonRow(q, 10, { { "Open It Now", "play", true, GF.makeNow } })
-	SubLabel(q, 11, "Best for My Level takes the hardest one your level allows. After losing twice it goes one step easier, and tries the harder one again after ten wins.")
+	SubLabel(q, 11, "Full Auto goes over dungeon and difficulty: the hardest your level opens, unless its boss would nearly kill you, it was just lost twice, or an easier one earns clearly more. No Hit comes after five runs without a scratch. Without it, Best for My Level takes the hardest one your level allows. After losing twice it goes one step easier, and tries the harder one again after ten wins.")
 end
 
 -- Combat: your class, how it moves and dodges, health
@@ -4102,6 +5710,7 @@ local function buildCombat(cols)
 	StatusRow(k, 1, true, "Class", 2, GF.classLine)
 	Pick(k, 2, false, "Play As", GF.CLASSES, "class", 170)
 	StatusRow(k, 3, false, "Stance", 1, GF.styleLine)
+	StatusRow(k, 3, false, "You Can", 1, GF.kitLine)
 	StatusRow(k, 4, false, "Doing", 0.3, GF.doingLine)
 	SubLabel(k, 5, "Auto-Detect goes by where your skill points are. It decides how you fight, which gear counts as better and where new points go.")
 
@@ -4127,6 +5736,7 @@ local function buildCombat(cols)
 
 	local h = Card(cols[2], "Health", 3)
 	Num(h, 1, true, { "Heal Below (% health)", 0, 95, GS.healAt, "%", 0 }, "healAt")
+	StatusRow(h, 1, false, "Healing", 1, GF.healLine)
 	Num(h, 2, false, { "Back Off Below (% health)", 0, 80, GS.backOff, "%", 0 }, "backOff")
 end
 
@@ -4297,6 +5907,28 @@ local function buildMisc(cols)
 	SubLabel(cf, 3, "Every account has its own settings, and they load by themselves.")
 end
 
+-- Reports: the two webhooks
+local function buildReports(cols)
+	local r = Card(cols[1], "Run Report", 1)
+	SecretRow(r, 1, true, "Webhook", "Where it's sent", "hookRun", E.goodHook)
+	Flag(r, 2, false, "Send After Every Run", "A picture with everyone's kills, damage, XP and gold, every drop with its stats, and what was done with it", "sendRuns")
+	StatusRow(r, 3, false, "Last", 0.5, function() return GF.reportText end)
+	ButtonRow(r, 4, { { "Send a Test", "play", true, function() E.testReport("run") end } })
+	SubLabel(r, 5, "In Discord: channel settings, Integrations, Webhooks, New Webhook, Copy Webhook URL. Keep the address to yourself: anyone who has it can post there.")
+
+	local p = Card(cols[2], "Path Report", 1)
+	SecretRow(p, 1, true, "Webhook", "Can be another channel", "hookPath", E.goodHook)
+	Flag(p, 2, false, "Send It", "A map of the way it took: where it got stuck and for how long, time per room, what hurt, what the server undid", "sendPaths")
+	Pick(p, 3, false, "When", GF.PATHWHEN, "pathWhen", 200)
+	StatusRow(p, 4, false, "Last", 0.5, function() return GF.pathText end)
+	ButtonRow(p, 5, { { "Send a Test", "play", true, function() E.testReport("path") end } })
+	SubLabel(p, 6, "Places it gets stuck in are remembered for all your accounts, and walked round from the third time on.")
+
+	local m = Card(cols[1], "One Message per Run", 2)
+	Flag(m, 1, true, "Merge With Other PCs", "When someone in your party plays on another PC: their Kenan adds its part to the same message", "mergePCs")
+	SubLabel(m, 2, "Accounts on this PC always share one report. For other PCs, use the same webhook on all of them; the webhook's name in Discord changes by itself, that's how they find the message.")
+end
+
 local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
 	{ id = "farm", icon = "activity", name = "Farm", desc = "Open, clear and replay dungeons, and see what it earns you.", build = buildFarm },
@@ -4305,6 +5937,7 @@ local TABS = {
 	{ id = "party", icon = "user", name = "Party", desc = "Who's in the group, who does what, and opening dungeons together.", build = buildParty },
 	{ id = "gear", icon = "sliders-horizontal", name = "Gear", desc = "Best gear, skill points, selling and upgrading.", build = buildGear },
 	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily reward, Christmas calendar and drop chances.", build = buildRewards },
+	{ id = "reports", icon = "mail", name = "Reports", desc = "What every run brought, and how it went, sent to Discord.", build = buildReports },
 	{ id = "view", icon = "monitor", name = "Display", desc = "The path, enemy attacks and markers, light and camera.", build = buildView },
 	{ id = "misc", icon = "keyboard", name = "Misc", desc = "Keybinds, idle kick, HUD, frame rate and saved settings.", build = buildMisc },
 }
