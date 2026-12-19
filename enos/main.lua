@@ -12592,6 +12592,20 @@ local function Row(card, height, order, first)
 	if not first then new("Frame", { Size = UDim2.new(1, 0, 0, uiScale.Scale < 0.99 and 2 or 1), BackgroundColor3 = C.line, Parent = r }) end
 	return r
 end
+-- Under full size the height Roblox works out for wrapped text is a fraction of a pixel short, and the last line goes missing:
+-- once it's laid out, it gets two pixels more.
+local function fitText(t)
+	local function fit()
+		if not t.Parent then return end
+		t.Size = UDim2.new(t.Size.X.Scale, t.Size.X.Offset, 0, 0)
+		task.wait()
+		task.wait()
+		if t.Parent then t.Size = UDim2.new(t.Size.X.Scale, t.Size.X.Offset, 0, math.ceil(t.AbsoluteSize.Y / uiScale.Scale) + 2) end
+	end
+	task.spawn(fit)
+	t:GetPropertyChangedSignal("Text"):Connect(fit)
+	panelMaid:add(uiScale:GetPropertyChangedSignal("Scale"):Connect(fit))
+end
 -- a row with a name, a description that wraps instead of being cut off, and a control on the right.
 -- Returns the frame the control goes in: as tall as a one-line row, so the control stays beside the name.
 local function NamedRow(card, order, first, label, desc, right)
@@ -12602,6 +12616,7 @@ local function NamedRow(card, order, first, label, desc, right)
 	local d = text({ Text = desc, TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(0, 28), Size = UDim2.new(1, -right, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Parent = r })
 	new("UIPadding", { PaddingBottom = UDim.new(0, 11), Parent = d })
+	fitText(d)
 	return new("Frame", { Size = UDim2.new(1, 0, 0, 52), BackgroundTransparency = 1, Parent = r })
 end
 -- a labelled toggle row; `key` registers it so a loop can switch it off
@@ -12655,6 +12670,7 @@ local function SubLabel(card, order, txt)
 	local t = text({ Text = txt, TextSize = 12, TextColor3 = C.g2, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order, Parent = card })
 	new("UIPadding", { PaddingBottom = UDim.new(0, 10), Parent = t })
+	fitText(t)
 end
 
 ------------------------------------------------------------------------------------------------ tab contents
@@ -12710,6 +12726,7 @@ local function TextBlock(card, order, every, read)
 	local t = text({ Text = ok0 and tostring(first) or "-", RichText = true, TextSize = 12, TextColor3 = C.g3, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order, Parent = card })
 	new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 10), Parent = t })
+	fitText(t)
 	onClock(every, function() local v = read() if v ~= t.Text then t.Text = v end end, panelMaid)
 end
 local function StatusRow(card, order, first, label, every, read)

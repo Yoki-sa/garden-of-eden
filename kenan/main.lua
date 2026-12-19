@@ -1715,8 +1715,8 @@ do
 end
 
 ------------------------------------------------------------------------------------------------ class and skills
--- What every skill does. The game doesn't say how far its skills reach, but the code that draws them does: how far the
--- effect travels, or where it lands. The letter is the shape: L a line in front of you, S a spot that far ahead, A all around
+-- What every skill does. The game doesn't say how far its skills reach, but the code that draws them does (how far the
+-- effect travels, or where it lands), and so do the sizes of their hit boxes, read in the running game. The letter is the shape: L a line in front of you, S a spot that far ahead, A all around
 -- you, H picks enemies by itself. Then reach / width in studs. The rest (damage, cooldown, buffs, heals, taunts) is read
 -- from the skill itself, the size of its hit box from the game while it runs, and the last word is what your own casts hit.
 do
@@ -1724,23 +1724,24 @@ do
 	GF.CLASSES = { "Auto-Detect", "Mage", "Warrior" }
 	local SHAPES, KNOWN = { L = "line", S = "spot", A = "around", H = "hunt" }, {}
 	for name, s, r, w in string.gmatch([[
-Fireball=L30/4;Blue Fireball=L30/4;Arcane Barrage=L30/8;Arcane Spray=L18/9;Gale Slice=L30/8;Searing Beam=L32/5;Lightning Beam=L36/5;
-Void Beam=L36/5;Pulse Beam=L50/5;Pulsefire=L40/6;Skull Flames=L60/8;Phantom Flames=L60/8;Blade Throw=L46/6;Triple Blade Throw=L54/10;
-Rending Slice=L60/8;Infernal Orbs=L60/8;Demonic Spikes=L54/7;Hand Cannon=L36/7;Lava Lash=L58/7;Enchanted Shuriken=L60/7;Guardian Roar=L44/10;
-Ghostly Rampage=L13/8;Ghostly Cannon Barrage=L40/10;Blade Revolver=L36/7;Icicle Barrage=L26/10;Ice Needles=L34/6;Piercing Rain=L34/8;
-Tsunami=L60/12;Runic Strike=L54/7;Forgotten Army=L60/12;Earth Kick=L58/7;Earth Clap=L18/10;Electric Slash=L60/8;Void Spheres=L54/7;
-Star Barrage=L54/8;Explosive Punch=L60/9;Infernal Blast=L66/7;Arrow Barrage=L54/8;Molten Ball=L38/10;Twin Slash=L30/8;Energy Orb=L56/7;
-Molten Shards=L30/9;Amethyst Blast=L40/9;Lava Barrage=L64/8;Phase Barrage=L64/8;Ice Spikes=L40/8;Spear Strike=L66/7;Flame Shuriken=L30/10;
-Gale Barrage=L30/10;Blade Barrage=L60/8;Carrot Barrage=L40/8;Jade Roller=L76/10;Overcharge=L66/7;Demonic Strike=L13/8;Infernal Strike=L18/8;
-Thunderous Blast=L22/9;Glacial Blows=L36/7;Berserk=L11/7;Phantom Blades=L20/10;Phantom Striker=L34/8;Illusion Blast=L30/9;Earth Spikes=L32/8;
-Chained Energy Blasts=L46/7;Frost Cone=L34/16;Fire Bomb=L22/10;
-Poison Cloud=S15/10;Spirit Bomb=S25/15;Mystery Matter=S30/13;Vortex Grenade=S40/14;Focus Beam=S35/10;Water Orb=S25/18;Crystalline Cannon=S41/14;
-Concussive Blast=S40/16;Flame Strike=S40/16;Soul Drain=S40/15;Geyser=S40/15;Solar Beam=S40/15;God Spear=S37/24;Egg Bomb=S30/30;
-Whirlwind=A12/0;Enchanted Spinning Blades=A17/0;Electric Boom=A26/0;Ice Nova=A20/0;Flame Cyclone=A17/0;Vortex=A13/0;Blade Storm=A17/0;
-Ground Slam=A14/0;Mighty Leap=A28/0;Ground Stomp=A30/0;Chromatic Rain=A30/0;Orb Of Destruction=A30/0;Arrow Rain=A26/0;Electric Grinder=A19/0;
-Demonic Curse=A22/0;Electric Field=A22/0;Explosive Mine=A32/0;Pulse Waves=A30/0;Ice Totem=A20/0;Ice Barrage=A24/0;Wind Blast=A36/0;
-Smite=H36/10;Starfall=H36/12;Chain Lightning=H30/14;Chain Phase Shock=H30/14;Jade Rain=H36/12;Lightning Strikes=H30/8;Amethyst Beams=H36/8;
-Agony Orbs=H30/12;]], "%s*([^=;]+)=(%a)(%d+)/(%d+);") do
+Arrow Rain=A26/0;Blade Storm=A26/0;Chromatic Rain=A28/0;Demonic Curse=A22/0;Demonic Strike=A13/0;Earth Spikes=A28/0;
+Electric Boom=A26/0;Electric Field=A24/0;Electric Grinder=A33/0;Enchanted Spinning Blades=A17/0;Explosive Mine=A32/0;Fire Bomb=A28/0;
+Flame Cyclone=A19/0;Ghostly Rampage=A17/0;Ground Slam=A8/0;Ground Stomp=A30/0;Ice Barrage=A24/0;Ice Nova=A24/0;Ice Totem=A21/0;
+Illusion Blast=A24/0;Infernal Strike=A12/0;Lava Cage=A18/0;Mighty Leap=A28/0;Orb Of Destruction=A30/0;Phantom Blades=A30/0;
+Piercing Rain=A22/0;Pulse Waves=A32/0;Thunderous Blast=A15/0;Vortex=A24/0;Whirlwind=A11/0;Wind Blast=A36/0;Witches Brew=A21/0;
+Agony Orbs=H30/12;Amethyst Beams=H36/8;Chain Lightning=H30/14;Chain Phase Shock=H30/14;Jade Rain=H36/12;Lightning Strikes=H30/8;
+Phantom Striker=H34/15;Smite=H35/10;Starfall=H36/12;Amethyst Blast=L73/19;Arcane Barrage=L42/6;Arcane Spray=L18/9;Arrow Barrage=L67/20;
+Berserk=L15/8;Blade Barrage=L60/8;Blade Revolver=L60/6;Blade Throw=L54/6;Blue Fireball=L30/4;Carrot Barrage=L40/8;
+Chained Energy Blasts=L75/17;Demonic Spikes=L52/5;Earth Clap=L38/15;Earth Kick=L58/15;Electric Slash=L60/8;Enchanted Shuriken=L70/7;
+Energy Orb=L56/9;Explosive Punch=L65/14;Fireball=L30/4;Flame Shuriken=L30/10;Focus Beam=L70/17;Forgotten Army=L61/14;Frost Cone=L80/40;
+Fungal Poison=L80/23;Gale Barrage=L30/10;Gale Slice=L42/6;Ghostly Cannon Barrage=L40/10;Glacial Blows=L36/7;Guardian Roar=L42/11;
+Hand Cannon=L53/4;Ice Crash=L78/26;Ice Needles=L40/4;Ice Spikes=L76/20;Icicle Barrage=L61/10;Infernal Blast=L68/20;Infernal Orbs=L63/9;
+Jade Roller=L76/10;Lava Barrage=L80/17;Lava Lash=L60/7;Lightning Beam=L40/5;Lightning Burst=L85/27;Molten Ball=L38/10;
+Molten Shards=L80/15;Overcharge=L66/7;Phantom Flames=L58/14;Phase Barrage=L64/8;Piercing Roots=L78/24;Pulse Beam=L61/15;
+Pulsefire=L40/6;Rending Slice=L66/14;Runic Strike=L61/9;Searing Beam=L37/3;Skull Flames=L58/14;Spear Strike=L77/28;Star Barrage=L54/8;
+Triple Blade Throw=L54/19;Tsunami=L66/15;Twin Slash=L30/8;Void Beam=L37/3;Void Spheres=L58/14;Concussive Blast=S40/16;
+Crystalline Cannon=S41/40;Egg Bomb=S30/30;Flame Strike=S40/16;Geyser=S40/15;God Spear=S37/24;Mystery Matter=S30/13;Poison Cloud=S15/17;
+Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Water Orb=S25/18;]], "%s*([^=;]+)=(%a)(%d+)/(%d+);") do
 		KNOWN[name] = { shape = SHAPES[s], reach = tonumber(r), width = tonumber(w) }
 	end
 	local BUFFS = { ["Inner Rage"] = "physicalBuff", ["Enhanced Inner Rage"] = "physicalBuff", ["Battle Shout"] = "physicalBuff",
@@ -1967,7 +1968,10 @@ do
 		if os.clock() - at < 0.2 then return P end
 		at = os.clock()
 		local list = {}
+		local room = E.inLobby() and E.myRoom and E.myRoom()
 		for _, p in ipairs(Players:GetPlayers()) do
+			-- in the lobby, only those in your own waiting room are your party
+			if E.inLobby() and p ~= LocalPlayer and not (room and room:FindFirstChild(p.Name)) then continue end
 			local ch = p.Character
 			local hum, hrp = ch and ch:FindFirstChildOfClass("Humanoid"), ch and ch:FindFirstChild("HumanoidRootPart")
 			local function stat(n) local v = p:FindFirstChild(n) return v and v:IsA("ValueBase") and tonumber(v.Value) or 0 end
@@ -2119,7 +2123,7 @@ do
 
 	GF.partyText = function()
 		P.update()
-		if P.n < 2 then return "You're alone here. As soon as others are in your dungeon they show up with their place in the group." end
+		if P.n < 2 then return "Nobody else yet. Whoever is in your dungeon, or in its waiting room in the lobby, shows up here with their place in the group." end
 		local t = {}
 		for i, m in ipairs(P.list) do
 			local can = {}
@@ -2827,6 +2831,12 @@ do
 		local g = Workspace:FindFirstChild("games")
 		g = g and g:FindFirstChild("inLobby")
 		return g and g:FindFirstChild(name)
+	end
+	E.myRoom = function()
+		local g = Workspace:FindFirstChild("games")
+		g = g and g:FindFirstChild("inLobby")
+		for _, r in ipairs(g and g:GetChildren() or {}) do if r:FindFirstChild(LocalPlayer.Name) then return r end end
+		return nil
 	end
 	local function sitsIn(room, name) return room ~= nil and room:FindFirstChild(name) ~= nil end
 	-- let your party in and wait for those who are in this lobby, for a minute at most
@@ -3819,6 +3829,20 @@ local function Row(card, height, order, first)
 	if not first then new("Frame", { Size = UDim2.new(1, 0, 0, uiScale.Scale < 0.99 and 2 or 1), BackgroundColor3 = C.line, Parent = r }) end
 	return r
 end
+-- Under full size the height Roblox works out for wrapped text is a fraction of a pixel short, and the last line goes missing:
+-- once it's laid out, it gets two pixels more.
+local function fitText(t)
+	local function fit()
+		if not t.Parent then return end
+		t.Size = UDim2.new(t.Size.X.Scale, t.Size.X.Offset, 0, 0)
+		task.wait()
+		task.wait()
+		if t.Parent then t.Size = UDim2.new(t.Size.X.Scale, t.Size.X.Offset, 0, math.ceil(t.AbsoluteSize.Y / uiScale.Scale) + 2) end
+	end
+	task.spawn(fit)
+	t:GetPropertyChangedSignal("Text"):Connect(fit)
+	panelMaid:add(uiScale:GetPropertyChangedSignal("Scale"):Connect(fit))
+end
 -- a row with a name, a description that wraps instead of being cut off, and a control on the right.
 -- Returns the frame the control goes in: as tall as a one-line row, so the control stays beside the name.
 local function NamedRow(card, order, first, label, desc, right)
@@ -3829,6 +3853,7 @@ local function NamedRow(card, order, first, label, desc, right)
 	local d = text({ Text = desc, TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(0, 28), Size = UDim2.new(1, -right, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, Parent = r })
 	new("UIPadding", { PaddingBottom = UDim.new(0, 11), Parent = d })
+	fitText(d)
 	return new("Frame", { Size = UDim2.new(1, 0, 0, 52), BackgroundTransparency = 1, Parent = r })
 end
 -- a labelled toggle row; `key` registers it so a loop can switch it off
@@ -3882,6 +3907,7 @@ local function SubLabel(card, order, txt)
 	local t = text({ Text = txt, TextSize = 12, TextColor3 = C.g2, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order, Parent = card })
 	new("UIPadding", { PaddingBottom = UDim.new(0, 10), Parent = t })
+	fitText(t)
 end
 
 ------------------------------------------------------------------------------------------------ tab contents
@@ -3937,6 +3963,7 @@ local function TextBlock(card, order, every, read)
 	local t = text({ Text = ok0 and tostring(first) or "-", RichText = true, TextSize = 12, TextColor3 = C.g3, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = order, Parent = card })
 	new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 10), Parent = t })
+	fitText(t)
 	onClock(every, function() local v = read() if v ~= t.Text then t.Text = v end end, panelMaid)
 end
 local function StatusRow(card, order, first, label, every, read)
