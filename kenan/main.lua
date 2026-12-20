@@ -5050,6 +5050,9 @@ do
 	local did, doing = false, nil
 	E.lobbyBusy = function()
 		if doing then return doing end
+		-- trades go on for as long as they take, also ones that begin after the sorting: no dungeon is opened or joined meanwhile
+		local sharing = E.shareBusy and E.shareBusy()
+		if sharing then return sharing end
 		if not did and (GS.autoEquip or GS.sellAuto or GS.upgradeGear) then return "sorting your gear" end
 		return E.rewardBusy and E.rewardBusy() or nil
 	end
@@ -5267,11 +5270,25 @@ do
 	local ONE = { weapons = "weapon", chests = "chest", helmets = "helmet", abilities = "ability" }
 	local made = false
 	local ask, give = {}, nil                                -- what this account asks for; what it's handing over right now
-	local failed = {}                                        -- item -> until when not to try again
+	local failed, misses = {}, {}                            -- item -> until when not to try again, and how often it went wrong
+	local past = {}                                          -- the last few things that happened, for the window
+	local function say(text)
+		GF.shareText = text
+		past[#past + 1] = os.date("%H:%M:%S  ") .. text
+		if #past > 7 then table.remove(past, 1) end
+	end
+	GF.shareLog = function() return #past == 0 and "nothing yet" or table.concat(past, "\n") end
+	-- a hitch is tried again soon; only after three of them it's left alone for ten minutes
+	local function missed(u)
+		misses[u] = (misses[u] or 0) + 1
+		failed[u] = os.clock() + (misses[u] >= 3 and 600 or 12)
+		if misses[u] >= 3 then misses[u] = 0 end
+	end
 	local bags, bagsAt = {}, -10
 	-- the bags of the others, also of those who aren't playing right now (a week back)
-	E.bags = function()
-		if os.clock() - bagsAt < 1.5 then return bags end
+	local good_ = {}                                         -- the last readable page of each: one that's just being written can't be read
+	E.bags = function(now)
+		if not now and os.clock() - bagsAt < 1.5 then return bags end
 		bagsAt = os.clock()
 		bags = {}
 		local ok, all = pcall(function() return listfiles(DIR) end)
@@ -5279,7 +5296,8 @@ do
 			local id = tonumber(string.match(tostring(f), "(%d+)%.json$"))
 			if id and id ~= LocalPlayer.UserId then
 				local good, d = pcall(function() return HttpService:JSONDecode(readfile(f)) end)
-				if good and type(d) == "table" and d.v == 1 and d.id == id and type(d.items) == "table" and os.time() - (tonumber(d.t) or 0) < 604800 then bags[#bags + 1] = d end
+				if good and type(d) == "table" and d.v == 1 and d.id == id and type(d.items) == "table" and os.time() - (tonumber(d.t) or 0) < 604800 then good_[id] = d end
+				if good_[id] and os.time() - (tonumber(good_[id].t) or 0) < 604800 then bags[#bags + 1] = good_[id] end
 			end
 		end
 		table.sort(bags, function(a, b) return a.id < b.id end)
@@ -5294,6 +5312,12 @@ do
 			end
 		end
 		return nil
+	end
+	local function seated(name)
+		local g = Workspace:FindFirstChild("games")
+		g = g and g:FindFirstChild("inLobby")
+		for _, r in ipairs(g and g:GetChildren() or {}) do if r:FindFirstChild(name) then return true end end
+		return false
 	end
 	E.matesHere = function()
 		local t = {}
@@ -5441,77 +5465,107 @@ do
 	local function locked() return ReplicatedStorage:GetAttribute("TradingLocked") == true and LocalPlayer:GetAttribute("TradeAllowlisted") ~= true end
 	local function free() return E.inLobby() and not E.value("busyTrading", false) and not E.value("teleporting", false) and not trade() end
 
+	local function settled() local t = trade() if not t then return true end local n = 0 for _, v in ipairs(t:GetChildren()) do if v:IsA("BoolValue") and string.sub(v.Name, -8) == "Accepted" and v.Value == true then n += 1 end end return n >= 2 end
+	-- Accept and see it through. `right` says whether what lies there is what was agreed. Right at the end the game clears the
+	-- table before it closes the window: so once both have accepted nothing is called off any more, and before that only if it
+	-- stays wrong for a while. Returns nil when the window closed, or why it was called off.
+	local function seeThrough(right)
+		local at, wrong, both, told = os.clock(), nil, false, -100
+		while E.alive() do
+			local t = trade()
+			if not t then return nil end
+			if settled() then both = true end
+			if not both then
+				if right() then
+					wrong = nil
+					if not accepted(t, LocalPlayer.Name) and os.clock() - told > 3 then told = os.clock(); E.fire("playerAcceptTrade") end
+				else
+					wrong = wrong or os.clock()
+					if os.clock() - wrong > 4 then return "it wasn't what was agreed" end
+				end
+				if os.clock() - at > 45 then return "the other one didn't accept" end
+			elseif os.clock() - at > 75 then return "the game didn't finish it" end
+			task.wait(0.25)
+		end
+		return "stopped"
+	end
 	-- handing over: ask them into a trade, put in what was promised and nothing else, accept, look whether it's gone
 	local busyWith
 	local function handOver(o, p, items)
 		busyWith = p.Name
-		GF.shareText = "giving " .. p.Name .. " " .. items[1].name .. (#items > 1 and " and " .. (#items - 1) .. " more" or "")
+		say("giving " .. p.Name .. " " .. items[1].name .. (#items > 1 and " and " .. (#items - 1) .. " more" or ""))
 		give = { to = o.id, t = os.time(), items = {} }
-		for i, it in ipairs(items) do give.items[i] = { name = it.name, k = ONE[it.k] } end
 		publish()
-		task.wait(1.2)                                        -- they have to have read it before the request comes
-		local function fail(why, sec)
+		local function fail(why, soft)
 			stopTrade()
-			for _, it in ipairs(items) do failed[it.u] = os.clock() + (sec or 300) end
-			GF.shareText = "didn't work with " .. p.Name .. ": " .. why
+			for _, it in ipairs(items) do if soft then failed[it.u] = os.clock() + 8 else missed(it.u) end end
+			say("didn't work with " .. p.Name .. ": " .. why)
 			elog("trade: " .. GF.shareText)
 			give, busyWith = nil, nil
 			publish()
 			return false
 		end
+		task.wait(1)                                          -- they have to have read it before the request comes
 		local said = E.ask("sendTradeRequest", p)
-		if said ~= "sent" then return fail(said == "DND" and "they have trade requests switched off in the game's settings" or tostring(said), (said == "busyTrading" or said == nil) and 10 or nil) end
-		local t = wait_(14, function() local t, _, theirs = trade() return theirs and theirs.Value == p and t or nil end)
-		if not t then return fail("they didn't come into the trade") end
-		for _, it in ipairs(items) do E.fire("addItemToTradeFolder", ONE[it.k], it.n) task.wait(0.35) end
-		local function right()
+		if said ~= "sent" then return fail(said == "DND" and "they have trade requests switched off in the game's settings" or said == "busyTrading" and "busy with another trade" or "the game said " .. tostring(said), said ~= "DND") end
+		if not wait_(20, function() local t, _, theirs = trade() return theirs and theirs.Value == p and t or nil end) then return fail("they didn't come into the trade") end
+		task.wait(0.8)
+		-- one after the other, each until it lies there; the game doesn't always take the first try
+		local function lies(it) local _, mine = trade() for _, x in ipairs((offered(mine))) do if x.n == it.n and x.kind == ONE[it.k] then return true end end return nil end
+		local inside = {}
+		for _, it in ipairs(items) do
+			for _ = 1, 3 do
+				if not trade() then return fail("the trade was closed while the items went in") end
+				if not lies(it) then E.fire("addItemToTradeFolder", ONE[it.k], it.n) end
+				if wait_(2.5, function() return lies(it) end) then inside[#inside + 1] = it break end
+			end
+			if inside[#inside] ~= it then missed(it.u); say("the game didn't take " .. it.name .. " into the trade") end
+		end
+		if #inside == 0 then return fail("nothing went in") end
+		items = inside
+		-- only now the other one is told what to expect: exactly what really lies there
+		for i, it in ipairs(items) do give.items[i] = { name = it.name, k = ONE[it.k] } end
+		give.t, give.ready = os.time(), true
+		publish()
+		local why = seeThrough(function()
 			local _, mine, theirs = trade()
 			if not mine or not theirs or theirs.Value ~= p then return nil end
 			local a, gold = offered(mine)
 			if gold ~= 0 or #a ~= #items then return nil end
-			for _, x in ipairs(a) do
-				local ok = false
-				for _, it in ipairs(items) do if x.n == it.n and x.kind == ONE[it.k] then ok = true end end
-				if not ok then return nil end
-			end
+			for _, it in ipairs(items) do if not lies(it) then return nil end end
 			return true
-		end
-		if not wait_(6, right) then return fail("the items didn't go in") end
-		local at = os.clock()
-		while trade() and os.clock() - at < 25 do
-			if not right() then return fail("something else lay in the trade") end
-			if not accepted(trade(), LocalPlayer.Name) then E.fire("playerAcceptTrade") end
-			task.wait(1.2)
-		end
-		if trade() then return fail("it took too long") end
-		task.wait(1)
+		end)
+		if why then return fail(why) end
+		task.wait(1.2)
 		local b = E.bag(true)
 		local gone = 0
 		for _, it in ipairs(items) do
 			local still = false
 			for _, x in pairs(b and b[it.k] or {}) do if x.UniqueItemID == it.u then still = true end end
-			if not still then gone += 1 else failed[it.u] = os.clock() + 300 end
+			if not still then gone += 1 misses[it.u] = nil else missed(it.u) end
 		end
 		give, busyWith = nil, nil
 		publish()
-		GF.shareText = gone == #items and ("gave %s %d item%s"):format(p.Name, gone, gone == 1 and "" or "s") or ("only %d of %d went over"):format(gone, #items)
+		say(gone == #items and ("gave %s %d item%s"):format(p.Name, gone, gone == 1 and "" or "s") or gone == 0 and "the trade with " .. p.Name .. " closed before it was done" or ("only %d of %d went over"):format(gone, #items))
 		elog("trade: " .. GF.shareText)
 		return gone > 0
 	end
 	-- getting something: only from the account whose file says it's giving to you, and only exactly that
 	local function receive(p)
-		local o
-		for _, x in ipairs(E.bags()) do if x.id == p.UserId then o = x end end
-		local g = o and here(p.UserId) and type(o.give) == "table" and o.give
-		if not g or g.to ~= LocalPlayer.UserId or os.time() - (tonumber(g.t) or 0) > 60 or type(g.items) ~= "table" or #g.items == 0 then return false end
+		local function page() for _, x in ipairs(E.bags(true)) do if x.id == p.UserId then return here(p.UserId) and type(x.give) == "table" and x.give.to == LocalPlayer.UserId and os.time() - (tonumber(x.give.t) or 0) < 90 and x.give or nil end end return nil end
+		if not wait_(4, page) then return false end           -- somebody else's request, or an old one: left alone
 		busyWith = p.Name
-		GF.shareText = "getting " .. g.items[1].name .. " from " .. p.Name
-		local function out(why) stopTrade() GF.shareText = "called off: " .. why elog("trade: " .. GF.shareText) busyWith = nil return false end
+		say("trading with " .. p.Name)
+		local function out(why) stopTrade() say("called off: " .. why) elog("trade: " .. GF.shareText) busyWith = nil return false end
+		local before = {}
+		for _, box in pairs(E.bag(true) or {}) do if type(box) == "table" then for _, it in pairs(box) do if type(it) == "table" and it.UniqueItemID then before[it.UniqueItemID] = true end end end end
 		local said = E.ask("acceptTradeRequest", p)
 		pcall(function() local gui = LocalPlayer.PlayerGui:FindFirstChild("tradeRequest") if gui then gui:Destroy() end end)
-		if said ~= "beginTrade" then return out(tostring(said)) end
-		if not wait_(8, function() local _, _, theirs = trade() return theirs and theirs.Value == p or nil end) then return out("the trade didn't open") end
-		local function right()
+		if said ~= "beginTrade" and not trade() then return out("the game said " .. tostring(said)) end
+		if not wait_(10, function() local _, _, theirs = trade() return theirs and theirs.Value == p or nil end) then return out("the trade didn't open") end
+		local g
+		if not wait_(70, function() if not trade() then return true end local x = page() if x and x.ready and type(x.items) == "table" and #x.items > 0 then g = x return true end return nil end) or not g then return out(trade() and "they didn't say what they're giving" or "the other one closed it") end
+		local why = seeThrough(function()
 			local _, mine, theirs = trade()
 			if not mine or not theirs or theirs.Value ~= p then return nil end
 			local a, gold = offered(mine)
@@ -5522,20 +5576,15 @@ do
 			if #b ~= #g.items then return nil end
 			for _, x in ipairs(b) do local k = x.kind .. "|" .. x.name if (need[k] or 0) < 1 then return nil end need[k] -= 1 end
 			return true
-		end
-		if not wait_(15, right) then return out("not what was agreed") end
-		local at = os.clock()
-		while trade() and os.clock() - at < 25 do
-			if not right() then return out("it was changed") end
-			if not accepted(trade(), LocalPlayer.Name) then E.fire("playerAcceptTrade") end
-			task.wait(1.2)
-		end
-		if trade() then return out("it took too long") end
-		task.wait(1)
-		E.bag(true)
-		GF.shareText = ("got %s%s from %s"):format(g.items[1].name, #g.items > 1 and " and " .. (#g.items - 1) .. " more" or "", p.Name)
+		end)
+		if why then return out(why) end
+		task.wait(1.2)
+		local new = 0
+		for _, box in pairs(E.bag(true) or {}) do if type(box) == "table" then for _, it in pairs(box) do if type(it) == "table" and it.UniqueItemID and not before[it.UniqueItemID] then new += 1 end end end end
+		say(new > 0 and ("got %s%s from %s"):format(g.items[1].name, #g.items > 1 and " and " .. (#g.items - 1) .. " more" or "", p.Name) or "the trade with " .. p.Name .. " closed before it was done")
 		elog("trade: " .. GF.shareText)
 		busyWith = nil
+		if new == 0 then return false end
 		ask = {}
 		pcall(E.equipBetter)
 		if GS.autoAbil then pcall(E.pickSkills) end
@@ -5552,8 +5601,9 @@ do
 	local quietSince, beganAt = nil, nil
 	local done = false
 	E.shareBusy = function()
-		if not GS.shareItems or not E.inLobby() or locked() or done then return nil end
+		if not E.inLobby() then return nil end
 		if busyWith then return "trading with " .. busyWith end
+		if not GS.shareItems or locked() or done then return nil end
 		local mates = E.matesHere()
 		if #mates == 0 then
 			-- they may still be on their way out of the dungeon
@@ -5562,8 +5612,9 @@ do
 		end
 		beganAt = beganAt or os.clock()
 		if os.clock() - beganAt > 90 then done = true return nil end
-		for _, o in ipairs(mates) do if type(o.ask) == "table" then for _, w in ipairs(o.ask) do if w.to == LocalPlayer.UserId and (failed[w.u] or 0) < os.clock() then return "sharing items" end end end end
-		if #ask > 0 then return "asked for " .. ask[1].name end
+		if seated(LocalPlayer.Name) then return nil end
+		for _, o in ipairs(mates) do if not seated(o.name) and type(o.ask) == "table" then for _, w in ipairs(o.ask) do if w.to == LocalPlayer.UserId and (failed[w.u] or 0) < os.clock() then return "sharing items" end end end end
+		for _, w in ipairs(ask) do for _, o in ipairs(mates) do if o.id == w.to and not seated(o.name) then return "asked " .. o.name .. " for " .. w.name end end end
 		if os.clock() - beganAt < 9 then return "seeing what the others have" end
 		return nil
 	end
@@ -5578,7 +5629,7 @@ do
 		if knocked then
 			local k = knocked
 			knocked = nil
-			if os.clock() - k.at < 12 and not trade() then receive(k.p) return end
+			if os.clock() - k.at < 15 and not trade() and not seated(LocalPlayer.Name) then receive(k.p) return end
 		end
 		local mates = E.matesHere()
 		local want = #mates > 0 and not done and wishes() or {}
@@ -5588,7 +5639,8 @@ do
 		for i, w in ipairs(ask) do old[i] = w.u end
 		if table.concat(sig) ~= table.concat(old) or not written or os.time() - written.t > 20 then ask = want publish() end
 		if #mates == 0 then if GF.shareText == "-" then GF.shareText = "none of your other accounts is here" end return end
-		if not free() then return end
+		-- once the time for it is over or somebody sits in a waiting room, nothing new is begun
+		if not free() or done or seated(LocalPlayer.Name) then return end
 		-- who asks for something of mine: each item goes to whom it helps most
 		local asked = false
 		for _, o in ipairs(mates) do for _, w in ipairs(type(o.ask) == "table" and o.ask or {}) do if w.to == LocalPlayer.UserId then asked = true end end end
@@ -5614,7 +5666,7 @@ do
 		for u, c in pairs(to) do if c.o.id == who.id and #items < 8 then items[#items + 1] = has[u] end end
 		table.sort(items, function(a, b_) return a.u < b_.u end)
 		local p = here(who.id)
-		if p then handOver(who, p, items) end
+		if p and not seated(p.Name) then handOver(who, p, items) end
 	end
 	E.shareStep = step
 	task.spawn(function()
@@ -7750,7 +7802,8 @@ local function buildGear(cols)
 	Flag(sh, 1, true, "Share Items", "In the lobby: accounts on this PC ask each other for what makes them stronger and hand it over in a trade", "shareItems")
 	StatusRow(sh, 2, false, "Right Now", 1, GF.shareLine)
 	StatusRow(sh, 3, false, "Knows", 3, GF.bagsLine)
-	SubLabel(sh, 4, "Only between your own accounts on this PC, standing in the same lobby. Only gifts, never gold, never something that's worn, and the one who gets it accepts nothing but exactly what was agreed. Anyone else's trade request is left alone.")
+	TextBlock(sh, 4, 1, GF.shareLog)
+	SubLabel(sh, 5, "Only between your own accounts on this PC, standing in the same lobby. Only gifts, never gold, never something that's worn, and the one who gets it accepts nothing but exactly what was agreed. Anyone else's trade request is left alone.")
 
 	local u = Card(cols[2], "Upgrading", 2)
 	Flag(u, 1, true, "Auto Upgrade", "Puts your gold into what you wear, in the power your class uses, also in dungeons. Auto Equip then picks by what a piece will be once upgraded", "upgradeGear")
