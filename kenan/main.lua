@@ -4729,6 +4729,7 @@ do
 		end
 		return bag
 	end
+	E.bagNow = function() return bag end                     -- what's known already, without asking the game
 	local KINDS = { { "weapons", "weapon" }, { "chests", "chest" }, { "helmets", "helmet" } }
 	local function power(it, mage) return tonumber(mage and (it.spellPower or 0) or not mage and (it.physicalDamage or it.physicalPower)) or 0 end
 	local function rank(it) return RANK[string.lower(tostring(it.rarity))] or 9 end
@@ -4797,6 +4798,15 @@ do
 		return m[1], m[2]
 	end
 	local function mine(it, kind) return E.measure(it, kind, E.isGuardian(), E.bySpell()) end
+	-- the best you could wear fully upgraded, leaving one piece out of it
+	E.bestBut = function(kind, key)
+		local level, top = E.stat("Level"), 0
+		for k, it in pairs(bag and bag[kind] or {}) do
+			if k ~= key and (tonumber(it.levelReq) or 0) <= level then top = math.max(top, (select(2, mine(it, kind)))) end
+		end
+		return top
+	end
+	E.measureMine = function(it, kind) return mine(it, kind) end
 	-- the best piece you could wear at your level right now: plain, and fully upgraded
 	E.bestOwned = function(kind)
 		local level, b1, f1 = E.stat("Level"), nil, nil
@@ -4868,7 +4878,12 @@ do
 	local function inUse(it) if type(it.equipped) ~= "table" then return true end for _, v in pairs(it.equipped) do if v ~= false then return true end end return false end
 	-- something you can do without, whoever else might like it
 	E.spare = function(kind, key, it)
-		if kind ~= "abilities" then return it.equipped == false and outdone(kind, key, it) ~= nil end
+		if kind ~= "abilities" then
+			if it.equipped ~= false then return false end
+			local whose = E.promised and E.promised(kind, key, it)
+			if whose then return whose.id ~= nil end
+			return outdone(kind, key, it) ~= nil
+		end
 		if inUse(it) then return false end
 		local n = keepSkills()[it.name] or 0
 		if n == 0 then return true end
@@ -4887,7 +4902,7 @@ do
 	end
 	local function sells(kind, key, it)
 		if rank(it) > (RANK[GS.sellMost] or 1) or kind == "abilities" and not GS.sellSkills then return false end
-		return E.spare(kind, key, it) and E.wantedBy(kind, it) == nil
+		return not (E.promised and E.promised(kind, key, it)) and E.spare(kind, key, it) and E.wantedBy(kind, it) == nil
 	end
 	E.willSell = function(kind, it)
 		if not GS.sellSpare then return false end
@@ -4900,7 +4915,8 @@ do
 		for k, it in pairs(bag and bag[kind] or {}) do
 			if it.equipped ~= true and (tonumber(it.levelReq) or 0) <= level and id(k) then
 				local s = score(it, mage, kind)
-				if s > top * 1.001 then best, key, top = it, k, s end
+				-- (what does more for somebody else isn't put on, so nothing is upgraded into it either)
+				if s > top * 1.001 and not (E.promised and E.promised(kind, k, it)) then best, key, top = it, k, s end
 			end
 		end
 		return best, key
@@ -5062,7 +5078,8 @@ do
 		if not b then return out, 0, 0, 0 end
 		for _, k in ipairs({ KINDS[1], KINDS[2], KINDS[3], { "abilities", "ability" } }) do
 			for key, it in pairs(b[k[1]] or {}) do
-				if id(key) and rank(it) <= (RANK[GS.sellMost] or 1) and (k[1] ~= "abilities" or GS.sellSkills) and E.spare(k[1], key, it) then
+				if E.promised and k[1] ~= "abilities" and E.promised(k[1], key, it) then kept += 1
+				elseif id(key) and rank(it) <= (RANK[GS.sellMost] or 1) and (k[1] ~= "abilities" or GS.sellSkills) and E.spare(k[1], key, it) then
 					if E.wantedBy(k[1], it) then kept += 1
 					else
 						-- the game wants each one as "number:its own id"; plain numbers are ignored without a word
@@ -5455,6 +5472,63 @@ do
 
 	-- what an item would be to somebody, by their class: plain, and fully upgraded
 	local function worthTo(it, kind, o) return E.measure(it, kind, o.class == "Guardian", o.side == "Mage") end
+	-- Whose is it? Upgrades go into one power for good, so a fresh piece belongs to whoever gets the most out of it, fully upgraded:
+	-- if that's another of your accounts, this one neither wears nor upgrades nor sells it, but hands it over in the lobby. An epic
+	-- or better piece made for the other class is also kept as it is when somebody of that class plays with you from elsewhere; that
+	-- one is yours to trade, and after two days it's free again. Once it's worn or upgraded, it's decided.
+	local HELD = CACHE .. "/kenan/held_" .. tostring(LocalPlayer.UserId) .. ".json"
+	local held
+	local function holds()
+		if not held then
+			held = {}
+			pcall(function() if isfile(HELD) then local d = HttpService:JSONDecode(readfile(HELD)) if type(d) == "table" then held = d end end end)
+			for u, h in pairs(held) do if type(h) ~= "table" or (tonumber(h.till) or 0) < os.time() then held[u] = nil end end
+		end
+		return held
+	end
+	local FINE = { epic = true, legendary = true, ultimate = true }
+	E.promised = function(kind, key, it)
+		if kind == "abilities" or not GS.shareItems or it.equipped ~= false or (tonumber(it.currentUpgrade) or 0) > 0 or (tonumber(it.maxUpgrades) or 0) <= 0 then return nil end
+		local need, most = tonumber(it.levelReq) or 0, nil
+		local own = 0
+		if need <= E.stat("Level") then
+			local _, f = E.measureMine(it, kind)
+			own = math.max(f / math.max(E.bestBut(kind, key), 1) - 1, 0)
+		end
+		for _, o in ipairs(E.bags()) do
+			local best = type(o.best) == "table" and type(o.best[kind]) == "table" and tonumber(o.best[kind][2])
+			-- (somebody who hasn't played for a day doesn't keep things from you)
+			if best and o.wants ~= false and need <= (tonumber(o.level) or 0) + 2 and os.time() - (tonumber(o.t) or 0) < 86400 then
+				local _, f = worthTo(it, kind, o)
+				local gain = f / math.max(best, 1) - 1
+				if gain > own + 0.05 and (not most or gain > most.gain) then most = { id = o.id, name = o.name, gain = gain } end
+			end
+		end
+		if most then return most end
+		if not FINE[string.lower(tostring(it.rarity))] or not it.UniqueItemID then return nil end
+		local h = holds()[it.UniqueItemID]
+		if h then return (tonumber(h.till) or 0) > os.time() and { name = h.name, gain = 0 } or nil end
+		local sp, pp = tonumber(it.spellPower) or 0, tonumber(it.physicalDamage or it.physicalPower) or 0
+		local side = sp > pp * 1.5 and "Mage" or pp > sp * 1.5 and "Warrior" or nil
+		if not side or side == E.side() then return nil end
+		for _, m in ipairs(E.party.list or {}) do
+			if m.p ~= LocalPlayer and not m.linked and (m.mage and "Mage" or "Warrior") == side then
+				held[it.UniqueItemID] = { name = m.name, till = os.time() + 172800 }
+				pcall(writefile, HELD, HttpService:JSONEncode(held))
+				return { name = m.name, gain = 0 }
+			end
+		end
+		return nil
+	end
+	GF.promisedLine = function()
+		local b, t = E.bagNow(), {}
+		if not b then return "reading" end
+		for _, k in ipairs(KINDS) do
+			if k[1] ~= "abilities" then for key, it in pairs(b and b[k[1]] or {}) do local w = E.promised(k[1], key, it) if w then t[#t + 1] = it.name .. " for " .. w.name end end end
+		end
+		table.sort(t)
+		return #t == 0 and "nothing" or #t <= 3 and table.concat(t, ", ") or table.concat(t, ", ", 1, 3) .. " and " .. (#t - 3) .. " more"
+	end
 	-- would it help one of your other accounts, playing right now or not? Then it isn't sold.
 	E.wantedBy = function(kind, it)
 		if not GS.shareItems then return nil end
@@ -6543,6 +6617,8 @@ do
 			return "keep", i.kind ~= "spell" and "A " .. i.kind .. " skill, yours to place" or "Your own skills do more"
 		end
 		if it.equipped == true then return "worn", "Put on: better than what you wore" end
+		local whose = E.promised and E.promised(box, key, it)
+		if whose then return "keep", "For " .. whose.name .. ", who gets more out of it; not upgraded" end
 		local by = E.betterBy(box, it)
 		if by and needs > level then return "keep", ("Waits for level %d, %s better"):format(needs, by) end
 		if by then return "keep", by .. " better, waiting to be put on" end
@@ -7961,8 +8037,9 @@ local function buildGear(cols)
 	Flag(sh, 1, true, "Share Items", "In the lobby: accounts on this PC ask each other for what makes them stronger and hand it over in a trade", "shareItems")
 	StatusRow(sh, 2, false, "Right Now", 1, GF.shareLine)
 	StatusRow(sh, 3, false, "Knows", 3, GF.bagsLine)
-	TextBlock(sh, 4, 1, GF.shareLog)
-	SubLabel(sh, 5, "Only between your own accounts on this PC, standing in the same lobby. Only gifts, never gold, never something that's worn, and the one who gets it accepts nothing but exactly what was agreed. Anyone else's trade request is left alone.")
+	StatusRow(sh, 4, false, "Kept As It Is", 3, GF.promisedLine)
+	TextBlock(sh, 5, 1, GF.shareLog)
+	SubLabel(sh, 6, "A new piece goes to the account that gets the most out of it once fully upgraded: until then nobody wears or upgrades it. Epic and better ones for the other class also wait for somebody you play with. " .. "Only between your own accounts on this PC, standing in the same lobby. Only gifts, never gold, never something that's worn, and the one who gets it accepts nothing but exactly what was agreed. Anyone else's trade request is left alone.")
 
 	local u = Card(cols[2], "Upgrading", 2)
 	Flag(u, 1, true, "Auto Upgrade", "Puts your gold into what you wear, in the power your class uses, also in dungeons. Auto Equip then picks by what a piece will be once upgraded", "upgradeGear")
