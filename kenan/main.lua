@@ -1024,16 +1024,17 @@ do
 		return run or nil
 	end
 	local placeManager
-	E.owner = function()
-		if #Players:GetPlayers() == 1 then return true end
+	E.ownerId = function()                                   -- whose dungeon this is
+		if #Players:GetPlayers() == 1 then return LocalPlayer.UserId end
 		if placeManager == nil then
 			local ok, m = pcall(function() return require(ReplicatedStorage.Utility.PlaceManager) end)
 			placeManager = ok and type(m) == "table" and m or false
 		end
 		local id
 		if placeManager then pcall(function() id = placeManager.GetPublishedOwnerId() or placeManager.GetDungeonOwnerId() end) end
-		return id == LocalPlayer.UserId
+		return id
 	end
+	E.owner = function() return E.ownerId() == LocalPlayer.UserId end
 	-- one worker for everything that isn't fighting: each job looks every `sec` seconds, one after the other
 	local jobs, manual = {}, {}
 	E.job = function(sec, fn) jobs[#jobs + 1] = { sec = sec, fn = fn, at = 0 } end
@@ -1060,7 +1061,6 @@ do
 		end
 	end)
 end
-
 ------------------------------------------------------------------------------------------------ moving
 -- On foot, along paths the game's own pathfinding gives. Three limits come from the server, which puts you back when you
 -- cover too much ground in about three seconds: running faster than 16 is careful and turns itself down, a blink (a very
@@ -1623,6 +1623,7 @@ do
 	end
 end
 
+
 ------------------------------------------------------------------------------------------------ the dungeon
 -- Nothing here is written for one dungeon. Rooms are whatever workspace.dungeon holds, in their own order; enemies are
 -- every living body that carries the values the game gives its enemies, wherever it stands; attacks are the shapes the
@@ -1797,7 +1798,6 @@ do
 		end
 		return p, target.boss and "the boss room" or ("room " .. tostring(target.order))
 	end
-
 	-- attacks ------------------------------------------------------------------------------------------------------
 	-- Three kinds: shapes the game puts in the world (hitBox / precast parts, the neon marks of its telegraph modules),
 	-- things that fly, and plain swings, known by the enemy starting its attack animation.
@@ -2514,6 +2514,41 @@ do
 		local r = E.inLobby() and E.myRoom and E.myRoom()
 		return r ~= nil and r ~= false and r.Name == LocalPlayer.Name
 	end
+	-- Who you played the last dungeon with, and whose it was. That's how a group from several PCs finds together again: there are
+	-- no notes between PCs, but everyone remembers the one who led, and the one who led remembers who was there.
+	GS.quiet = true
+	local LAST = CACHE .. "/kenan/last_" .. tostring(LocalPlayer.UserId) .. ".json"
+	P.last = {}
+	pcall(function() local d = isfile(LAST) and HttpService:JSONDecode(readfile(LAST)) if type(d) == "table" then P.last = d end end)
+	P.keepLast = function() pcall(writefile, LAST, HttpService:JSONEncode(P.last)) end
+	local function recent() return os.time() - (tonumber(P.last.t) or 0) < 300 end
+	E.job(8, function()
+		if E.inLobby() then return end
+		local id = E.ownerId()
+		local l = { t = os.time(), job = game.JobId, dungeon = E.world("dungeonName"), hopped = P.last.hopped, crew = {} }
+		for _, p in ipairs(Players:GetPlayers()) do
+			if p.UserId == id then l.host = { name = p.Name, id = p.UserId } end
+			if p ~= LocalPlayer then
+				local ls, hum = p:FindFirstChild("leaderstats"), p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+				local lv = ls and ls:FindFirstChild("Level")
+				l.crew[#l.crew + 1] = { name = p.Name, id = p.UserId, level = lv and lv.Value, hp = hum and hum.MaxHealth }
+			end
+		end
+		l.host = l.host or P.last.job == game.JobId and P.last.host or nil                       -- gone already: still the one to look for
+		P.last = l
+		P.keepLast()
+	end)
+	local function noted(id) for _, d in ipairs(P.linked()) do if d.id == id then return true end end return false end
+	-- the ones from other PCs who were in your last dungeon: let in and waited for again
+	P.crew = function()
+		local t = {}
+		local l = P.last
+		if not (GS.private and recent() and l.host and l.host.id == LocalPlayer.UserId) then return t end
+		for _, m in ipairs(type(l.crew) == "table" and l.crew or {}) do
+			if not noted(m.id) and os.time() - (tonumber(P.skip[tostring(m.id)]) or 0) > 600 then t[#t + 1] = m end
+		end
+		return t
+	end
 	P.lead = function()
 		if not GS.joinLeader or GS.leader == LocalPlayer.Name then return nil end
 		if GS.leader == "" and not GS.autoQueue and P.ownRoom() then return nil end           -- you opened one by hand: that's yours
@@ -2527,6 +2562,9 @@ do
 			end
 			return { name = GS.leader, id = d and d.id or GS.leaderId, note = d }
 		end
+		-- the last dungeon was somebody's on another PC: stay with them
+		local h = recent() and P.last.host
+		if type(h) == "table" and h.id ~= me.id and not noted(h.id) then return { name = h.name, id = h.id } end
 		local best = me.opens and me or nil
 		for _, d in ipairs(P.linked()) do
 			if d.leads or ((d.opens or d.room) and not d.lone) then
@@ -2568,6 +2606,7 @@ do
 		end
 		if not P.lead() then
 			for _, d in ipairs(P.coming()) do count(d.name, d.level, d.hp) end
+			for _, m in ipairs(P.crew()) do count(m.name, m.level, m.hp) end
 			for _, n in ipairs(P.names()) do
 				local p = Players:FindFirstChild(n)
 				local ls = p and p:FindFirstChild("leaderstats")
@@ -2593,7 +2632,8 @@ do
 		if hum then mostHp = hum.MaxHealth end
 		local d = { t = os.time(), name = LocalPlayer.Name, job = game.JobId, place = game.PlaceId, doing = GF.farmText, level = E.stat("Level"), hp = mostHp,
 			opens = GS.autoQueue, leads = GS.leader == LocalPlayer.Name, lone = not GS.joinLeader, follows = lead and lead.id or 0,
-			room = P.ownRoom(), skip = P.skip, sends = E.sends and E.sends() or false }
+			room = P.ownRoom(), skip = P.skip, sends = E.sends and E.sends() or false,
+			go = P.go, quiet = GS.quiet }
 		for _, k in ipairs({ "heal", "taunt", "shield", "buff" }) do local yes, ready = has(LocalPlayer, k) if yes then d[k] = ready end end
 		pcall(writefile, noteFile(LocalPlayer.UserId), HttpService:JSONEncode(d))
 		table.clear(notes)
@@ -4001,15 +4041,21 @@ do
 		E.fire("addPlayerToWhitelist", name)
 	end
 	E.job(2, function()
-		if E.inLobby() and E.party.ownRoom() then for _, d in ipairs(E.party.coming()) do allow(d.name) end end
+		if E.inLobby() and E.party.ownRoom() then
+			for _, d in ipairs(E.party.coming()) do allow(d.name) end
+			for _, d in ipairs(E.party.crew()) do allow(d.name) end
+		end
 	end)
-	-- let your party in and wait for those who are in the lobby or on the way, for a minute at most
+	-- Let your party in and wait for those who are in the lobby or on the way, for a minute at most. Somebody from another PC
+	-- has to find you through the game's list first, which is only renewed every half a minute: they get longer.
 	E.gather = function()
 		local t, missing, ids = os.clock(), {}, {}
-		while os.clock() - t < GS.partyWait and E.alive() do
+		local long = #E.party.crew() > 0 and math.max(GS.partyWait, 110) or GS.partyWait
+		while os.clock() - t < long and E.alive() do
 			local names = {}
 			for _, n in ipairs(E.party.names()) do if Players:FindFirstChild(n) then names[n] = true end end
 			for _, d in ipairs(E.party.coming()) do names[d.name] = true; ids[d.name] = d.id end
+			for _, d in ipairs(E.party.crew()) do names[d.name] = true; ids[d.name] = d.id end
 			missing = {}
 			for n in pairs(names) do
 				if GS.private then allow(n) end
@@ -4046,15 +4092,87 @@ do
 		GF.queueText = "joining " .. name .. " in another server"
 		if E.remote("joinGlobalParty") then E.ask("joinGlobalParty", job, name) else farTries = 2 end
 	end
+	-- The emptiest lobby. Whoever leads looks it up in Roblox's public list of servers, tells the others on this PC in its note,
+	-- and goes there. Those on other PCs find it through the party it opens there: the game lists every open party of all its
+	-- servers, with the leader's name and the server.
+	GF.lobbyText = "-"
+	pcall(function() for _, n in ipairs({ "private.json", "private_" .. tostring(LocalPlayer.UserId) .. ".json" }) do if isfile(CACHE .. "/kenan/" .. n) then delfile(CACHE .. "/kenan/" .. n) end end end)
+	local LISTED = "https://games.roblox.com/v1/games/" .. LOBBY .. "/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100"
+	local settled, setOff, movesTried, full = false, nil, 0, {}
+	E.emptiest = function(need)
+		local ok, d = pcall(function() return HttpService:JSONDecode(game:HttpGet(LISTED)) end)
+		local best
+		for _, s in ipairs(ok and type(d) == "table" and type(d.data) == "table" and d.data or {}) do
+			local n, most = tonumber(s.playing), tonumber(s.maxPlayers) or 0
+			if type(s.id) == "string" and n and s.id ~= game.JobId and not full[s.id] and n + need + 2 <= most and (not best or n < best.n) then best = { id = s.id, n = n } end
+		end
+		return best, ok and type(d) == "table" and type(d.data) == "table"
+	end
+	local failed = TeleportService.TeleportInitFailed
+	if failed then root:add(failed:Connect(function(p) if p == LocalPlayer then if setOff then setOff.failed = true end end end)) end
+	-- true while the one who leads is on the way there
+	local function toEmptiest()
+		if not GS.quiet then GF.lobbyText = "switched off" E.party.go = nil return false end
+		if settled then return false end
+		if E.party.ownRoom() or E.myRoom() or not setOff and os.time() - (tonumber(E.party.last.hopped) or 0) < 300 then settled = true; E.party.go = nil; GF.lobbyText = "staying here" return false end
+		local now = os.clock()
+		if now - E.startedAt < 4 then return true end
+		if setOff then
+			if not setOff.went then
+				-- the others read the note once a second: give them time to
+				if now - setOff.at < 4 then return true end
+				setOff.went = now
+				E.party.last.hopped = os.time()
+				E.party.keepLast()
+				if GF.saveConfig then pcall(GF.saveConfig) end
+				pcall(function() TeleportService:TeleportToPlaceInstance(LOBBY, setOff.id, LocalPlayer) end)
+				return true
+			end
+			if not setOff.failed and now - setOff.went < 25 then return true end
+			full[setOff.id] = true
+			setOff, E.party.go, E.party.last.hopped = nil, nil, nil
+			E.party.keepLast()
+			movesTried += 1
+		end
+		if movesTried >= 3 then settled = true; GF.lobbyText = "couldn't get into an emptier one" return false end
+		local mine = { [LocalPlayer.Name] = true }
+		for _, d in ipairs(E.party.coming()) do mine[d.name] = true end
+		for _, d in ipairs(E.party.crew()) do mine[d.name] = true end
+		local group, strangers = 0, 0
+		for _ in pairs(mine) do group += 1 end
+		for _, p in ipairs(Players:GetPlayers()) do if not mine[p.Name] then strangers += 1 end end
+		local best, listed = E.emptiest(group)
+		if not best then settled = true; GF.lobbyText = listed and "no emptier one" or "couldn't get the list of lobbies" return false end
+		if strangers <= best.n + 3 then settled = true; GF.lobbyText = ("this one is empty enough (%d others)"):format(strangers) return false end
+		setOff = { id = best.id, at = now }
+		E.party.go = { job = best.id, t = os.time() }
+		GF.lobbyText = ("going to the emptiest one (%d players)"):format(best.n)
+		elog(GF.lobbyText)
+		return true
+	end
+	GF.lobbyAgain = function()
+		if not E.inLobby() then notify("Emptiest Lobby", "It looks by itself after the dungeon.") return false end
+		settled, setOff, movesTried, E.party.go, E.party.last.hopped = false, nil, 0, nil, nil
+		table.clear(full)
+		E.party.keepLast()
+		GF.lobbyText = "looking"
+		return true
+	end
 	local function follow(lead)
 		local name, note = lead.name, lead.note
 		if sinceFor ~= name then sinceFor, since = name, os.clock() end
 		local mine = E.myRoom()
 		local room = roomOf(name)
+		local go = note and type(note.go) == "table" and os.time() - (tonumber(note.go.t) or 0) < 90 and note.go.job or nil
 		if sitsIn(room, LocalPlayer.Name) then farTries = 0; GF.queueText = "in " .. name .. "'s party, waiting for the start" return end
 		if mine and mine.Name ~= name then
 			if os.clock() - joinAt > 4 then joinAt = os.clock(); GF.queueText = "leaving the other party"; E.fire("leaveGame") end
 			return
+		end
+		-- it said which lobby it's going to: straight there, no need to wait and see
+		if go then
+			if go ~= game.JobId then hop(go, name) elseif not Players:FindFirstChild(name) then GF.queueText = "in the lobby " .. name .. " picked, waiting for it" end
+			if go ~= game.JobId or not Players:FindFirstChild(name) then return end
 		end
 		if room then
 			local shut = room:FindFirstChild("private", true)
@@ -4073,12 +4191,15 @@ do
 			if type(note.job) ~= "string" or note.job == "" then return end
 			if note.room then joinFar(note.job, name) return end
 			-- no party open yet: give them a moment, then go and stand in the same lobby
-			if os.clock() - since > 20 then hop(note.job, name) else GF.queueText = "waiting for " .. name .. " to open a dungeon" end
+			if os.clock() - since > (note.quiet and 4 or 20) then hop(note.job, name) else GF.queueText = "waiting for " .. name .. " to open a dungeon" end
 			return
 		end
 		-- they play on another PC: look through the parties open on other servers, one dungeon at a time
 		local open = {}
-		for _, d in ipairs(LIST) do if d[2] <= E.stat("Level") then open[#open + 1] = d[1] end end
+		-- the dungeon you were just in first, then from the highest down
+		local was = E.party.last.dungeon
+		for i = #LIST, 1, -1 do if LIST[i][2] <= E.stat("Level") and LIST[i][1] ~= was then open[#open + 1] = LIST[i][1] end end
+		if type(was) == "string" and was ~= "" then table.insert(open, 1, was) end
 		look = look % math.max(#open, 1) + 1
 		GF.queueText = "looking for " .. name .. "'s party on other servers"
 		if open[look] and E.remote("listGlobalParties") and os.clock() - joinAt > 4 then
@@ -4087,114 +4208,6 @@ do
 				if type(g) == "table" and g.ownerName == name and type(g.jobId) == "string" then look -= 1; joinFar(g.jobId, name) return end
 			end
 		end
-	end
-	-- Your own private server: where the lobby between two dungeons should be. The link is kept once for all accounts on this PC,
-	-- so they all end up in the same one. The game can only send you to a public lobby; from there it's one more hop. Ordinary
-	-- teleports aren't let into private servers, so the client is asked to open the link, the way Roblox itself does it. If it
-	-- won't, the server's number from the last visit is tried, and after that Kenan stays where it is and carries on.
-	GS.usePrivate = true
-	GF.privateText = "-"
-	local SHARED, MINE = CACHE .. "/kenan/private.json", CACHE .. "/kenan/private_" .. tostring(LocalPlayer.UserId) .. ".json"
-	local function load(f) local ok, d = pcall(function() return isfile(f) and HttpService:JSONDecode(readfile(f)) end) return ok and type(d) == "table" and d or {} end
-	local function store(f, d) pcall(writefile, f, HttpService:JSONEncode(d)) end
-	local mem = load(MINE)                                   -- this account: when it set off, from where, how often it failed
-	local tries, triedAt, cantOpen, cantHop = 0, -100, false, false
-	local function shared() return load(SHARED) end
-	-- what people paste: the long link from the browser, or only its code. Gives place and code, or nil and what's wrong
-	E.readPrivate = function(s)
-		s = string.gsub(tostring(s), "%s", "")
-		local low = string.lower(s)
-		if string.find(low, "/share", 1, true) or string.find(low, "type=server", 1, true) then
-			return nil, "That's the short link. Open it in your browser, then copy the long address with privateServerLinkCode in it."
-		end
-		local at = string.find(low, "privateserverlinkcode=", 1, true)
-		local code = at and string.match(string.sub(s, at + 22), "^[%w_%-]+") or string.match(s, "^[%w_%-]+$")
-		if not code or #code < 10 or #code > 128 then return nil, "That isn't a private server link." end
-		if at and not (string.match(low, "^https?://[%w%.]*roblox%.com/") or string.match(low, "^roblox://")) then return nil, "That isn't a link to roblox.com." end
-		local place = tonumber(string.match(low, "/games/(%d+)") or string.match(low, "placeid=(%d+)") or LOBBY)
-		if place ~= LOBBY then return nil, "That link belongs to another game." end
-		return place, code
-	end
-	E.privateCode = function() return shared().code or "" end
-	E.setPrivate = function(s)
-		local place, code = E.readPrivate(s)
-		if not place then return false, code end
-		store(SHARED, { place = place, code = code })
-		tries, mem.fails, cantOpen, cantHop = 0, 0, false, false
-		store(MINE, mem)
-		GF.privateText = "saved"
-		return true
-	end
-	E.forgetPrivate = function() store(SHARED, {}); GF.privateText = "no link saved" end
-	E.inPrivate = function()
-		if not E.inLobby() then return false end
-		local ok, yes = pcall(function() return game.PrivateServerId ~= "" and game.PrivateServerOwnerId ~= 0 end)
-		return ok and yes == true or shared().home == game.JobId
-	end
-	GF.privateHere = function()                              -- you're standing in it: remembered as the one
-		if not E.inLobby() then notify("Private Server", "Press this in the lobby of your private server.") return false end
-		local s = shared()
-		s.home, s.homeAt = game.JobId, os.time()
-		store(SHARED, s)
-		GF.privateText = "this one"
-		return true
-	end
-	-- arrived after setting off: this is it
-	if E.inLobby() and mem.went then
-		if os.time() - mem.went < 240 and mem.from ~= game.JobId then GF.privateHere(); mem.fails = 0
-		else mem.fails, mem.failAt = (mem.fails or 0) + 1, os.time() end          -- back where it set off: that's a miss, not a reason to go round in circles
-		mem.went = nil
-		store(MINE, mem)
-	end
-	E.job(20, function() if not E.inLobby() then mem.dungeon = os.time() store(MINE, mem) end end)
-	local function giveUp(why)
-		mem.went, mem.fails, mem.failAt = nil, (mem.fails or 0) + 1, os.time()
-		store(MINE, mem)
-		tries = 2
-		GF.privateText = why
-		elog("private server: " .. why)
-	end
-	local function openLink(s)
-		if cantOpen or not s.code then return false end
-		local ok, err = pcall(function() return game:GetService("ExperienceService"):LaunchExperience({ placeId = s.place or LOBBY, linkCode = s.code }) end)
-		if not ok then cantOpen = true; elog("private server: the link can't be opened from here (" .. (string.gsub(tostring(err), s.code, "***", 1)) .. ")") end
-		return ok
-	end
-	local function hopHome(s)
-		if cantHop or type(s.home) ~= "string" or s.home == game.JobId then return false end
-		return (pcall(function() TeleportService:TeleportToPlaceInstance(LOBBY, s.home, LocalPlayer) end))
-	end
-	local failedHop = TeleportService.TeleportInitFailed
-	if failedHop then root:add(failedHop:Connect(function(p) if p == LocalPlayer and mem.went then cantHop = true; triedAt = -100 end end)) end
-	-- true while it's on the way there, so nothing else is started meanwhile
-	E.goPrivate = function(now)
-		local s = shared()
-		if not (s.code or s.home) then GF.privateText = "no link saved" return false end
-		if not now and not GS.usePrivate then GF.privateText = "switched off" return false end
-		if E.inPrivate() then GF.privateText = "you're in it" return false end
-		if not E.inLobby() then GF.privateText = "after this dungeon" return false end
-		if now then tries, triedAt, mem.fails, cantOpen, cantHop = 0, -100, 0, false, false end
-		if not now and E.myRoom() then return false end          -- already sitting in a party
-		if (mem.fails or 0) >= 2 and os.time() - (mem.failAt or 0) < 900 then GF.privateText = "couldn't get there, trying again later" return false end
-		if os.clock() - triedAt < 35 then return true end
-		if tries >= 2 then if mem.went then giveUp("couldn't get there") end return false end
-		if not now and os.clock() - E.startedAt < 6 then GF.privateText = "about to go there" return true end
-		tries += 1
-		triedAt = os.clock()
-		mem.went, mem.from = os.time(), game.JobId
-		store(MINE, mem)
-		if GF.saveConfig then pcall(GF.saveConfig) end
-		if openLink(s) then GF.privateText = "opening your link" return true end
-		if hopHome(s) then GF.privateText = "going to the server from last time" return true end
-		giveUp(cantOpen and "your executor isn't allowed to open the link" or "couldn't get there")
-		return false
-	end
-	GF.privateNow = function() return E.goPrivate(true) end
-	GF.privateLine = function()
-		local s = shared()
-		if not (s.code or s.home) then return "no link saved" end
-		if E.inPrivate() then return "you're in it" end
-		return E.inLobby() and GF.privateText ~= "-" and GF.privateText or GS.usePrivate and "after this dungeon" or "switched off"
 	end
 	E.makeDungeon = function()
 		if not E.inLobby() then GF.queueText = "only in the lobby" return false end
@@ -4215,11 +4228,10 @@ do
 	E.job(1, function()
 		if not E.inLobby() then return end
 		local lead = E.party.lead()
-		if E.value("teleporting", false) then GF.queueText = "teleporting" return end
-		-- first to your private server, if you have one; not when you follow somebody who isn't on this PC
-		local back = os.time() - (mem.dungeon or 0) < 240
-		if (GS.autoQueue or lead or back) and not (lead and not lead.note) and E.goPrivate() then GF.queueText = "going to your private server" return end
 		if not lead and not GS.autoQueue then GF.queueText = "off" return end
+		if E.value("teleporting", false) then GF.queueText = "teleporting" return end
+		if lead and lead.note and type(lead.note.go) == "table" and lead.note.go.job ~= game.JobId then follow(lead) return end
+		if not lead and toEmptiest() then GF.queueText = GF.lobbyText ~= "-" and GF.lobbyText or "looking for the emptiest lobby" return end
 		local busy = E.lobbyBusy and E.lobbyBusy()
 		if busy then GF.queueText = busy return end
 		if lead then follow(lead) return end
@@ -6783,8 +6795,7 @@ local function Pick(card, order, first, label, options, key, width)
 end
 
 -- a row to paste a secret address into: only its end is shown
-local function SecretRow(card, order, first, label, desc, key, good, own)
-	-- `own`: kept somewhere else than in the settings: { get, set -> ok, why, said }
+local function SecretRow(card, order, first, label, desc, key, good)
 	local r = NamedRow(card, order, first, label, desc, 210)
 	local box = new("TextBox", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(196, 34), BackgroundColor3 = C.field,
 		ClearTextOnFocus = true, Text = "", PlaceholderText = "paste it here", PlaceholderColor3 = C.g2, TextColor3 = C.ink, TextSize = 13, FontFace = F(), ClipsDescendants = true, Parent = r })
@@ -6792,7 +6803,7 @@ local function SecretRow(card, order, first, label, desc, key, good, own)
 	new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = box })
 	local edge = stroke(box, C.line2)
 	local function show()
-		local v = own and own.get() or not own and GS[key] or ""
+		local v = GS[key]
 		box.Text = v == "" and "" or "saved, ends in " .. string.sub(v, -6)
 		edge.Color = C.line2
 	end
@@ -6802,15 +6813,13 @@ local function SecretRow(card, order, first, label, desc, key, good, own)
 		task.defer(function() KEYCAP.active = false end)
 		local v = string.gsub(box.Text, "%s", "")
 		if v == "" then show() return end                      -- nothing typed: what was there stays
-		local fine, why = false, nil
-		if own then fine, why = own.set(v) else fine = good(v) end
-		if fine then
-			if not own then GS[key] = v end
+		if good(v) then
+			GS[key] = v
 			if GF.markDirty then GF.markDirty() end
-			notify(label, own and own.said or "Saved. Press Send a Test to try it.")
+			notify(label, "Saved. Press Send a Test to try it.")
 			show()
 		else
-			notify(label, why or "That isn't a Discord webhook address.")
+			notify(label, "That isn't a Discord webhook address.")
 			show()
 			tween(edge, 0.2, { Color = Color3.fromRGB(200, 70, 70) })
 		end
@@ -6840,13 +6849,6 @@ local function buildFarm(cols)
 	Flag(r, 4, false, "Auto Ready", "Readies up before a boss", "autoReady")
 	Pick(r, 5, false, "Vote for the Bonus Boss", GF.VOTES, "bonusBoss", 170)
 	ButtonRow(r, 6, { { "Start", "play", true, GF.startNow }, { "Replay", "rotate-ccw", false, GF.replayNow, true }, { "To Lobby", "log-out", false, GF.toLobby, true } })
-
-	local ps = Card(cols[1], "Private Server", 4)
-	SecretRow(ps, 1, true, "Link", "The lobby to go to, for all accounts on this PC", nil, nil, { get = E.privateCode, set = E.setPrivate, said = "Saved. It goes there after every dungeon." })
-	Flag(ps, 2, false, "Go There After Dungeons", "From the public lobby straight on to yours, then carries on there", "usePrivate")
-	StatusRow(ps, 3, false, "Right Now", 1, GF.privateLine)
-	ButtonRow(ps, 4, { { "Go There Now", "play", true, GF.privateNow }, { "This Is It", "check", false, GF.privateHere }, { "Forget", "undo-2", false, E.forgetPrivate, true } })
-	SubLabel(ps, 5, "Paste the long link, the one with privateServerLinkCode in it. From a short share link you get it by opening it in your browser and copying the address. If it can't get there, it carries on in the public lobby and tries again later. This Is It remembers the server you're standing in.")
 
 	local s = Card(cols[2], "This Session", 1)
 	StatusRow(s, 1, true, "Level", 1, GF.lifeLine)
@@ -6971,7 +6973,9 @@ local function buildParty(cols)
 	StatusRow(l, 4, false, "Waits For", 1, GF.membersLine)
 	Num(l, 5, false, { "Longest Wait (seconds)", 10, 180, GS.partyWait, "", 0 }, "partyWait")
 	StatusRow(l, 6, false, "Now", 0.5, function() return E.inLobby() and GF.queueText or "in a dungeon" end)
-	ButtonRow(l, 7, { { "Clear List", "undo-2", false, E.party.clear } })
+	Flag(l, 6, false, "Emptiest Lobby", "After a dungeon the one who leads looks up the lobby with the fewest players, and everyone goes there", "quiet")
+	StatusRow(l, 6, false, "Lobby", 1, function() return E.inLobby() and GF.lobbyText or "after this dungeon" end)
+	ButtonRow(l, 7, { { "Look Again", "rotate-ccw", false, GF.lobbyAgain }, { "Clear List", "undo-2", false, E.party.clear } })
 	SubLabel(l, 8, "Automatic: of your accounts on this PC, the highest level one with Auto Open on, or with a dungeon you opened by hand, leads, and the others join it. The leader picks a dungeon everybody can enter, lets them in and starts once they're there. With friends on other PCs, they pick you under Who Leads and you add them here.")
 
 	local c = Card(cols[2], "How They Stay in Touch", 2)
