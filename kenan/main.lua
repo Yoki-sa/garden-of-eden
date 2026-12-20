@@ -1194,6 +1194,22 @@ do
 	end
 	-- looking at it, and has been for long enough that the server knows
 	E.aimed = function(p) return E.offBy(p) < 7 and os.clock() - alignedAt >= 0.15 end
+	-- Measured in the game: setting the body's direction every frame holds it in place, it can't take a step (0.4 studs instead of
+	-- 9). The engine's own orientation constraint turns it just as exactly and leaves the walking alone.
+	local turner, turnAt, turnFor
+	local function turnTo(hrp, dir)
+		if turnFor ~= hrp or not turner or turner.Parent ~= hrp then
+			if turner then turner:Destroy(); turnAt:Destroy() end
+			turnAt, turner, turnFor = Instance.new("Attachment"), Instance.new("AlignOrientation"), hrp
+			turnAt.Name, turner.Name = randomName(), randomName()
+			turner.Mode, turner.RigidityEnabled, turner.Enabled = Enum.OrientationAlignmentMode.OneAttachment, true, false
+			turnAt.Parent = hrp
+			turner.Attachment0, turner.Parent = turnAt, hrp
+		end
+		turner.CFrame = CFrame.lookAt(Vector3.zero, dir)
+		turner.Enabled = true
+	end
+	local function letTurn() if turner then turner.Enabled = false end end
 	local function keepLooking(hum, hrp, now)
 		if aimP and now < aimTill then
 			if not held then held = true; hum.AutoRotate = false end
@@ -1201,15 +1217,20 @@ do
 			if not goalAt then
 				local pos = hrp.Position
 				local d = (aimP - pos) * flat
-				if d.Magnitude > 0.3 then hrp.CFrame = CFrame.lookAt(pos, pos + d) end
-			end
+				if d.Magnitude > 0.3 then turnTo(hrp, d.Unit) end
+			else letTurn() end
 		else
 			aimP = nil
 			alignedAt = now
+			letTurn()
 			if held then held = false; hum.AutoRotate = true end
 		end
 	end
-	root:add(function() local _, hum = E.me() if hum and held then hum.AutoRotate = true end end)
+	root:add(function()
+		local _, hum = E.me()
+		if hum and held then hum.AutoRotate = true end
+		if turner then turner:Destroy(); turnAt:Destroy(); turner = nil end
+	end)
 
 	-- Floating: the body only gets a speed, the physics does the moving. (Setting its place as well moves it twice.)
 	E.fly = function(goal, look)
@@ -1818,7 +1839,7 @@ end
 -- you, H picks enemies by itself. Then reach / width in studs. The rest (damage, cooldown, buffs, heals, taunts) is read
 -- from the skill itself, the size of its hit box from the game while it runs, and the last word is what your own casts hit.
 do
-	GS.class, GS.skillFit, GS.useQ, GS.useE, GS.swing, GS.useSets = "Auto-Detect", "", true, true, true, true
+	GS.class, GS.skillReach, GS.useQ, GS.useE, GS.swing, GS.useSets = "Auto-Detect", "", true, true, true, true
 	GF.CLASSES = { "Auto-Detect", "Mage", "Warrior" }
 	local SHAPES, KNOWN = { L = "line", S = "spot", A = "around", H = "hunt" }, {}
 	for name, s, r, w in string.gmatch([[
@@ -1827,7 +1848,7 @@ Electric Boom=A26/0;Electric Field=A24/0;Electric Grinder=A33/0;Enchanted Spinni
 Flame Cyclone=A19/0;Ghostly Rampage=A17/0;Ground Slam=A8/0;Ground Stomp=A30/0;Ice Barrage=A24/0;Ice Nova=A24/0;Ice Totem=A21/0;
 Illusion Blast=A24/0;Infernal Strike=A12/0;Lava Cage=A18/0;Mighty Leap=A28/0;Orb Of Destruction=A30/0;Phantom Blades=A30/0;
 Piercing Rain=A22/0;Pulse Waves=A32/0;Thunderous Blast=A15/0;Vortex=A24/0;Whirlwind=A11/0;Wind Blast=A36/0;Witches Brew=A21/0;
-Agony Orbs=H30/12;Amethyst Beams=H36/8;Chain Lightning=H30/14;Chain Phase Shock=H30/14;Jade Rain=H36/12;Lightning Strikes=H30/8;
+Agony Orbs=H30/12;Amethyst Beams=H36/8;Chain Lightning=H30/14;Chain Phase Shock=H30/14;Jade Rain=H36/12;Lightning Strikes=L49/5;
 Phantom Striker=H34/15;Smite=H35/10;Starfall=H36/12;Amethyst Blast=L73/19;Arcane Barrage=L42/6;Arcane Spray=L18/9;Arrow Barrage=L67/20;
 Berserk=L15/8;Blade Barrage=L60/8;Blade Revolver=L60/6;Blade Throw=L54/6;Blue Fireball=L30/4;Carrot Barrage=L40/8;
 Chained Energy Blasts=L75/17;Demonic Spikes=L52/5;Earth Clap=L38/15;Earth Kick=L58/15;Electric Slash=L60/8;Enchanted Shuriken=L70/7;
@@ -1950,6 +1971,11 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		i.known = k ~= nil
 		if k then i.shape, i.reach, i.width = k.shape, k.reach, k.width
 		elseif string.find(low, "around", 1, true) or string.find(low, "nearby", 1, true) then i.shape, i.reach = "around", 16 end
+		-- the game's own words win: what it says goes off in front of you has to be aimed
+		if string.find(low, "in front of", 1, true) or string.find(low, "forward", 1, true) then
+			if i.shape == "hunt" then i.shape = "line" end
+			i.front = true
+		end
 		local box = i.kind == "spell" and boxOf(name)
 		if box and box >= 8 and box <= 120 then
 			if i.shape == "around" then i.reach = math.floor(box / 2) elseif i.shape == "spot" then i.width = math.floor(box / 2) end
@@ -1962,19 +1988,19 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 	E.fits = fit
 	E.loadReach = function()
 		table.clear(fit)
-		for name, r in string.gmatch(GS.skillFit, "([^=;]+)=(%d+)") do fit[name] = tonumber(r) end
+		for name, r in string.gmatch(GS.skillReach, "([^=;]+)=(%d+)") do fit[name] = tonumber(r) end
 	end
 	local function saveFit()
 		local t = {}
 		for n, r in pairs(fit) do t[#t + 1] = n .. "=" .. math.floor(r) end
 		table.sort(t)
-		GS.skillFit = table.concat(t, ";")
+		GS.skillReach = table.concat(t, ";")
 		if GF.markDirty then GF.markDirty() end
 	end
 	E.setFit = function(name, r) fit[name] = r; saveFit() end
 	E.forgetReach = function()
 		table.clear(fit)
-		GS.skillFit = ""
+		GS.skillReach = ""
 		E.speedCap, E.pace, E.grounded, E.blinkOff, E.lift, E.badBlinks, E.pulls = 20, 15, false, false, nil, 0, 0
 		if GF.markDirty then GF.markDirty() end
 	end
@@ -2533,11 +2559,12 @@ do
 		if not ev then return false end
 		ev:Fire()
 		E.fire("abilityUsed", a.slot, a.tool)
-		used[a.name] = os.clock()
+		used[a.name .. a.slot] = os.clock()
 		return true
 	end
-	-- which skills go where you look; the others don't care
-	local AIMED = { line = true, spot = true }
+	-- Which skills go where you look. Only the round ones don't care; those that find enemies themselves are aimed as well, it
+	-- costs nothing and some only look ahead of you.
+	local function aims(i) return i.shape ~= "around" or i.front == true end
 	local cue, hold                                          -- the skill being turned for; the one that's just going off
 	-- keep looking at where the skill goes until it's out: a beam is steered along, a shot only until it has left
 	local function holdAim(ch, list)
@@ -2551,7 +2578,7 @@ do
 	local function cast(a, hrp, p)
 		if not useTool(a) then return false end
 		cue = nil
-		if p then hold = { m = p.m, at = p.at, aimed = AIMED[a.i.shape], from = os.clock() } end
+		if p then hold = { m = p.m, at = p.at, aimed = aims(a.i), from = os.clock() } end
 		if E.casted then E.casted(a, p) end
 		local before = math.max(castAt, swungAt)
 		castAt = os.clock()
@@ -2564,39 +2591,75 @@ do
 		return true
 	end
 
-	-- the second set of skills: swap to it while everything in this one is cooling down, and something in that one is ready
-	local swapAt, swapsDead = -100, 0
-	local function otherSet(abil)
-		if not GS.useSets or swapsDead >= 2 or not E.slots then return end
-		local now = os.clock()
-		for _, a in ipairs(abil) do if a.left <= 1.5 then return end end
-		if now - swapAt < 3 or now - castAt < 0.8 then return end
-		local s = E.slots()
-		if not s then return end
+	-- The second set of skills. The set with attacks is home: away from it only while everything in it cools down, for another
+	-- attack, a buff for the next one, or a heal somebody needs; and straight back once that's done.
+	local swapAt, swapsDead, deadAt = -100, 0, -100
+	local function otherNames(abil)
+		local s = E.slots and E.slots()
+		if not s then return nil end
 		local have = {}
 		for _, a in ipairs(abil) do have[a.name .. a.slot] = true end
-		local other
-		for _, set in ipairs({ { s.q, s.e }, { s.q2, s.e2 } }) do
-			local here = (set[1] and have[set[1] .. "q"]) or (set[2] and have[set[2] .. "e"])
-			if not here then other = set end
+		local one, two = { q = s.q, e = s.e }, { q = s.q2, e = s.e2 }
+		local function here(set)
+			local n = 0
+			for slot, name in pairs(set) do n += have[name .. slot] and 1 or -1 end
+			return n
 		end
-		if not other then return end
-		for _, name in pairs(other) do
-			local i = E.skill(name)
-			if (i.kind == "spell" or i.kind == "buff") and (not used[name] or now - used[name] >= i.cd) then
-				swapAt = now
-				E.fire("swapAbilitySet")
-				local was = {}
-				for _, a in ipairs(abil) do was[#was + 1] = a.name .. a.slot end
-				task.delay(1.5, function()
-					-- still the same skills: this place doesn't let you swap
-					local same = true
-					for k, a in ipairs(E.abilities()) do if was[k] ~= a.name .. a.slot then same = false end end
-					swapsDead = same and swapsDead + 1 or 0
-				end)
-				return true
+		local other = here(one) >= here(two) and two or one
+		return next(other) and other or nil
+	end
+	-- is there an attack in any slot, in this set or the other?
+	local function armed(abil)
+		for _, a in ipairs(abil) do if a.kind == "spell" then return true end end
+		for _, name in pairs(swapsDead < 2 and otherNames(abil) or {}) do if E.skill(name).kind == "spell" then return true end end
+		return false
+	end
+	local function swap(abil)
+		swapAt = os.clock()
+		E.fire("swapAbilitySet")
+		local was = {}
+		for _, a in ipairs(abil) do was[a.name .. a.slot] = true end
+		task.spawn(function()
+			-- still the same skills after a while: this place doesn't let you swap, try again in half a minute
+			for _ = 1, 15 do
+				task.wait(0.1)
+				for _, a in ipairs(E.abilities()) do if not was[a.name .. a.slot] then swapsDead = 0 return end end
 			end
+			swapsDead += 1
+			deadAt = os.clock()
+		end)
+		return true
+	end
+	local function otherSet(abil, ch, hrp, main, frac)
+		local now = os.clock()
+		if swapsDead >= 2 then if now - deadAt < 30 then return end swapsDead = 0 end
+		if now - castAt < 0.5 or busyCasting(ch) then return end
+		local home, back = false, 99
+		for _, a in ipairs(abil) do if a.kind == "spell" then home = true; back = math.min(back, a.left) end end
+		if home and (not GS.useSets or back <= 1.5 or now - swapAt < 3) then return end
+		local other = otherNames(abil)
+		if not other then return end
+		local hit, buff, heal, owns
+		for slot, name in pairs(other) do
+			local i = E.skill(name)
+			local ready = not used[name .. slot] or now - used[name .. slot] >= i.cd
+			if i.kind == "spell" then owns = true; hit = hit or ready
+			elseif ready and i.kind == "buff" then buff = not ch:FindFirstChild(i.mark or "?")
+			elseif ready and i.kind == "heal" then heal = i.lasts <= 1.5 end
 		end
+		local worthIt = main.d < 45 and main.seen and (main.boss or main.hum.Health > main.hum.MaxHealth * 0.4)
+		if not home then
+			-- nothing to hit with here: use the buff if it's good for something, then back to the attacks
+			for _, a in ipairs(abil) do
+				if a.kind == "buff" and a.left <= 0 and owns and worthIt and not ch:FindFirstChild(a.i.mark or "?") then
+					GF.nextText = a.name .. ": before the next attacks"
+					return cast(a, hrp)
+				end
+			end
+			if owns and now - swapAt > 0.6 then return swap(abil) end
+			return
+		end
+		if hit or (buff and worthIt and back < 7) or (heal and frac * 100 < GS.healBelow and sinceHeal >= 3) then return swap(abil) end
 	end
 
 	-- which skill now, if any --------------------------------------------------------------------------------------------
@@ -2613,7 +2676,7 @@ do
 					local mine = cue and cue.name == a.name and now - cue.at < 0.8
 					local p = mine and plan(a, pos, list, main, cue.m) or plan(a, pos, list, main)
 					if p and (mine or not best or p.score > best.score) and not (best and cue and cue.name == bestA.name and now - cue.at < 0.8) then best, bestA = p, a end
-				elseif a.left < 0.5 and AIMED[a.i.shape] and not hold then
+				elseif a.left < 0.5 and aims(a.i) and not hold then
 					E.look(main.pos, 0.2)                     -- nearly ready: already face them
 				end
 				if a.left <= 0.6 then soon = true; if a.left > 0 then cooling = true end end
@@ -2647,7 +2710,7 @@ do
 			return cast(buff, hrp)
 		end
 		GF.nextText = ("%s: hits %d"):format(bestA.name, best.n)
-		if AIMED[bestA.i.shape] then
+		if aims(bestA.i) then
 			-- turn first; fire once the server has seen it
 			if not (cue and cue.name == bestA.name and cue.m == best.m) then cue = { name = bestA.name, m = best.m, at = now } end
 			E.look(best.at, 0.4)
@@ -2835,18 +2898,21 @@ do
 	local function mageStep(ch, hum, hrp, abil, list, t, frac)
 		local pos = hrp.Position
 		local keep, a = stance(abil, true)
+		local bare = not a and not armed(abil)                   -- not one attack skill anywhere: only the staff is left
 		local exact = a ~= nil and a.i.shape == "spot"
+		-- eyes on the enemy all through the fight, whichever way it walks: a spell never has to wait for a turn
+		if t.seen and t.d < 50 and not hold and not cue then E.look(t.pos + (t.vel or Vector3.zero) * 0.2, 0.25) end
 		local near = list[1]
 		if E.hurtAt > idleAt or castAt > idleAt or near.d > 16 then idleAt = os.clock() end
 		if os.clock() - idleAt > 7 then closeUntil, idleAt = os.clock() + 8, os.clock() end
 		local close = os.clock() < closeUntil and not retreating
-		if not a then keep = close and 5 or GS.keepAway
+		if not a then keep = bare and close and 5 or GS.keepAway
 		elseif close then keep, exact = math.max(keep * 0.7, math.min(keep, 10)), false end       -- nothing hits from here: a bit nearer
 		local dodging = dodge(pos)
 		local done = attack(ch, hrp, abil, list, t, frac, true)
 		if not done then
-			otherSet(abil)
-			if not a and near.d < 8 and not busyCasting(ch) then
+			otherSet(abil, ch, hrp, t, frac)
+			if bare and near.d < 8 and not busyCasting(ch) then
 				E.look(near.pos, 0.3)
 				swing(near, true, near.d)
 			end
@@ -2860,7 +2926,7 @@ do
 			E.walk(t.pos, t.seen and math.max(keep - 1, 3) or 2)
 			return
 		end
-		local safe = retreating and math.min(24, keep * 0.9) or close and not a and 0 or math.min(GS.keepAway, keep * 0.8)
+		local safe = retreating and math.min(24, keep * 0.9) or close and bare and 0 or math.min(GS.keepAway, keep * 0.8)
 		-- hurt: as far off as its skills still reach, never further: it keeps shooting
 		local to = bestSpot(pos, t, retreating and not a and 26 or keep, list, safe, exact and not retreating)
 		if level(to - pos) > 1.2 then moving = true; E.stepTo(to) else stop() end
@@ -2893,7 +2959,7 @@ do
 				GF.farmText = retreating and "hurt, staying higher until it's better" or ("fighting %s from above (%d left)"):format(name, #list)
 				E.fly(goal, t.pos)
 			end
-			if not attack(ch, hrp, abil, list, t, frac, false) then otherSet(abil) end
+			if not attack(ch, hrp, abil, list, t, frac, false) then otherSet(abil, ch, hrp, t, frac) end
 			local dist = (t.pos - pos).Magnitude
 			if not busyCasting(ch) and swing(t, false, dist - 1.5) and not out and not retreating and dist < over + 4 then tried += 1 end
 			-- nothing arrives from up here: a little lower. Found out again in every dungeon
@@ -2904,7 +2970,7 @@ do
 		if E.flying() then E.land() end
 		local dodging = dodge(pos)
 		if not attack(ch, hrp, abil, list, t, frac, false) then
-			otherSet(abil)
+			otherSet(abil, ch, hrp, t, frac)
 			if near.d < 9 and not busyCasting(ch) then
 				if not hold and not cue then E.look(near.pos, 0.3) end
 				swing(near, false, near.d)
@@ -3622,7 +3688,7 @@ do
 		local b = E.bag(true)
 		if not b then return end
 		local class, level, did = E.class(), E.stat("Level"), {}
-		-- A set with no attack in it only heals or buffs. If you own an attack of your class it goes in: in an empty slot if there
+		-- With no attack in either set you only heal or buff. If you own an attack of your class it goes in: in an empty slot if there
 		-- is one, else over the second heal, else over the one that isn't a heal.
 		local function inSlot(slot) for _, it in pairs(b.abilities or {}) do if type(it.equipped) == "table" and it.equipped[slot] == true then return it end end end
 		local function bestFree(top)
@@ -3635,9 +3701,11 @@ do
 			end
 			return best, key
 		end
-		for _, set in ipairs({ { "q", "e" }, { "q2", "e2" } }) do
+		local attacks = false
+		for _, slot in ipairs({ "q", "e", "q2", "e2" }) do local it = inSlot(slot) if it and rate(it) then attacks = true end end
+		for _, set in ipairs(attacks and {} or { { "q", "e" } }) do
 			local one, two = inSlot(set[1]), inSlot(set[2])
-			if (one or two) and not (one and rate(one)) and not (two and rate(two)) then
+			if true then
 				local slot = not two and set[2] or not one and set[1] or E.skill(one.name).kind ~= "heal" and E.skill(two.name).kind == "heal" and set[1] or set[2]
 				local old, best, key = inSlot(slot), bestFree(0)
 				if best then
