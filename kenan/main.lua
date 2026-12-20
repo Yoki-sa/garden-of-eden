@@ -1978,7 +1978,10 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		E.speedCap, E.pace, E.grounded, E.blinkOff, E.lift, E.badBlinks, E.pulls = 20, 15, false, false, nil, 0, 0
 		if GF.markDirty then GF.markDirty() end
 	end
-	E.reachOf = function(i) return fit[i.name] or i.reach end
+	E.reachOf = function(i)
+		local r = fit[i.name]
+		return r and (i.shape == "spot" and r or math.max(r, i.reach * 0.6)) or i.reach
+	end
 
 	-- the skills in your Q and E right now, and whether they're ready
 	E.abilities = function()
@@ -2479,7 +2482,7 @@ do
 			tries[c.name] = n
 			E.setFit(c.name, math.max(c.i.reach + shifts[n], 4))
 		else
-			E.setFit(c.name, math.max(math.min(E.reachOf(c.i), c.d + 1) * 0.82, 5))
+			E.setFit(c.name, math.max(math.min(E.reachOf(c.i), c.d + 1) * 0.82, c.i.reach * 0.6))     -- never down to arm's length
 		end
 	end
 
@@ -2664,7 +2667,7 @@ do
 				if a.kind == "spell" and dps >= top * 0.3 then
 					local r = E.reachOf(a.i)
 					local spot = a.i.shape == "spot"
-					local want = spot and r or a.i.shape == "around" and r * 0.65 or math.min(r * 0.85, 30)
+					local want = spot and r or a.i.shape == "around" and r * 0.85 or math.min(r * 0.85, 30)
 					if spot and dps >= top * 0.99 and a.left < 1.5 then return want, a end
 					if not keep or want > keep then keep, name = want, a end
 				end
@@ -2827,6 +2830,8 @@ do
 
 	-- a mage: stands back, in reach of its skills, and keeps moving away from whatever comes close ---------------------------
 	local idleAt, closeUntil = 0, -1
+	-- Never goes in to hit with the staff. Only a mage without a single attack skill uses it, and only then, when nothing has
+	-- been hurt for a while, does it walk up.
 	local function mageStep(ch, hum, hrp, abil, list, t, frac)
 		local pos = hrp.Position
 		local keep, a = stance(abil, true)
@@ -2835,13 +2840,14 @@ do
 		if E.hurtAt > idleAt or castAt > idleAt or near.d > 16 then idleAt = os.clock() end
 		if os.clock() - idleAt > 7 then closeUntil, idleAt = os.clock() + 8, os.clock() end
 		local close = os.clock() < closeUntil and not retreating
-		if close then keep, exact = 5, false end
+		if not a then keep = close and 5 or GS.keepAway
+		elseif close then keep, exact = math.max(keep * 0.7, math.min(keep, 10)), false end       -- nothing hits from here: a bit nearer
 		local dodging = dodge(pos)
 		local done = attack(ch, hrp, abil, list, t, frac, true)
 		if not done then
 			otherSet(abil)
-			if near.d < 8 and not busyCasting(ch) then
-				if not hold and not cue then E.look(near.pos, 0.3) end
+			if not a and near.d < 8 and not busyCasting(ch) then
+				E.look(near.pos, 0.3)
 				swing(near, true, near.d)
 			end
 		end
@@ -2854,7 +2860,7 @@ do
 			E.walk(t.pos, t.seen and math.max(keep - 1, 3) or 2)
 			return
 		end
-		local safe = retreating and math.min(24, keep * 0.9) or close and 0 or math.min(GS.keepAway, keep * 0.8)
+		local safe = retreating and math.min(24, keep * 0.9) or close and not a and 0 or math.min(GS.keepAway, keep * 0.8)
 		-- hurt: as far off as its skills still reach, never further: it keeps shooting
 		local to = bestSpot(pos, t, retreating and not a and 26 or keep, list, safe, exact and not retreating)
 		if level(to - pos) > 1.2 then moving = true; E.stepTo(to) else stop() end
@@ -3013,7 +3019,7 @@ do
 	root:add(function() GS.farm = false pcall(stop) end)
 	GF.styleLine = function()
 		local keep, a = stance(E.abilities(), E.isMage())
-		if E.isMage() then return a and ("stands back, about %d studs, for %s"):format(math.floor(keep), a.name) or "no attack skill: uses the weapon up close" end
+		if E.isMage() then return a and ("stands back, about %d studs, for %s"):format(math.floor(keep), a.name) or "no attack skill in your slots: can only use the staff" end
 		return GS.float and (E.grounded and "on the ground in this dungeon" or ("walks up, floats %.1f studs over the enemy"):format(math.max(GS.floatHeight + (E.lift or 0), 2.5))) or "walks up and fights on the ground"
 	end
 	GF.serverLine = function()
@@ -5982,7 +5988,7 @@ local function buildCombat(cols)
 
 	local m = Card(cols[1], "Mage", 2)
 	Num(m, 1, true, { "Keep Enemies Away (studs)", 6, 25, GS.keepAway, "", 0 }, "keepAway")
-	SubLabel(m, 2, "Stands back at the distance your strongest ready skill needs, and moves off when something comes closer than this.")
+	SubLabel(m, 2, "Stands back at the distance your strongest ready skill needs, and moves off when something comes closer than this. Never goes in to hit with the staff.")
 
 	local w = Card(cols[1], "Warrior", 3)
 	Flag(w, 1, true, "Float Over Enemies", "Walks up, then rises just out of their reach once close, and swings from there", "float")
@@ -6020,7 +6026,7 @@ local function buildSkills(cols)
 	local u = Card(cols[2], "Use", 1)
 	Flag(u, 1, true, "Q", "Your Q skill", "useQ")
 	Flag(u, 2, false, "E", "Your E skill", "useE")
-	Flag(u, 3, false, "Weapon", "Swing when something is close", "swing")
+	Flag(u, 3, false, "Weapon", "Warriors swing when something is close. Mages only without an attack skill", "swing")
 	Flag(u, 4, false, "Both Skill Sets", "Swaps to your second set while the first is cooling down", "useSets")
 
 	local g = Card(cols[2], "Better Skills", 2)
