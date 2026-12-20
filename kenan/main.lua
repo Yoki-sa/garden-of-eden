@@ -1707,8 +1707,14 @@ do
 		actAt = now
 		table.clear(act)
 		for p, k in pairs(marks) do
-			if not p.Parent or not p:IsDescendantOf(Workspace) or now - k.at > 12 then marks[p] = nil
+			if not p.Parent or not p:IsDescendantOf(Workspace) or now - k.at > 12 then
+				-- a warning that's just gone is when it hits: the place stays dangerous for a moment longer
+				if not k.exact and k.last and now - k.at < 6 then
+					k.gone = k.gone or now
+					if now - k.gone < 0.45 then act[#act + 1] = { ghost = k.last, k = k, c = k.pos, rad = k.last.Size.Magnitude / 2 + 14 } else marks[p] = nil end
+				else marks[p] = nil end
 			else
+				k.gone, k.last = nil, { CFrame = p.CFrame, Size = p.Size }
 				if now - k.seen > 0.05 then
 					k.v = (p.Position - k.pos) / (now - k.seen)
 					if k.v.Magnitude > 150 then k.v = Vector3.zero end
@@ -1735,6 +1741,7 @@ do
 	local X, Y, Z = Vector3.new(1, 0, 0), Vector3.new(0, 1, 0), Vector3.new(0, 0, 1)
 	local function within(a, pos)
 		if (a.c - pos).Magnitude > a.rad then return nil end
+		if a.ghost then return inside(a.ghost, a.k, pos) end
 		if a.p then return a.p.Parent and inside(a.p, a.k, pos) or nil end
 		local d = pos - a.c
 		if (d * flat).Magnitude > a.r or math.abs(d.Y) > 5 then return nil end
@@ -1839,15 +1846,15 @@ end
 -- you, H picks enemies by itself. Then reach / width in studs. The rest (damage, cooldown, buffs, heals, taunts) is read
 -- from the skill itself, the size of its hit box from the game while it runs, and the last word is what your own casts hit.
 do
-	GS.class, GS.skillReach, GS.useQ, GS.useE, GS.swing, GS.useSets = "Auto-Detect", "", true, true, true, true
+	GS.class, GS.skillRange, GS.useQ, GS.useE, GS.swing, GS.useSets = "Auto-Detect", "", true, true, true, true
 	GF.CLASSES = { "Auto-Detect", "Mage", "Warrior" }
 	local SHAPES, KNOWN = { L = "line", S = "spot", A = "around", H = "hunt" }, {}
 	for name, s, r, w in string.gmatch([[
 Arrow Rain=A26/0;Blade Storm=A26/0;Chromatic Rain=A28/0;Demonic Curse=A22/0;Demonic Strike=A13/0;Earth Spikes=A28/0;
-Electric Boom=A26/0;Electric Field=A24/0;Electric Grinder=A33/0;Enchanted Spinning Blades=A17/0;Explosive Mine=A32/0;Fire Bomb=A28/0;
+Electric Boom=A26/0;Electric Field=A24/0;Electric Grinder=A33/0;Enchanted Spinning Blades=A17/0;Explosive Mine=A32/0;Fire Bomb=L50/28;
 Flame Cyclone=A19/0;Ghostly Rampage=A17/0;Ground Slam=A8/0;Ground Stomp=A30/0;Ice Barrage=A24/0;Ice Nova=A24/0;Ice Totem=A21/0;
 Illusion Blast=A24/0;Infernal Strike=A12/0;Lava Cage=A18/0;Mighty Leap=A28/0;Orb Of Destruction=A30/0;Phantom Blades=A30/0;
-Piercing Rain=A22/0;Pulse Waves=A32/0;Thunderous Blast=A15/0;Vortex=A24/0;Whirlwind=A11/0;Wind Blast=A36/0;Witches Brew=A21/0;
+Piercing Rain=A22/0;Pulse Waves=A32/0;Thunderous Blast=L29/13;Vortex=A24/0;Whirlwind=A11/0;Wind Blast=A36/0;Witches Brew=A21/0;
 Agony Orbs=H30/12;Amethyst Beams=H36/8;Chain Lightning=H30/14;Chain Phase Shock=H30/14;Jade Rain=H36/12;Lightning Strikes=L49/5;
 Phantom Striker=H34/15;Smite=H35/10;Starfall=H36/12;Amethyst Blast=L73/19;Arcane Barrage=L42/6;Arcane Spray=L18/9;Arrow Barrage=L67/20;
 Berserk=L15/8;Blade Barrage=L60/8;Blade Revolver=L60/6;Blade Throw=L54/6;Blue Fireball=L30/4;Carrot Barrage=L40/8;
@@ -1966,6 +1973,7 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 			or (BUFFS[name] == "spellBuff" or string.find(low, "spell", 1, true) or string.find(low, "magic", 1, true)) and "Mage" or nil
 		i.side = i.side or SIDE[name]
 		i.lasts = LASTS[name] or 0.6
+		i.late = name == "Fire Bomb" and 2.6 or nil               -- goes off well after the cast
 		if i.kind == "heal" then i.heal = HEALS[name] or { reach = 35 } end
 		local k = KNOWN[name]
 		i.known = k ~= nil
@@ -1988,19 +1996,19 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 	E.fits = fit
 	E.loadReach = function()
 		table.clear(fit)
-		for name, r in string.gmatch(GS.skillReach, "([^=;]+)=(%d+)") do fit[name] = tonumber(r) end
+		for name, r in string.gmatch(GS.skillRange, "([^=;]+)=(%d+)") do fit[name] = tonumber(r) end
 	end
 	local function saveFit()
 		local t = {}
 		for n, r in pairs(fit) do t[#t + 1] = n .. "=" .. math.floor(r) end
 		table.sort(t)
-		GS.skillReach = table.concat(t, ";")
+		GS.skillRange = table.concat(t, ";")
 		if GF.markDirty then GF.markDirty() end
 	end
 	E.setFit = function(name, r) fit[name] = r; saveFit() end
 	E.forgetReach = function()
 		table.clear(fit)
-		GS.skillReach = ""
+		GS.skillRange = ""
 		E.speedCap, E.pace, E.grounded, E.blinkOff, E.lift, E.badBlinks, E.pulls = 20, 15, false, false, nil, 0, 0
 		if GF.markDirty then GF.markDirty() end
 	end
@@ -2348,7 +2356,9 @@ do
 	-- the dungeon has to let everyone in, and the weakest has to survive it
 	P.limits = function(level, health)
 		local who
+		local others = 0
 		local function count(name, l, h)
+			others += 1
 			if (tonumber(l) or 0) > 0 and l < level then level, who = l, name end
 			if (tonumber(h) or 0) > 0 and health > 0 then health = math.min(health, h) end
 		end
@@ -2363,7 +2373,7 @@ do
 				if l then count(n, l.Value, hum and hum.MaxHealth) end
 			end
 		end
-		return level, health, who
+		return level, health, who, others
 	end
 
 	local made, mostHp = false, 0
@@ -2486,7 +2496,7 @@ do
 	local shifts, tries = { -6, 6, -11, 11 }, {}
 	local function judge(list)
 		local c = pending
-		if not c or os.clock() - c.at < 1.6 then return end
+		if not c or os.clock() - c.at < (c.i.late or 1.6) then return end
 		pending = nil
 		if #Players:GetPlayers() > 1 then return end
 		if E.hurtAt > c.at then
@@ -2591,27 +2601,20 @@ do
 		return true
 	end
 
-	-- The second set of skills. The set with attacks is home: away from it only while everything in it cools down, for another
-	-- attack, a buff for the next one, or a heal somebody needs; and straight back once that's done.
-	local swapAt, swapsDead, deadAt = -100, 0, -100
-	local function otherNames(abil)
-		local s = E.slots and E.slots()
-		if not s then return nil end
-		local have = {}
-		for _, a in ipairs(abil) do have[a.name .. a.slot] = true end
-		local one, two = { q = s.q, e = s.e }, { q = s.q2, e = s.e2 }
-		local function here(set)
-			local n = 0
-			for slot, name in pairs(set) do n += have[name .. slot] and 1 or -1 end
-			return n
-		end
-		local other = here(one) >= here(two) and two or one
-		return next(other) and other or nil
+	-- The two sets of skills (the game swaps them with F). Measured in the game: the cooldown belongs to the slot, not to the
+	-- skill. Whatever goes off in E of one set keeps E of the other waiting just as long, so swapping never buys an extra
+	-- attack. The set that hits hardest is home; it's only left for a heal somebody really needs, a buff that brings in more
+	-- than the attack it costs, or an attack in a slot where home has none, and left for exactly that one skill.
+	local swapAt, swapsDead, deadAt, errandAt, noErrand = -100, 0, -100, nil, -100
+	local homeKit = {}                                       -- the attacking set, whichever one is on
+	local function rateOf(name)
+		local i = E.skill(name)
+		if i.kind ~= "spell" then return 0 end
+		return i.dmg / math.max(i.cd, 1) * (i.side and i.side ~= E.class() and 0.3 or 1)
 	end
 	-- is there an attack in any slot, in this set or the other?
-	local function armed(abil)
-		for _, a in ipairs(abil) do if a.kind == "spell" then return true end end
-		for _, name in pairs(swapsDead < 2 and otherNames(abil) or {}) do if E.skill(name).kind == "spell" then return true end end
+	local function armed()
+		for _, a in ipairs(homeKit) do if a.kind == "spell" then return true end end
 		return false
 	end
 	local function swap(abil)
@@ -2628,38 +2631,73 @@ do
 			swapsDead += 1
 			deadAt = os.clock()
 		end)
-		return true
 	end
-	local function otherSet(abil, ch, hrp, main, frac)
+	-- what the other set is needed for right now: the slot, or nil
+	local function errand(away, left, ch, main, frac, pos)
 		local now = os.clock()
-		if swapsDead >= 2 then if now - deadAt < 30 then return end swapsDead = 0 end
-		if now - castAt < 0.5 or busyCasting(ch) then return end
-		local home, back = false, 99
-		for _, a in ipairs(abil) do if a.kind == "spell" then home = true; back = math.min(back, a.left) end end
-		if home and (not GS.useSets or back <= 1.5 or now - swapAt < 3) then return end
-		local other = otherNames(abil)
-		if not other then return end
-		local hit, buff, heal, owns
-		for slot, name in pairs(other) do
+		if now < noErrand then return nil end
+		for slot, name in pairs(away) do
+			local ready = false                              -- could home's other slot hit something this moment?
+			for s, n in pairs(homeKit.names) do if s ~= slot and rateOf(n) > 0 and left[s] <= 0.4 then ready = true end end
 			local i = E.skill(name)
-			local ready = not used[name .. slot] or now - used[name .. slot] >= i.cd
-			if i.kind == "spell" then owns = true; hit = hit or ready
-			elseif ready and i.kind == "buff" then buff = not ch:FindFirstChild(i.mark or "?")
-			elseif ready and i.kind == "heal" then heal = i.lasts <= 1.5 end
-		end
-		local worthIt = main.d < 45 and main.seen and (main.boss or main.hum.Health > main.hum.MaxHealth * 0.4)
-		if not home then
-			-- nothing to hit with here: use the buff if it's good for something, then back to the attacks
-			for _, a in ipairs(abil) do
-				if a.kind == "buff" and a.left <= 0 and owns and worthIt and not ch:FindFirstChild(a.i.mark or "?") then
-					GF.nextText = a.name .. ": before the next attacks"
-					return cast(a, hrp)
-				end
+			local mine = homeKit.names[slot]
+			if left[slot] <= 0.05 then
+				if i.kind == "heal" then
+					local low = GS.healBelow
+					if frac * 100 < low * 0.6 and now - healedAt > 3 then return slot end
+					if not ready and sinceHeal >= 3 and now - healedAt > 5 and i.lasts <= 1.5 then
+						if E.party.active() and GS.partyHeal then if E.party.needsHeal(pos, low, i.heal.reach) then return slot end
+						elseif frac * 100 < low then return slot end
+					end
+				elseif i.kind == "buff" and main.d < 45 and main.seen and not ch:FindFirstChild(i.mark or "?") and (main.boss or main.hum.Health > main.hum.MaxHealth * 0.6) then
+					-- eight seconds of harder hits from the other slot, against what this slot could have done meanwhile
+					local gain, loss = 0, mine and rateOf(mine) * i.cd or 0
+					for s, n in pairs(homeKit.names) do if s ~= slot and left[s] < 1 then gain += rateOf(n) * 8 * (i.power or 0.8) end end
+					if gain > loss * 1.1 then return slot end
+				elseif i.kind == "spell" and not ready and rateOf(name) > (mine and rateOf(mine) or 0) * 1.3 and main.d <= E.reachOf(i) and main.seen then return slot end
 			end
-			if owns and now - swapAt > 0.6 then return swap(abil) end
-			return
 		end
-		if hit or (buff and worthIt and back < 7) or (heal and frac * 100 < GS.healBelow and sinceHeal >= 3) then return swap(abil) end
+		return nil
+	end
+	-- the skills to use this moment: home's, the one the other set was put on for, or none while it's being swapped
+	local function chooseSet(abil, ch, hrp, main, frac)
+		local now = os.clock()
+		local s = E.slots and E.slots()
+		local function set(q, e) local t = {} if GS.useQ then t.q = s[q] end if GS.useE then t.e = s[e] end return t end
+		local one, two = s and set("q", "e"), s and set("q2", "e2")
+		local left, on = { q = 0, e = 0 }, {}
+		for _, a in ipairs(abil) do left[a.slot] = a.left; on[a.slot] = a.name end
+		local function same(t) return t and t.q == on.q and t.e == on.e end
+		local function worthOf(t) return (t.q and rateOf(t.q) or 0) + (t.e and rateOf(t.e) or 0) end
+		homeKit = { names = on }
+		if not (same(one) or same(two)) or not next(one) or not next(two) then for k, a in ipairs(abil) do homeKit[k] = a end return abil end
+		local home, away = one, two
+		if worthOf(two) > worthOf(one) then home, away = two, one end
+		homeKit.names = home
+		for _, slot in ipairs({ "q", "e" }) do
+			if home[slot] then local i = E.skill(home[slot]) homeKit[#homeKit + 1] = { name = i.name, slot = slot, kind = i.kind, left = left[slot], i = i } end
+		end
+		if swapsDead >= 2 then if now - deadAt < 30 then return abil end swapsDead = 0 end
+		if busyCasting(ch) or now - castAt < 0.35 then return same(home) and abil or {} end
+		local need = (GS.useSets or worthOf(home) == 0) and errand(away, left, ch, main, frac, hrp.Position) or nil
+		if need then
+			errandAt = errandAt or now
+			-- it doesn't come off (nobody in reach any more, the game says no): back to the attacks for a while
+			if now - errandAt > 3 then noErrand, need = now + 6, nil end
+		end
+		if not need then errandAt = nil end
+		if not same(need and away or home) then
+			if now - swapAt > 0.6 then swap(abil) end
+			return {}
+		end
+		if not need then return abil end
+		for _, a in ipairs(abil) do
+			if a.slot == need then
+				if a.kind == "buff" then GF.nextText = a.name .. ": before the next attacks"; cast(a, hrp) return {} end
+				return { a }
+			end
+		end
+		return {}
 	end
 
 	-- which skill now, if any --------------------------------------------------------------------------------------------
@@ -2722,19 +2760,23 @@ do
 	local function stance(abil, mage)
 		local keep, score, name
 		if mage then
-			-- as far back as a skill that's worth it allows; round ones are for what comes close anyway
-			local top = 0
-			for _, a in ipairs(abil) do if a.kind == "spell" then top = math.max(top, a.i.dmg / math.max(a.i.cd, 1)) end end
+			-- as far back as most of your damage still reaches from; only round ones bring a mage closer
+			local wants, all = {}, 0
 			for _, a in ipairs(abil) do
-				local dps = a.i.dmg / math.max(a.i.cd, 1)
-				if a.kind == "spell" and dps >= top * 0.3 then
+				if a.kind == "spell" then
 					local r = E.reachOf(a.i)
-					local spot = a.i.shape == "spot"
-					local want = spot and r or a.i.shape == "around" and r * 0.85 or math.min(r * 0.85, 30)
-					if spot and dps >= top * 0.99 and a.left < 1.5 then return want, a end
-					if not keep or want > keep then keep, name = want, a end
+					local want = a.i.shape == "spot" and r or a.i.shape == "around" and r * 0.85 or math.min(r * 0.86, 43)
+					local dps = a.i.dmg / math.max(a.i.cd, 1)
+					all += dps
+					wants[#wants + 1] = { want = want, dps = dps, a = a }
 				end
 			end
+			for _, w in ipairs(wants) do
+				local sum = 0
+				for _, o in ipairs(wants) do if o.want >= w.want - 1 and (o.a.i.shape ~= "spot" or o.want <= w.want + 4) then sum += o.dps end end
+				if sum >= all * 0.7 and (not keep or w.want > keep) then keep, name = w.want, w.a end
+			end
+			if not keep then for _, w in ipairs(wants) do if not keep or w.want < keep then keep, name = w.want, w.a end end end
 			return keep or 8, name
 		end
 		for _, a in ipairs(abil) do
@@ -2891,27 +2933,221 @@ do
 		return true
 	end
 
+	-- Getting away from what runs at you: a step back isn't enough, they're nearly as fast and end up all round you, or you end
+	-- up in a corner. So it's played through first, five seconds ahead: sixteen directions, each straight on or in a wide or
+	-- narrow curve, along walls where there are any, with everything that would come after you. The way that keeps them
+	-- furthest off the whole time wins. You're a little faster than most of them, so a curve in the open never gets caught.
+	local about = setmetatable({}, { __mode = "k" })         -- enemy -> how near it has to get, and whether it shoots
+	local function foeInfo(f)
+		local k = about[f.m]
+		if not k then
+			local style, near = f.m:FindFirstChild("enemyStyle"), f.m:FindFirstChild("meleeDistance")
+			local size = 4
+			pcall(function() size = math.max(f.part.Size.X, f.part.Size.Z) end)
+			k = { ranged = style ~= nil and style.Value == "ranged", reach = (near and tonumber(near.Value) or 4) + math.clamp(size / 2, 1, 12) + 2.5 }
+			about[f.m] = k
+		end
+		return k
+	end
+	local ranDir, ranCurve, ranAngle, kiteAt, kiteTo = nil, nil, 0, -10, nil
+	local function pickWay(w) ranDir, ranCurve, ranAngle, kiteTo = w.d, w.curve, math.atan2(w.d.Z, w.d.X), w.to end
+	-- Is there floor to stand on and room for a body? Looked up in squares of three studs, remembered for a few seconds
+	-- (doors open, walls come down).
+	local squares, squareN = {}, 0
+	local shutSquare                                         -- what you pushed against without getting anywhere counts as wall
+	local function floorAt(x, z, y)
+		local cx, cz = math.floor(x / 3), math.floor(z / 3)
+		local key = (cx + 20000) * 40000 + cz + 20000
+		local s, now = squares[key], os.clock()
+		if s and now < s.till and math.abs(s.y - y) < 5 then return s.ok end
+		local mid = Vector3.new(cx * 3 + 1.5, y, cz * 3 + 1.5)
+		local ok = Workspace:Raycast(mid, Vector3.new(0, -9, 0), E.ray) ~= nil
+			and not Workspace:Raycast(mid + Vector3.new(-2, -1.2, 0), Vector3.new(4, 0, 0), E.ray)
+			and not Workspace:Raycast(mid + Vector3.new(0, -1.2, -2), Vector3.new(0, 0, 4), E.ray)
+			and not Workspace:Raycast(mid + Vector3.new(-2, -2.3, 0), Vector3.new(4, 0, 0), E.ray)
+			and not Workspace:Raycast(mid + Vector3.new(0, -2.3, -2), Vector3.new(0, 0, 4), E.ray)
+		if squareN > 6000 then table.clear(squares); squareN = 0 end
+		if not s then squareN += 1 end
+		squares[key] = { ok = ok, y = y, till = now + 5 + (cx + cz) % 4 }
+		return ok
+	end
+	-- the way you came, a point every few studs; going back over it shortens it again
+	local crumbs = {}
+	local function drop(pos)
+		local last = crumbs[#crumbs]
+		if last and level(pos - last) < 4 then return end
+		if last and level(pos - last) > 18 then table.clear(crumbs) end       -- respawned or moved by the game
+		for i = 1, #crumbs - 3 do
+			if level(crumbs[i] - pos) < 5 and math.abs(crumbs[i].Y - pos.Y) < 5 then for k = #crumbs, i + 1, -1 do crumbs[k] = nil end return end
+		end
+		crumbs[#crumbs + 1] = pos
+		if #crumbs > 160 then table.remove(crumbs, 1) end
+	end
+	local function kite(pos, list, t, keep)
+		local now = os.clock()
+		if now - kiteAt < 0.15 and kiteTo then return kiteTo end
+		kiteAt = now
+		local me, foes, asleep = E.speed() * 0.95, {}, {}
+		for _, f in ipairs(list) do
+			if f.d > 110 then break end
+			local k = foeInfo(f)
+			-- a group further off that hasn't noticed you: don't run into it as well
+			if f.d > 38 and level(f.vel or Vector3.zero) < 2 then asleep[#asleep + 1] = f.pos
+			elseif f.d <= 55 and #foes < 8 then
+				foes[#foes + 1] = { x = f.pos.X, z = f.pos.Z, v = k.ranged and 2 or math.max(f.hum.WalkSpeed, level(f.vel or Vector3.zero), 8), r = k.reach }
+			end
+		end
+		local STEP, LONG = 0.25, 20
+		local ex, ez = {}, {}
+		-- five seconds of `steer(x, z, n)`, which says where the next step goes (or nil: standing still)
+		local function play(steer)
+			local x, z, ax, az = pos.X, pos.Z, pos.X, pos.Z
+			for i, f in ipairs(foes) do ex[i], ez[i] = f.x, f.z end
+			local worst, last, sum = 99, 99, 0
+			for n = 1, LONG do
+				local nx, nz = steer(x, z, n)
+				if nx then x, z = nx, nz end
+				if n == 2 then ax, az = x, z end
+				last = 99
+				for i, f in ipairs(foes) do
+					local dx, dz = x - ex[i], z - ez[i]
+					local d = math.sqrt(dx * dx + dz * dz)
+					local s = math.min(f.v * STEP, math.max(d - 2, 0))
+					if d > 0.01 then ex[i] += dx / d * s; ez[i] += dz / d * s end
+					last = math.min(last, d - s - f.r)
+				end
+				-- what goes wrong soon counts more than what may go wrong in five seconds
+				worst = math.min(worst, last + n * 0.25)
+				sum += math.min(last, 16)
+			end
+			local s = math.min(worst, 16) * 10 + sum / LONG * 6 + math.min(last, 25) * 2
+			s -= math.max(math.sqrt((x - t.pos.X) ^ 2 + (z - t.pos.Z) ^ 2) - keep - 8, 0)       -- still in reach to hit something
+			for _, p in ipairs(asleep) do
+				local d = math.sqrt((x - p.X) ^ 2 + (z - p.Z) ^ 2)
+				if d < 56 then s -= 12 + (56 - d) * 1.5 break end
+			end
+			return s, ax, az
+		end
+		local ways = {}
+		local function way(s, ax, az, curve)
+			local to = Vector3.new(ax, pos.Y, az)
+			local d = (to - pos) * flat
+			if d.Magnitude < 2 then return end
+			d = d.Unit
+			-- no dithering: what it's doing already has to be clearly beaten
+			if ranDir then s += ranDir:Dot(d) * 14 + (curve == ranCurve and ranDir:Dot(d) > 0.8 and 14 or 0) end
+			if E.hot(to) or E.hot(pos + d * 4, 0.2) then s -= 120 end
+			ways[#ways + 1] = { s = s, d = d, to = to, curve = curve }
+		end
+		local go = me * STEP
+		for i = 0, 15 do
+			for _, curve in ipairs({ 0, 0.11, -0.11, 0.24, -0.24 }) do
+				local a = i * math.pi / 8 + (ranDir and ranAngle or 0)
+				local s, ax, az = play(function(x, z, n)
+					if n > 1 then a += curve end
+					-- a wall: along it, to the side it's curving to first
+					for k = 0, 4 do
+						for _, side in ipairs(k == 0 and { 0 } or curve < 0 and { -k, k } or { k, -k }) do
+							local b = a + side * 0.4
+							local nx, nz = x + math.cos(b) * go, z + math.sin(b) * go
+							if floorAt(nx, nz, pos.Y) then a = b return nx, nz end
+						end
+					end
+					return nil
+				end)
+				way(s, ax, az, curve)
+			end
+		end
+		-- back the way you came: open, and nothing left alive there
+		local back, far = {}, 0
+		for i = #crumbs, 1, -1 do
+			local p = crumbs[i]
+			if #back > 0 or level(p - pos) > 5 then far += level(p - (back[#back] or pos)); back[#back + 1] = p end
+			if far > 75 then break end
+		end
+		if back[1] and level(back[1] - pos) < 14 then
+			local k = 1
+			for i = 2, math.min(#back, 4) do if E.open(pos, back[i]) then k = i end end
+			local s, ax, az = play(function(x, z)
+				local left = go
+				while left > 0.01 and back[k] do
+					local dx, dz = back[k].X - x, back[k].Z - z
+					local d = math.sqrt(dx * dx + dz * dz)
+					if d <= left then x, z = back[k].X, back[k].Z; left -= d; k += 1
+					else x += dx / d * left; z += dz / d * left; left = 0 end
+				end
+				return x, z
+			end)
+			way(s + 24, ax, az, "back")
+		end
+		table.sort(ways, function(a, b) return a.s > b.s end)
+		kiteTo = nil
+		for i = 1, math.min(#ways, 8) do if E.open(pos, ways[i].to) then pickWay(ways[i]) break end end
+		if not kiteTo and ways[1] then pickWay(ways[1]) end
+		return kiteTo
+	end
+	shutSquare = function(p)
+		for _, o in ipairs({ { 0, 0 }, { 1.5, 0 }, { -1.5, 0 }, { 0, 1.5 }, { 0, -1.5 } }) do
+			local key = (math.floor((p.X + o[1]) / 3) + 20000) * 40000 + math.floor((p.Z + o[2]) / 3) + 20000
+			if not squares[key] then squareN += 1 end
+			squares[key] = { ok = false, y = p.Y, till = os.clock() + 12 }
+		end
+		ranDir, kiteTo, kiteAt = nil, nil, -10
+	end
+	local pushAt, pushFrom = 0, nil
+	local function pushing(pos, to)                          -- running for a third of a second and still in the same place
+		local now = os.clock()
+		if not pushFrom or level(pos - pushFrom) > 1.5 or now - pushAt > 1 then pushAt, pushFrom = now, pos return end
+		if now - pushAt > 0.35 then
+			pushFrom = nil
+			local d = (to - pos) * flat
+			if d.Magnitude > 0.5 then shutSquare(pos + d.Unit * 2.5) end
+		end
+	end
+	-- is anything that fights up close near enough to run from? Once running, it goes on until there's real room again
+	-- Running is for shooting from further off. If nothing has been cast for three seconds although something was ready, running
+	-- keeps you out of your own reach: then it holds its ground, lets them come to a normal distance, and fires first.
+	local running, readySince, standTill = false, nil, -1
+	local function chased(list, keep, hrpPos)
+		local now, ready = os.clock(), false
+		for _, a in ipairs(homeKit) do if a.kind == "spell" and a.left <= 0 then ready = true end end
+		if not ready then readySince = nil else readySince = readySince or now end
+		if readySince and now - math.max(readySince, castAt) > 3 and now > standTill then standTill = now + 5 end
+		if castAt > standTill - 5 then standTill = math.min(standTill, castAt + 0.3) end
+		local far = math.min(math.max(GS.keepAway, math.min(keep * 0.7, 30)) * (running and 1.25 or 1), keep * 0.9)
+		if now < standTill then far = math.min(GS.keepAway * 0.8, far) end
+		for _, f in ipairs(list) do
+			if f.d > 45 then break end
+			local k = foeInfo(f)
+			-- one that's already coming for you: keep the lead you have instead of waiting till it's used up
+			local v, off = f.vel or Vector3.zero, (hrpPos - f.pos) * flat
+			local mine = now >= standTill and off.Magnitude > 1 and v:Dot(off.Unit) > 6 and math.max(far, keep * 0.95) or far
+			if not k.ranged and f.d < mine + k.reach - 8 and (f.seen ~= false or f.d < 18) then running = true return f end
+		end
+		running, ranDir = false, nil
+		return nil
+	end
+
 	-- a mage: stands back, in reach of its skills, and keeps moving away from whatever comes close ---------------------------
 	local idleAt, closeUntil = 0, -1
 	-- Never goes in to hit with the staff. Only a mage without a single attack skill uses it, and only then, when nothing has
 	-- been hurt for a while, does it walk up.
 	local function mageStep(ch, hum, hrp, abil, list, t, frac)
 		local pos = hrp.Position
-		local keep, a = stance(abil, true)
-		local bare = not a and not armed(abil)                   -- not one attack skill anywhere: only the staff is left
+		local keep, a = stance(homeKit, true)
+		local bare = not a and not armed()                       -- not one attack skill anywhere: only the staff is left
 		local exact = a ~= nil and a.i.shape == "spot"
 		-- eyes on the enemy all through the fight, whichever way it walks: a spell never has to wait for a turn
 		if t.seen and t.d < 50 and not hold and not cue then E.look(t.pos + (t.vel or Vector3.zero) * 0.2, 0.25) end
 		local near = list[1]
-		if E.hurtAt > idleAt or castAt > idleAt or near.d > 16 then idleAt = os.clock() end
-		if os.clock() - idleAt > 7 then closeUntil, idleAt = os.clock() + 8, os.clock() end
+		if E.hurtAt > idleAt or castAt > idleAt or t.d > keep + 14 then idleAt = os.clock() end
+		if os.clock() - idleAt > 5 then closeUntil, idleAt = os.clock() + 8, os.clock() end
 		local close = os.clock() < closeUntil and not retreating
 		if not a then keep = bare and close and 5 or GS.keepAway
 		elseif close then keep, exact = math.max(keep * 0.7, math.min(keep, 10)), false end       -- nothing hits from here: a bit nearer
 		local dodging = dodge(pos)
 		local done = attack(ch, hrp, abil, list, t, frac, true)
 		if not done then
-			otherSet(abil, ch, hrp, t, frac)
 			if bare and near.d < 8 and not busyCasting(ch) then
 				E.look(near.pos, 0.3)
 				swing(near, true, near.d)
@@ -2919,14 +3155,28 @@ do
 		end
 		if dodging then return end
 		local name = t.m.Name
+		local from = not (bare and close) and chased(list, keep, pos)
+		if from then
+			GF.farmText = ("%s %s (%d left)"):format(retreating and "hurt, running from" or "keeping away from", from.m.Name, #list)
+			local to = kite(pos, list, t, keep)
+			if to then
+				moving = true
+				if from.d < foeInfo(from).reach and level(to - pos) > 3 then E.blink(to) end
+				E.stepTo(to)
+				pushing(pos, to)
+				return
+			end
+		end
 		if retreating or (near.d < GS.keepAway * 0.7 and keep > 9) then GF.farmText = (retreating and "hurt, keeping away from " or "backing away from ") .. near.m.Name
 		else GF.farmText = ("%s %s from %d studs (%d left)"):format(t.d > keep + 10 and "walking to" or "fighting", name, math.floor(t.d), #list) end
-		if not retreating and (t.d > keep + 10 or not t.seen) then
+		-- never stop short of where the skill reaches: up to there it's walked along a planned way, not guessed
+		local enough = a and math.min(keep + 10, E.reachOf(a.i) - 3) or keep + 10
+		if (not retreating or t.d > enough + 15) and (t.d > enough or not t.seen) then
 			moving = true
-			E.walk(t.pos, t.seen and math.max(keep - 1, 3) or 2)
+			E.walk(t.pos, t.seen and math.max(math.min(keep, enough) - 2, 3) or 2)
 			return
 		end
-		local safe = retreating and math.min(24, keep * 0.9) or close and bare and 0 or math.min(GS.keepAway, keep * 0.8)
+		local safe = retreating and math.min(34, keep * 0.9) or close and bare and 0 or math.max(math.min(GS.keepAway, keep * 0.8), keep * 0.6)
 		-- hurt: as far off as its skills still reach, never further: it keeps shooting
 		local to = bestSpot(pos, t, retreating and not a and 26 or keep, list, safe, exact and not retreating)
 		if level(to - pos) > 1.2 then moving = true; E.stepTo(to) else stop() end
@@ -2959,7 +3209,7 @@ do
 				GF.farmText = retreating and "hurt, staying higher until it's better" or ("fighting %s from above (%d left)"):format(name, #list)
 				E.fly(goal, t.pos)
 			end
-			if not attack(ch, hrp, abil, list, t, frac, false) then otherSet(abil, ch, hrp, t, frac) end
+			attack(ch, hrp, abil, list, t, frac, false)
 			local dist = (t.pos - pos).Magnitude
 			if not busyCasting(ch) and swing(t, false, dist - 1.5) and not out and not retreating and dist < over + 4 then tried += 1 end
 			-- nothing arrives from up here: a little lower. Found out again in every dungeon
@@ -2970,7 +3220,6 @@ do
 		if E.flying() then E.land() end
 		local dodging = dodge(pos)
 		if not attack(ch, hrp, abil, list, t, frac, false) then
-			otherSet(abil, ch, hrp, t, frac)
 			if near.d < 9 and not busyCasting(ch) then
 				if not hold and not cue then E.look(near.pos, 0.3) end
 				swing(near, false, near.d)
@@ -3005,6 +3254,7 @@ do
 		end
 		local now, pos = os.clock(), hrp.Position
 		if now - rayAt > 1 then rayAt = now; E.refreshRay() end
+		drop(pos)
 		E.party.update()
 		local list = table.clone(E.foes())
 		judge(list)
@@ -3039,6 +3289,7 @@ do
 		if focus.m ~= t.m then focus.m, focus.since, focus.shots = t.m, now, 0 end
 		if t.hurtAt > focus.since then focus.since, focus.shots = now, 0 end
 		if not t.boss and focus.shots >= 6 and now - focus.since > 10 then ignored[t.m] = now + 25; focus.since, focus.shots = now, 0 end
+		abil = chooseSet(abil, ch, hrp, t, frac)
 		-- Heals: you, or whoever in the party it's your turn to help. Somebody about to die gets it at once; everyone else once
 		-- no attack is ready (see attack), and long ones, which keep you from hitting for seconds, only in that emergency.
 		spare = nil
@@ -3084,7 +3335,7 @@ do
 	end)
 	root:add(function() GS.farm = false pcall(stop) end)
 	GF.styleLine = function()
-		local keep, a = stance(E.abilities(), E.isMage())
+		local keep, a = stance(#homeKit > 0 and homeKit or E.abilities(), E.isMage())
 		if E.isMage() then return a and ("stands back, about %d studs, for %s"):format(math.floor(keep), a.name) or "no attack skill in your slots: can only use the staff" end
 		return GS.float and (E.grounded and "on the ground in this dungeon" or ("walks up, floats %.1f studs over the enemy"):format(math.max(GS.floatHeight + (E.lift or 0), 2.5))) or "walks up and fights on the ground"
 	end
@@ -3213,7 +3464,7 @@ do
 	GF.whyText = "-"
 	E.choice = function()
 		local auto = GS.fullAuto
-		local level, _, low = E.party.limits(E.stat("Level"), 0)
+		local level, _, low, others = E.party.limits(E.stat("Level"), 0)
 		level = math.max(level - (auto and 0 or GS.margin), 1)
 		local names = {}
 		if auto or GS.dungeon == BEST then
@@ -3240,11 +3491,27 @@ do
 			end
 		end
 		if #all == 0 then return nil end
+		-- by the level they ask for, whichever dungeon that's in; equal ones stay in the dungeons' own order
+		for i, c in ipairs(all) do c.n = i end
+		table.sort(all, function(a, b) if a.req ~= b.req then return a.req < b.req end return a.n < b.n end)
 		GF.whyText = low and ("for %s, level %d"):format(low, level) or "your own choice"
 		if not auto then
 			-- after losing the same choice twice Kenan goes one step easier, and tries the harder one again after ten wins
 			local c = all[math.max(1, #all - (GS.difficulty == BEST and GS.stepDown or 0))]
 			c.mod = modFor(c.name, c.diff)
+			return c
+		end
+		-- With others along: the highest one everybody can get into. Only losing it twice in a row makes it one step easier.
+		if others > 0 then
+			local c, why = all[1], low and ("the highest everyone can join: %s is level %d"):format(low, level) or "the highest everyone can join"
+			for i = #all, 1, -1 do
+				local p = page(all[i].name, all[i].diff, "None")
+				if not (p.lostRow >= 2 and runsSoFar() - p.at < 5 * math.min(p.lostRow - 1, 4)) then c = all[i] break end
+				why = ("lost %s %s twice in a row, so one step easier for now"):format(all[i].name, all[i].diff)
+			end
+			local mod, mwhy = modFor(c.name, c.diff)
+			c.mod = mod
+			GF.whyText = why .. (mwhy and ("; " .. mod .. " because " .. mwhy) or "")
 			return c
 		end
 		-- Full Auto: the hardest one your level opens that isn't foolish, unless an easier one has been earning you clearly more
@@ -3577,8 +3844,8 @@ end
 
 ------------------------------------------------------------------------------------------------ gear
 do
-	GS.autoEquip, GS.autoSell, GS.sellUpTo, GS.sellAbilities, GS.autoUpgrade, GS.keepGold, GS.autoSkill, GS.skillStat =
-		true, false, "uncommon", false, false, 0, false, "Auto"
+	GS.autoEquip, GS.autoSell, GS.sellUpTo, GS.sellAbilities, GS.upgradeGear, GS.keepGold, GS.autoSkill, GS.skillStat =
+		true, false, "uncommon", false, true, 0, false, "Auto"
 	GF.RARITIES = { "common", "uncommon", "rare", "epic", "legendary" }
 	GF.SKILLS = { "Auto", "Spell Power", "Physical Power", "Stamina" }
 	GF.gearText, GF.sellText, GF.upgradeText, GF.skillText, GF.junkText = "-", "-", "-", "-", "press Look First"
@@ -3603,13 +3870,34 @@ do
 		for k, it in pairs(list or {}) do if it.equipped == true then return it, k end end
 		return nil
 	end
-	-- how good a piece is for your class: the power you use, and a little for the health on it
-	local function score(it, mage) return power(it, mage) + (tonumber(it.health) or 0) * (mage and 0.05 or 0.12) end
+	-- what the next upgrade of an item costs, as the blacksmith works it out
+	local costs, c0 = { [0] = 100 }, 100
+	for n = 1, 466 do c0 = (c0 * 1.06 + 50 - c0 > 220) and c0 + 220 or c0 * 1.06 + 50 costs[n] = math.floor(math.min(c0, 100000)) end
+	local function upgradeCost(n) return costs[n] or 100000 end
+	-- What one upgrade adds, measured in the game: the same amount every time, 10 on a weapon and 2 on armor. Corrected by
+	-- what your own upgrades bring, should that ever be different.
+	local GAIN = { weapons = 10, chests = 2, helmets = 2 }
+	local noUpgrades = -1000                                 -- when the game last refused
+	local function upgrading() return GS.upgradeGear and os.clock() - noUpgrades > 300 end
+	-- upgrades an item still has room for and you have the gold for
+	local function roomFor(it)
+		local from, most, have, n = tonumber(it.currentUpgrade) or 0, tonumber(it.maxUpgrades) or 0, E.stat("Gold") - GS.keepGold, 0
+		while from + n < most and have >= upgradeCost(from + n) do have -= upgradeCost(from + n); n += 1 end
+		return n
+	end
+	-- How good a piece is for your class: the power you use, and a little for the health on it. With Auto Upgrade it's what it
+	-- will be once upgraded that counts: a plain new staff with room for a hundred upgrades beats an old one that's full.
+	local function score(it, mage, kind)
+		local p = power(it, mage)
+		if kind and upgrading() then p += roomFor(it) * GAIN[kind] end
+		return p + (tonumber(it.health) or 0) * (mage and 0.05 or 0.12)
+	end
 	-- for the report: how much better a piece is than what you wear, or nil; and whether Auto Sell would take it
 	E.betterBy = function(kind, it)
 		local mage = E.isMage()
 		local on = worn(bag and bag[kind])
-		local a, b = score(it, mage), on and score(on, mage) or 0
+		if not GAIN[kind] then return nil end
+		local a, b = score(it, mage, kind), on and score(on, mage, kind) or 0
 		return a > b * 1.001 and (b > 0 and ("%d%%"):format(math.floor((a / b - 1) * 100 + 0.5)) or "much") or nil
 	end
 	E.willSell = function(kind, it)
@@ -3617,14 +3905,14 @@ do
 		if kind == "abilities" then return GS.sellAbilities end
 		local mage = E.isMage()
 		local on = worn(bag and bag[kind])
-		return on ~= nil and it.equipped == false and power(it, mage) <= power(on, mage) and score(it, mage) <= score(on, mage)
+		return on ~= nil and it.equipped == false and power(it, mage) <= power(on, mage) and score(it, mage, kind) <= score(on, mage, kind)
 	end
 	local function better(kind, mage, level)
 		local on = worn(bag and bag[kind])
-		local best, key, top = nil, nil, on and score(on, mage) or 0
+		local best, key, top = nil, nil, on and score(on, mage, kind) or 0
 		for k, it in pairs(bag and bag[kind] or {}) do
 			if it.equipped ~= true and (tonumber(it.levelReq) or 0) <= level and id(k) then
-				local s = score(it, mage)
+				local s = score(it, mage, kind)
 				if s > top * 1.001 then best, key, top = it, k, s end
 			end
 		end
@@ -3781,7 +4069,7 @@ do
 			local on = worn(b[k[1]])
 			for key, it in pairs(b[k[1]] or {}) do
 				-- kept if it beats what you wear for the way you play, even when you can't wear it yet
-				if it.equipped == false and on and rank(it) <= limit and id(key) and power(it, mage) <= power(on, mage) and score(it, mage) <= score(on, mage) then add(k[2], key, it) end
+				if it.equipped == false and on and rank(it) <= limit and id(key) and power(it, mage) <= power(on, mage) and score(it, mage, k[1]) <= score(on, mage, k[1]) then add(k[2], key, it) end
 			end
 		end
 		if GS.sellAbilities then
@@ -3815,41 +4103,60 @@ do
 		return false
 	end
 
-	-- what the next upgrade of an item costs, as the blacksmith works it out
-	local function upgradeCost(level)
-		if level > 466 then return 100000 end
-		local c = 100
-		for _ = 1, level do c = (c * 1.06 + 50 - c > 220) and c + 220 or c * 1.06 + 50 end
-		return math.floor(math.min(c, 100000))
-	end
+	-- Puts your gold into what you wear, in the power your class uses, always where it brings the most for the money. Works in
+	-- dungeons as well as in the lobby.
+	local upgradingNow = false
 	E.upgradeWorn = function()
+		if upgradingNow then return false end
 		local b = E.bag(true)
 		if not b then return false end
-		local did, full = {}, true
+		upgradingNow = true
+		local on, have, full, did, tried = {}, E.stat("Gold") - GS.keepGold, true, {}, false
 		for _, k in ipairs(KINDS) do
 			local it, key = worn(b[k[1]])
-			local from, most = it and it.currentUpgrade or 0, it and it.maxUpgrades or 0
-			if from < most then
-				full = false
-				local have, n, cost = E.stat("Gold") - GS.keepGold, 0, 0
-				while from + n < most do
-					local c = upgradeCost(from + n)
-					if cost + c > have then break end
-					cost += c
-					n += 1
-				end
-				if n > 0 then
-					E.fire("upgradeItem", k[2], id(key), E.isMage() and "spell" or "physical", n, "amount")
-					task.wait(1)
-					local now = (E.bag(true) or b)[k[1]][key]
-					local got = now and (now.currentUpgrade or 0) - from or 0
-					if got > 0 then did[#did + 1] = it.name .. " +" .. got end
+			if it and id(key) and (tonumber(it.currentUpgrade) or 0) < (tonumber(it.maxUpgrades) or 0) then full = false; on[#on + 1] = { k = k, it = it, key = key, from = it.currentUpgrade or 0, n = 0 } end
+		end
+		while true do
+			local best, rate
+			for _, o in ipairs(on) do
+				local c = upgradeCost(o.from + o.n)
+				if o.from + o.n < o.it.maxUpgrades and c <= have and (not rate or GAIN[o.k[1]] / c > rate) then best, rate = o, GAIN[o.k[1]] / c end
+			end
+			if not best then break end
+			have -= upgradeCost(best.from + best.n)
+			best.n += 1
+		end
+		local mage = E.isMage()
+		for _, o in ipairs(on) do
+			if o.n > 0 then
+				tried = true
+				E.fire("upgradeItem", o.k[2], id(o.key), mage and "spell" or "physical", o.n, o.from + o.n == o.it.maxUpgrades and "spendAll" or nil)
+				task.wait(1)
+				local now = (E.bag(true) or b)[o.k[1]][o.key]
+				local got = now and (now.currentUpgrade or 0) - o.from or 0
+				if got > 0 then
+					did[#did + 1] = ("%s +%d (%s %s power)"):format(o.it.name, got, E.short(power(now, mage)), mage and "spell" or "physical")
+					local each = (power(now, mage) - power(o.it, mage)) / got
+					if each > 0 then GAIN[o.k[1]] = each end
 				end
 			end
 		end
-		GF.upgradeText = #did > 0 and table.concat(did, ", ") or full and "everything you wear is fully upgraded" or "nothing upgraded: not enough gold, or not here"
+		upgradingNow = false
+		if tried and #did == 0 then noUpgrades = os.clock() elseif #did > 0 then noUpgrades = -1000; elog("upgraded " .. table.concat(did, ", ")) end
+		GF.upgradeText = #did > 0 and table.concat(did, ", ") or full and "everything you wear is fully upgraded" or tried and "the game didn't take it here" or "saving up for the next one"
 		return full or #did > 0
 	end
+	-- all the time, not only in the lobby: as soon as there's gold for it
+	E.job(12, function()
+		if not upgrading() or E.value("busyTrading", false) or E.stat("Gold") <= 0 then return end
+		if GS.autoEquip and refused < 2 and E.gearWaiting() then return end        -- something better goes on first
+		local b = E.bag()
+		for _, k in ipairs(KINDS) do
+			local it = worn(b and b[k[1]])
+			if it and roomFor(it) > 0 then E.upgradeWorn() return end
+		end
+		if b and GF.upgradeText == "-" then GF.upgradeText = "nothing to upgrade right now" end
+	end)
 
 	local STAT = { ["Spell Power"] = "spellPower", ["Physical Power"] = "physicalPower", Stamina = "stamina" }
 	E.spendPoints = function()
@@ -3866,14 +4173,14 @@ do
 	local did, doing = false, nil
 	E.lobbyBusy = function()
 		if doing then return doing end
-		if not did and (GS.autoEquip or GS.autoSell or GS.autoUpgrade) then return "sorting your gear" end
+		if not did and (GS.autoEquip or GS.autoSell or GS.upgradeGear) then return "sorting your gear" end
 		return E.rewardBusy and E.rewardBusy() or nil
 	end
 	E.job(2, function()
 		if did or not E.inLobby() or os.clock() - E.startedAt < 6 then return end
 		doing = "sorting your gear"
 		if GS.autoEquip then pcall(E.equipBetter) if GS.autoAbil then pcall(E.pickSkills) end end
-		if GS.autoUpgrade then pcall(E.upgradeWorn) end
+		if GS.upgradeGear then pcall(E.upgradeWorn) end
 		if GS.autoSell then pcall(E.sellJunk) end
 		did, doing = true, nil
 	end)
@@ -4025,7 +4332,7 @@ do
 end
 
 ------------------------------------------------------------------------------------------------ autopilot
--- One switch for the whole loop. Left to you: selling, spending gold on upgrades, the bonus boss vote.
+-- One switch for the whole loop. Left to you: selling and the bonus boss vote.
 do
 	GS.autopilot, GS.autoSet = false, ""
 	local LIST = { "farm", "autoStart", "autoReplay", "autoQueue", "autoReady", "autoEquip", "autoSkill", "autoDaily", "autoCalendar" }
@@ -4142,7 +4449,7 @@ do
 		if GS.showHits and hrp and not E.inLobby() then
 			for _, a in ipairs(E.attacks()) do
 				local key = a.p or a.swing
-				if (a.c - hrp.Position).Magnitude < 260 and n < 80 then
+				if key and (a.c - hrp.Position).Magnitude < 260 and n < 80 then
 					n += 1
 					seen[key] = true
 					local o = drawn[key]
@@ -5997,7 +6304,7 @@ end
 local function buildFarm(cols)
 	local ap = Card(cols[1], "Autopilot", 1)
 	ToggleRow(ap, 1, true, "Automate Everything", "Opens dungeons, clears them, replays, spends skill points and collects rewards", GS.autopilot, GF.setAutopilot, "autopilot")
-	ToggleRow(ap, 2, false, "Full Auto", "Also picks the dungeon, difficulty and modifier by itself, and moves up as you level", GS.fullAuto, GF.setFullAuto, "fullAuto")
+	ToggleRow(ap, 2, false, "Full Auto", "Also picks the dungeon, difficulty and modifier by itself, and moves up as you level. In a party: the highest everyone can join", GS.fullAuto, GF.setFullAuto, "fullAuto")
 	StatusRow(ap, 3, false, "Features", 1, GF.autoLine)
 	StatusRow(ap, 4, false, "Doing", 0.5, GF.doingLine)
 	SubLabel(ap, 5, "Left to you: selling, spending gold on upgrades and the bonus boss vote. Switching it off only switches off what it switched on.")
@@ -6095,7 +6402,7 @@ local function buildSkills(cols)
 	Flag(u, 1, true, "Q", "Your Q skill", "useQ")
 	Flag(u, 2, false, "E", "Your E skill", "useE")
 	Flag(u, 3, false, "Weapon", "Warriors swing when something is close. Mages only without an attack skill", "swing")
-	Flag(u, 4, false, "Both Skill Sets", "Swaps to your second set while the first is cooling down", "useSets")
+	Flag(u, 4, false, "Both Skill Sets", "Stays on the set that hits hardest and leaves it only for a heal you need or a buff that pays off, then swaps straight back", "useSets")
 
 	local g = Card(cols[2], "Better Skills", 2)
 	Flag(g, 1, true, "Auto Pick", "In the lobby: puts in a damage skill of your class that does clearly more. Keeps one heal, but always at least one attack. Needs Auto Equip", "autoAbil")
@@ -6167,7 +6474,7 @@ local function buildGear(cols)
 	SubLabel(s, 7, "Never sells what you're wearing, anything stronger for the way you play, or anything rarer than you picked. Sold items are gone for good.")
 
 	local u = Card(cols[2], "Upgrading", 2)
-	Flag(u, 1, true, "Auto Upgrade", "Upgrade what you wear, every time you're in the lobby", "autoUpgrade")
+	Flag(u, 1, true, "Auto Upgrade", "Puts your gold into what you wear, in the power your class uses, also in dungeons. Auto Equip then picks by what a piece will be once upgraded", "upgradeGear")
 	Num(u, 2, false, { "Always Keep (gold, or type it)", 0, 1000000, GS.keepGold, "", 0, onType = function() end }, "keepGold")
 	ButtonRow(u, 3, { { "Upgrade Now", "gauge", false, E.upgradeWorn, true } })
 	StatusRow(u, 4, false, "Last", 0.5, function() return GF.upgradeText end)
