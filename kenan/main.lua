@@ -2016,7 +2016,8 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 	end
 	GF.healLine = function()
 		local h = E.kit().heal
-		return h and ("with %s (%s)"):format(h.name, string.upper(h.slot)) or "you have no healing skill: it only backs off"
+		if h and not E.inLobby() then return ("%s (%s): %d heal%s, %d attacks here"):format(h.name, string.upper(h.slot), E.heals or 0, E.heals == 1 and "" or "s", E.hits or 0) end
+		return h and ("with %s (%s), in between attacks"):format(h.name, string.upper(h.slot)) or "you have no healing skill: it only backs off"
 	end
 	-- skill texts seen on any account of this PC
 	E.saidBefore = {}
@@ -2043,7 +2044,7 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 	}
 	local KINDS = {
 		buff = "Makes your next hits stronger. Kenan casts it right before a hard-hitting skill, when that will hit a group or something tough.",
-		heal = "Heals. Kenan keeps it until you, or someone near you in your party, is below the health you set.",
+		heal = "Heals. Attacks come first: Kenan only uses it below the health you set, while no attack is ready, or at once when you're about to die.",
 		shield = "Protects. Kenan casts it when a boss or several enemies are on you and you've lost health.",
 		taunt = "Makes enemies go for you. Kenan only uses it when you're the one in front, to keep them off the others.",
 		help = "Kenan casts it when enemies are close.",
@@ -2055,7 +2056,7 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 			s = (SAYS[i.shape]):format(E.reachOf(i)) .. " " .. DOES[i.shape]
 			if i.taunt then s = s .. " It also draws enemies to you." end
 			if not i.known then s = s .. " (New to Kenan: it finds out how far it hits from your casts.)" end
-		elseif i.kind == "heal" then s = (i.heal.says or "Heals.") .. " Kenan keeps it until you, or someone in its reach, is below the health you set."
+		elseif i.kind == "heal" then s = (i.heal.says or "Heals.") .. " Attacks come first: Kenan uses it on you, or someone in its reach, below the health you set, " .. (i.lasts > 1.5 and "and only when somebody is about to die, because it keeps you from hitting." or "while no attack is ready, or at once when somebody is about to die.")
 		else s = KINDS[i.kind] end
 		if i.lasts > 1 then s = s .. (" You're busy with it for %s s; Kenan keeps it on the target."):format((string.format("%.1f", i.lasts):gsub("%.0$", ""))) end
 		if i.side and i.kind == "spell" then s = s .. (" It goes by %s power."):format(i.side == "Mage" and "spell" or "physical") .. (i.side ~= E.class() and " That's not your class, so it's weak for you." or "") end
@@ -2079,6 +2080,7 @@ end
 -- everyone about every skill anyone casts. Clients on one PC also leave each other a small note in the workspace folder.
 do
 	GS.teamwork, GS.regroup, GS.split, GS.leader, GS.leaderId, GS.members = true, true, "Automatic", "", 0, ""
+	GS.joinLeader = true
 	GF.SPLITS = { "Automatic", "Same Enemy", "One Each" }
 	local flat = Vector3.new(1, 0, 1)
 	local P = { list = {}, n = 1, me = nil }
@@ -2243,26 +2245,119 @@ do
 	-- notes between clients on one PC -----------------------------------------------------------------------------------
 	local DIR = CACHE .. "/kenan/party"
 	local function noteFile(id) return DIR .. "/" .. tostring(id) .. ".json" end
-	P.noteOf = function(id)
+	P.noteOf = function(id, oldest)
 		if not (isfile and readfile and isfile(noteFile(id))) then return nil end
 		local ok, d = pcall(function() return HttpService:JSONDecode(readfile(noteFile(id))) end)
-		return ok and type(d) == "table" and math.abs(os.time() - (tonumber(d.t) or 0)) <= 4 and d or nil
+		return ok and type(d) == "table" and math.abs(os.time() - (tonumber(d.t) or 0)) <= (oldest or 4) and d or nil
 	end
-	local made = false
+	-- Every Kenan on this PC, in any server. While one changes servers its note stands still, so it counts for two minutes.
+	local AWAY = 120
+	local linked, linkedAt = {}, -10
+	P.linked = function()
+		if os.clock() - linkedAt < 1 then return linked end
+		linkedAt = os.clock()
+		table.clear(linked)
+		local ok, all = pcall(function() return listfiles(DIR) end)
+		for _, f in ipairs(ok and type(all) == "table" and all or {}) do
+			local id = tonumber(string.match(tostring(f), "(%d+)%.json$"))
+			local d = id and id ~= LocalPlayer.UserId and P.noteOf(id, AWAY)
+			if d then d.id = id; d.age = math.abs(os.time() - d.t); linked[#linked + 1] = d end
+		end
+		return linked
+	end
+	local function byName(name) for _, d in ipairs(P.linked()) do if d.name == name then return d end end return nil end
+
+	-- Who leads: the one you picked, or by itself the account on this PC that opens dungeons, the highest level first. Everyone
+	-- works it out from the same notes, so everyone comes to the same answer. nil: you lead, or nobody does.
+	P.ownRoom = function()
+		local r = E.inLobby() and E.myRoom and E.myRoom()
+		return r ~= nil and r ~= false and r.Name == LocalPlayer.Name
+	end
+	P.lead = function()
+		if not GS.joinLeader or GS.leader == LocalPlayer.Name then return nil end
+		if GS.leader == "" and not GS.autoQueue and P.ownRoom() then return nil end           -- you opened one by hand: that's yours
+		local me = { id = LocalPlayer.UserId, level = E.stat("Level"), opens = GS.autoQueue or P.ownRoom() }
+		if GS.leader ~= "" then
+			local d = byName(GS.leader)
+			-- the one you picked may follow somebody else: then that's the leader for you as well
+			if d and (d.follows or 0) ~= 0 and d.follows ~= d.id then
+				if d.follows == me.id then if me.id < d.id then return nil end
+				else for _, o in ipairs(P.linked()) do if o.id == d.follows then return { name = o.name, id = o.id, note = o } end end end
+			end
+			return { name = GS.leader, id = d and d.id or GS.leaderId, note = d }
+		end
+		local best = me.opens and me or nil
+		for _, d in ipairs(P.linked()) do
+			if d.leads or ((d.opens or d.room) and not d.lone) then
+				local a, c = d, best
+				if not c or (a.leads == true) ~= (c.leads == true) and a.leads == true
+					or (a.leads == true) == (c.leads == true) and ((a.level or 0) > (c.level or 0) or (a.level or 0) == (c.level or 0) and a.id < c.id) then best = d end
+			end
+		end
+		if not best or best == me then return nil end
+		return { name = best.name, id = best.id, note = best }
+	end
+	-- Who follows you and can be there for the next dungeon: in the lobby, on the way, or in this dungeon with you. Somebody who
+	-- didn't make it into your party is left out for ten minutes, so nobody waits for them every time.
+	P.skip = {}
+	pcall(function() local old = P.noteOf(LocalPlayer.UserId, 900) if old and type(old.skip) == "table" then P.skip = old.skip end end)
+	P.leaveOut = function(id) P.skip[tostring(id)] = os.time() end
+	P.coming = function()
+		local t = {}
+		for _, d in ipairs(P.linked()) do
+			if d.follows == LocalPlayer.UserId and os.time() - (tonumber(P.skip[tostring(d.id)]) or 0) > 600
+				and (d.place == LOBBY or d.job == game.JobId or d.age > 6) then t[#t + 1] = d end
+		end
+		return t
+	end
+	-- followers who stand in the lobby while you play somewhere else
+	P.waiting = function()
+		local t = {}
+		for _, d in ipairs(P.coming()) do if d.place == LOBBY and d.job ~= game.JobId and d.age <= 6 then t[#t + 1] = d.name end end
+		return t
+	end
+	-- the dungeon has to let everyone in, and the weakest has to survive it
+	P.limits = function(level, health)
+		local who
+		local function count(name, l, h)
+			if (tonumber(l) or 0) > 0 and l < level then level, who = l, name end
+			if (tonumber(h) or 0) > 0 and health > 0 then health = math.min(health, h) end
+		end
+		if not P.lead() then
+			for _, d in ipairs(P.coming()) do count(d.name, d.level, d.hp) end
+			for _, n in ipairs(P.names()) do
+				local p = Players:FindFirstChild(n)
+				local ls = p and p:FindFirstChild("leaderstats")
+				local l = ls and ls:FindFirstChild("Level")
+				local ch = p and p.Character
+				local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+				if l then count(n, l.Value, hum and hum.MaxHealth) end
+			end
+		end
+		return level, health, who
+	end
+
+	local made, mostHp = false, 0
 	local function exchange()
-		local others = #Players:GetPlayers() > 1
-		if not GS.teamwork or not (others or GS.leader ~= "" or GS.members ~= "") or not writefile then table.clear(notes) return end
+		if not (GS.teamwork or GS.joinLeader) or not writefile then table.clear(notes) return end
 		if not made then
 			made = true
 			pcall(function() if makefolder and not isfolder(DIR) then makefolder(CACHE) makefolder(CACHE .. "/kenan") makefolder(DIR) end end)
 			pcall(function() if makefolder and not isfolder(DIR) then makefolder(DIR) end end)
 		end
-		local d = { t = os.time(), name = LocalPlayer.Name, job = game.JobId, place = game.PlaceId, doing = GF.farmText }
+		local lead = P.lead()
+		local _, hum = E.me()
+		if hum then mostHp = hum.MaxHealth end
+		local d = { t = os.time(), name = LocalPlayer.Name, job = game.JobId, place = game.PlaceId, doing = GF.farmText, level = E.stat("Level"), hp = mostHp,
+			opens = GS.autoQueue, leads = GS.leader == LocalPlayer.Name, lone = not GS.joinLeader, follows = lead and lead.id or 0,
+			room = P.ownRoom(), skip = P.skip }
 		for _, k in ipairs({ "heal", "taunt", "shield", "buff" }) do local yes, ready = has(LocalPlayer, k) if yes then d[k] = ready end end
 		pcall(writefile, noteFile(LocalPlayer.UserId), HttpService:JSONEncode(d))
 		table.clear(notes)
 		for _, p in ipairs(Players:GetPlayers()) do if p ~= LocalPlayer then notes[p.UserId] = P.noteOf(p.UserId) end end
 	end
+	-- switched off by hand: the others needn't wait for you
+	root:add(function() pcall(function() delfile(noteFile(LocalPlayer.UserId)) end) end)
 	task.spawn(function()
 		while E.alive() do
 			pcall(exchange)
@@ -2288,8 +2383,10 @@ do
 	end
 	GF.linkLine = function()
 		local n = 0
-		for _ in pairs(notes) do n += 1 end
-		return n == 0 and "none on this PC" or (n .. " on this PC")
+		local names = {}
+		for _, d in ipairs(P.linked()) do n += 1; names[n] = d.name end
+		table.sort(names)
+		return n == 0 and "none on this PC" or table.concat(names, ", ")
 	end
 	-- who you open dungeons with
 	P.names = function()
@@ -2303,19 +2400,40 @@ do
 		if GF.markDirty then GF.markDirty() end
 	end
 	P.clear = function() GS.members = "" if GF.markDirty then GF.markDirty() end end
+	P.AUTO = "Automatic"
 	P.follow = function(name)
 		local p = Players:FindFirstChild(name)
-		if name == LocalPlayer.Name or not (p and p:IsA("Player")) then GS.leader, GS.leaderId = "", 0 else GS.leader, GS.leaderId = name, p.UserId end
+		local d = byName(name)
+		if name == P.AUTO then GS.leader, GS.leaderId = "", 0
+		else GS.leader, GS.leaderId = name, d and d.id or p and p:IsA("Player") and p.UserId or GS.leader == name and GS.leaderId or 0 end
 		if GF.markDirty then GF.markDirty() end
 	end
+	P.pickFrom = function()
+		local t, have = { P.AUTO, LocalPlayer.Name }, { [LocalPlayer.Name] = true }
+		local function add(n) if n and n ~= "" and not have[n] then have[n] = true; t[#t + 1] = n end end
+		for _, d in ipairs(P.linked()) do add(d.name) end
+		add(GS.leader)
+		local here = {}
+		for _, q in ipairs(Players:GetPlayers()) do here[#here + 1] = q.Name end
+		table.sort(here)
+		for _, n in ipairs(here) do add(n) end
+		return t
+	end
 	GF.membersLine = function() return GS.members == "" and "nobody" or (string.gsub(GS.members, ",", ", ")) end
-	GF.leaderLine = function() return GS.leader == "" and "you" or GS.leader end
+	GF.leaderLine = function()
+		if not GS.joinLeader then return "you play on your own" end
+		local l = P.lead()
+		if l then return l.name .. (l.note and " (on this PC)" or "") end
+		local n = #P.coming()
+		return n > 0 and ("you, %d follow%s"):format(n, n == 1 and "s" or "") or (GS.autoQueue or GS.leader ~= "") and "you, nobody follows yet" or "nobody: turn on Auto Open on the account that should lead, or open a dungeon there by hand"
+	end
 end
 
 ------------------------------------------------------------------------------------------------ fighting
 do
-	GS.farm, GS.healAt, GS.backOff, GS.yieldKeys, GS.keepAway, GS.float, GS.floatHeight, GS.partyHeal =
-		false, 60, 35, true, 13, true, 6, true
+	-- (healBelow used to be healAt, which started at 60 and healed far too readily)
+	GS.farm, GS.healBelow, GS.backOff, GS.yieldKeys, GS.keepAway, GS.float, GS.floatHeight, GS.partyHeal =
+		false, 40, 35, true, 13, true, 6, true
 	GF.farmText, GF.nextText, GF.hurtCount = "off", "-", 0
 	local flat, UP = Vector3.new(1, 0, 1), Vector3.new(0, 1, 0)
 	local function busyCasting(ch) local b = ch:FindFirstChild("busyCasting") return b ~= nil and b.Value == true end
@@ -2326,6 +2444,12 @@ do
 	local ignored = setmetatable({}, { __mode = "k" })       -- enemies nothing hurts right now -> until when
 	local used = {}                                          -- skill -> when you last cast it
 	E.lastCast = function() return castAt end
+	-- Attacking comes first: a heal only goes in between, while no attack is ready, and after three more attacks of yours.
+	-- The one exception is somebody about to die.
+	local spare                                              -- a heal that would do somebody good, for when there's nothing to hit with
+	local healedAt, sinceHeal = -100, 99                     -- the last heal, and how many attacks since
+	E.heals, E.hits = 0, 0
+	local function attacked() sinceHeal += 1; E.hits += 1 end
 
 	-- what a cast did ----------------------------------------------------------------------------------------------------
 	-- Only casts that nothing else of yours could be mistaken for teach anything, and only while you're alone.
@@ -2428,6 +2552,7 @@ do
 		if E.casted then E.casted(a, p) end
 		local before = math.max(castAt, swungAt)
 		castAt = os.clock()
+		if a.kind == "heal" then healedAt, sinceHeal, spare = castAt, 0, nil; E.heals += 1 elseif a.kind == "spell" then attacked() end
 		if a.kind == "spell" and p then
 			if focus.m == p.m then focus.shots += 1 end
 			if pending then pending.alone = false
@@ -2477,7 +2602,7 @@ do
 	local function attack(ch, hrp, abil, list, main, frac, mage)
 		local now, pos = os.clock(), hrp.Position
 		if busyCasting(ch) or now - castAt < 0.2 then return true end
-		local best, bestA, buff, soon
+		local best, bestA, buff, soon, cooling
 		for _, a in ipairs(abil) do
 			if a.kind == "spell" then
 				if a.left <= 0 then
@@ -2488,7 +2613,7 @@ do
 				elseif a.left < 0.5 and AIMED[a.i.shape] and not hold then
 					E.look(main.pos, 0.2)                     -- nearly ready: already face them
 				end
-				if a.left <= 0.6 then soon = true end
+				if a.left <= 0.6 then soon = true; if a.left > 0 then cooling = true end end
 			elseif a.kind == "buff" and a.left <= 0 then buff = a end
 		end
 		local crowd = 0
@@ -2501,6 +2626,16 @@ do
 			end
 		end
 		if not best then
+			-- nothing to hit with for a moment: now a heal costs nothing
+			if spare and not cooling and not hold then
+				local a, who = spare.a, spare.who
+				if a.i.heal.aimed and who.p ~= LocalPlayer and who.pos then
+					E.look(who.pos, 0.4)
+					if not E.aimed(who.pos) then return false end
+				end
+				GF.nextText = a.name .. ": healing " .. (who.p == LocalPlayer and "you" or who.name)
+				return cast(a, hrp)
+			end
 			if buff and soon and not mage and main.d < 9 and (main.boss or crowd >= 2) and not ch:FindFirstChild(buff.i.mark or "?") then GF.nextText = buff.name .. ": hits harder now" return cast(buff, hrp) end
 			return false
 		end
@@ -2684,6 +2819,7 @@ do
 		if pending then pending.alone = false end
 		ev:FireServer()
 		E.fire("weaponUsed")
+		attacked()
 		if E.swung then E.swung(t.m) end
 		if focus.m == t.m then focus.shots += 0.34 end
 		return true
@@ -2718,8 +2854,9 @@ do
 			E.walk(t.pos, t.seen and math.max(keep - 1, 3) or 2)
 			return
 		end
-		local safe = retreating and 24 or close and 0 or math.min(GS.keepAway, keep * 0.8)
-		local to = bestSpot(pos, t, retreating and math.max(keep, 26) or keep, list, safe, exact and not retreating)
+		local safe = retreating and math.min(24, keep * 0.9) or close and 0 or math.min(GS.keepAway, keep * 0.8)
+		-- hurt: as far off as its skills still reach, never further: it keeps shooting
+		local to = bestSpot(pos, t, retreating and not a and 26 or keep, list, safe, exact and not retreating)
 		if level(to - pos) > 1.2 then moving = true; E.stepTo(to) else stop() end
 	end
 
@@ -2781,6 +2918,7 @@ do
 
 	-- one step, thirty times a second --------------------------------------------------------------------------------------
 	local rayAt, lastHp = -10, nil
+	local backedAt, fightOn = 0, -1
 	local function step()
 		if not GS.farm then GF.farmText = "off" stop() return end
 		if E.inLobby() then GF.farmText = "waiting for a dungeon" return end
@@ -2829,20 +2967,34 @@ do
 		if focus.m ~= t.m then focus.m, focus.since, focus.shots = t.m, now, 0 end
 		if t.hurtAt > focus.since then focus.since, focus.shots = now, 0 end
 		if not t.boss and focus.shots >= 6 and now - focus.since > 10 then ignored[t.m] = now + 25; focus.since, focus.shots = now, 0 end
-		-- heal: you, or whoever in the party it's your turn to help
+		-- Heals: you, or whoever in the party it's your turn to help. Somebody about to die gets it at once; everyone else once
+		-- no attack is ready (see attack), and long ones, which keep you from hitting for seconds, only in that emergency.
+		spare = nil
 		if not busyCasting(ch) and now - castAt > 0.25 then
+			local low = GS.healBelow
 			for _, a in ipairs(abil) do
 				if a.kind == "heal" and a.left <= 0 then
-					local who = frac * 100 < GS.healAt and not E.party.active() and E.party.me or GS.partyHeal and E.party.needsHeal(pos, GS.healAt, a.i.heal.reach) or frac * 100 < GS.healAt - 15 and E.party.me
-					if who and a.i.heal.aimed and who.p ~= LocalPlayer and who.pos then
-						E.look(who.pos, 0.4)
-						if not E.aimed(who.pos) then break end
+					local who = frac * 100 < low and not E.party.active() and E.party.me or GS.partyHeal and E.party.needsHeal(pos, low, a.i.heal.reach) or frac * 100 < low * 0.75 and E.party.me
+					if who then
+						local hp = who.p == LocalPlayer and frac or who.hp
+						if hp * 100 < low * 0.6 and now - healedAt > 3 then
+							if a.i.heal.aimed and who.p ~= LocalPlayer and who.pos then
+								E.look(who.pos, 0.4)
+								if not E.aimed(who.pos) then break end
+							end
+							GF.nextText = a.name .. ": saving " .. (who.p == LocalPlayer and "you" or who.name)
+							cast(a, hrp)
+						elseif sinceHeal >= 3 and now - healedAt > 5 and a.i.lasts <= 1.5 then spare = { a = a, who = who } end
+						break
 					end
-					if who then GF.nextText = a.name .. ": healing " .. (who.p == LocalPlayer and "you" or who.name); cast(a, hrp) break end
 				end
 			end
 		end
-		if frac * 100 < GS.backOff then retreating = true elseif frac > math.min(0.9, GS.backOff / 100 + 0.2) then retreating = false end
+		-- backing off is a breather, not the plan: seven seconds at most, then it fights on for twelve
+		if frac * 100 < GS.backOff and now > fightOn then
+			if not retreating then retreating, backedAt = true, now end
+			if now - backedAt > 7 then retreating, fightOn = false, now + 12 end
+		elseif frac > math.min(0.9, GS.backOff / 100 + 0.2) then retreating = false end
 		if E.isMage() then
 			if E.flying() then E.land() end
 			mageStep(ch, hum, hrp, abil, list, t, frac)
@@ -2975,9 +3127,10 @@ do
 		if p.w > 0 and p.lostRow == 0 then return nil end
 		local _, hum = E.me()
 		if hum then myHealth = hum.MaxHealth end
+		local _, myHealth = E.party.limits(1, myHealth)          -- in a party, the weakest one's
 		local boss, mob = type(s.boss) == "table" and s.boss or {}, type(s.melee) == "table" and s.melee or {}
 		if myHealth > 0 then
-			if (tonumber(boss.damage) or 0) > myHealth * 0.45 then return "its boss would take half your health at once" end
+			if (tonumber(boss.damage) or 0) > myHealth * 0.45 then return "its boss would take half the health of whoever has least" end
 			if (tonumber(mob.damage) or 0) > myHealth * 0.2 then return "its enemies hit too hard" end
 		end
 		if (book.dps or 0) > 0 and (tonumber(boss.health) or 0) / book.dps > 240 then return "its boss would take over four minutes" end
@@ -2988,7 +3141,8 @@ do
 	GF.whyText = "-"
 	E.choice = function()
 		local auto = GS.fullAuto
-		local level = math.max(E.stat("Level") - (auto and 0 or GS.margin), 1)
+		local level, _, low = E.party.limits(E.stat("Level"), 0)
+		level = math.max(level - (auto and 0 or GS.margin), 1)
 		local names = {}
 		if auto or GS.dungeon == BEST then
 			for i = #LIST, 1, -1 do
@@ -2996,6 +3150,11 @@ do
 			end
 		else
 			names[1] = GS.dungeon
+			-- a dungeon of your own choice that somebody who follows you can't enter: the best one everybody can
+			local st = low and E.dungeonStats(GS.dungeon)
+			if st and type(st.Easy) == "table" and (tonumber(st.Easy.levelReq) or 0) > level then
+				for i = #LIST, 1, -1 do if LIST[i][2] <= level then names[1] = LIST[i][1] break end end
+			end
 		end
 		local all = {}
 		for k = #names, 1, -1 do
@@ -3009,6 +3168,7 @@ do
 			end
 		end
 		if #all == 0 then return nil end
+		GF.whyText = low and ("for %s, level %d"):format(low, level) or "your own choice"
 		if not auto then
 			-- after losing the same choice twice Kenan goes one step easier, and tries the harder one again after ten wins
 			local c = all[math.max(1, #all - (GS.difficulty == BEST and GS.stepDown or 0))]
@@ -3016,7 +3176,7 @@ do
 			return c
 		end
 		-- Full Auto: the hardest one your level opens that isn't foolish, unless an easier one has been earning you clearly more
-		local c, why = nil, "the hardest your level allows"
+		local c, why = nil, low and ("the hardest %s's level allows"):format(low) or "the hardest your level allows"
 		for i = #all, 1, -1 do
 			local no = tooHard(all[i], all[i].s)
 			if not no then c = all[i] break end
@@ -3062,13 +3222,21 @@ do
 	GF.replayText = "-"
 	E.job(3, function()
 		if E.inLobby() then return end
+		-- you follow somebody who isn't here: to the lobby after this one, and from there into their party
+		local lead = E.party.lead()
+		if lead and not Players:FindFirstChild(lead.name) and E.owner() then
+			GF.replayText = "lobby, then join " .. lead.name
+			if E.value("autoReplay", false) == true and os.clock() - replayAsk > 4 then replayAsk = os.clock(); E.fire("hostSetAutoReplay", false) end
+			return
+		end
 		if not GS.autoReplay then GF.replayText = E.value("autoReplay", false) == true and "the game's own Auto Replay" or "back to the lobby" return end
 		if not E.owner() then GF.replayText = "only the host can replay" return end
 		local info = E.runInfo()
 		local want, reason = true, "replaying this one"
 		if GS.autoQueue and info then
-			local c = E.choice()
-			if c and not E.sameRun(c, info) then want, reason = false, ("lobby, then %s, %s%s"):format(c.name, c.diff, c.mod ~= "None" and ", " .. c.mod or "")
+			local c, wait = E.choice(), E.party.waiting()
+			if #wait > 0 then want, reason = false, "lobby: " .. table.concat(wait, ", ") .. (#wait == 1 and " is" or " are") .. " waiting for you"
+			elseif c and not E.sameRun(c, info) then want, reason = false, ("lobby, then %s, %s%s"):format(c.name, c.diff, c.mod ~= "None" and ", " .. c.mod or "")
 			elseif E.gearWaiting and E.gearWaiting() then want, reason = false, "lobby: better gear to put on"
 			elseif GS.lobbyEvery > 0 and E.session.sinceLobby + 1 >= GS.lobbyEvery then want, reason = false, "lobby: regular visit" end
 		end
@@ -3099,36 +3267,91 @@ do
 		g = g and g:FindFirstChild("inLobby")
 		return g and g:FindFirstChild(name)
 	end
+	-- somebody who joined from another server isn't in the folder, only on the room's list
+	local function sitsIn(room, name)
+		if not room then return false end
+		if room:FindFirstChild(name) then return true end
+		local list = room:GetAttribute("Roster")
+		if type(list) ~= "string" then return false end
+		local ok, t = pcall(function() return HttpService:JSONDecode(list) end)
+		for _, m in ipairs(ok and type(t) == "table" and t or {}) do if type(m) == "table" and m.n == name then return true end end
+		return false
+	end
 	E.myRoom = function()
 		local g = Workspace:FindFirstChild("games")
 		g = g and g:FindFirstChild("inLobby")
-		for _, r in ipairs(g and g:GetChildren() or {}) do if r:FindFirstChild(LocalPlayer.Name) then return r end end
+		for _, r in ipairs(g and g:GetChildren() or {}) do if sitsIn(r, LocalPlayer.Name) then return r end end
 		return nil
 	end
-	local function sitsIn(room, name) return room ~= nil and room:FindFirstChild(name) ~= nil end
-	-- let your party in and wait for those who are in this lobby, for a minute at most
+	-- a private dungeon lets in whoever follows you, also one you opened by hand
+	local letIn = {}
+	local function allow(name)
+		if os.clock() - (letIn[name] or -100) < 8 then return end
+		local room = roomOf(LocalPlayer.Name)
+		local shut = room and room:FindFirstChild("private", true)
+		if sitsIn(room, name) or shut and (shut.Value == false or shut:FindFirstChild(name)) then return end
+		letIn[name] = os.clock()
+		E.fire("addPlayerToWhitelist", name)
+	end
+	E.job(2, function()
+		if E.inLobby() and E.party.ownRoom() then for _, d in ipairs(E.party.coming()) do allow(d.name) end end
+	end)
+	-- let your party in and wait for those who are in the lobby or on the way, for a minute at most
 	E.gather = function()
-		local names = E.party.names()
-		if #names == 0 then return end
-		local t, asked = os.clock(), {}
-		while os.clock() - t < GS.partyWait and GS.autoQueue ~= nil do
-			local missing = {}
-			for _, n in ipairs(names) do
-				if Players:FindFirstChild(n) and not asked[n] then asked[n] = true; if GS.private then E.fire("addPlayerToWhitelist", n) end end
+		local t, missing, ids = os.clock(), {}, {}
+		while os.clock() - t < GS.partyWait and E.alive() do
+			local names = {}
+			for _, n in ipairs(E.party.names()) do if Players:FindFirstChild(n) then names[n] = true end end
+			for _, d in ipairs(E.party.coming()) do names[d.name] = true; ids[d.name] = d.id end
+			missing = {}
+			for n in pairs(names) do
+				if GS.private then allow(n) end
 				if not sitsIn(roomOf(LocalPlayer.Name), n) then missing[#missing + 1] = n end
 			end
 			if #missing == 0 then return end
+			table.sort(missing)
 			GF.queueText = "waiting for " .. table.concat(missing, ", ")
 			task.wait(1)
 		end
+		for _, n in ipairs(missing) do
+			if ids[n] then E.party.leaveOut(ids[n]) end
+			elog(n .. " didn't make it into the party")
+		end
 	end
-	-- someone else leads: go to their lobby (known when they play on this PC), and into their dungeon once it's open
-	local joinAt, hopAt = -100, -100
-	local function follow()
-		local name = GS.leader
+	-- Someone else leads: into their party once it's open. From the same server directly; from another one with the game's own
+	-- joining across servers, and if that doesn't work by going to their server. The note says where they are when they play on
+	-- this PC, otherwise the game's list of open parties does.
+	local joinAt, hopAt, hops, farTries, farFor, since, sinceFor, look = -100, -100, 0, 0, nil, 0, nil, 0
+	local function hop(job, name)
+		if os.clock() - hopAt < math.min(25 * hops, 120) then return end
+		hopAt = os.clock()
+		hops += 1
+		GF.queueText = "going to " .. name .. "'s lobby"
+		elog(GF.queueText)
+		pcall(function() TeleportService:TeleportToPlaceInstance(LOBBY, job, LocalPlayer) end)
+	end
+	local function joinFar(job, name)
+		if farFor ~= job then farFor, farTries = job, 0 end
+		if os.clock() - joinAt <= 4 then return end
+		if farTries >= 2 then hop(job, name) return end
+		joinAt = os.clock()
+		farTries += 1
+		GF.queueText = "joining " .. name .. " in another server"
+		if E.remote("joinGlobalParty") then E.ask("joinGlobalParty", job, name) else farTries = 2 end
+	end
+	local function follow(lead)
+		local name, note = lead.name, lead.note
+		if sinceFor ~= name then sinceFor, since = name, os.clock() end
+		local mine = E.myRoom()
 		local room = roomOf(name)
-		if sitsIn(room, LocalPlayer.Name) then GF.queueText = "in " .. name .. "'s party, waiting for the start" return end
+		if sitsIn(room, LocalPlayer.Name) then farTries = 0; GF.queueText = "in " .. name .. "'s party, waiting for the start" return end
+		if mine and mine.Name ~= name then
+			if os.clock() - joinAt > 4 then joinAt = os.clock(); GF.queueText = "leaving the other party"; E.fire("leaveGame") end
+			return
+		end
 		if room then
+			local shut = room:FindFirstChild("private", true)
+			if shut and shut:IsA("BoolValue") and shut.Value and not shut:FindFirstChild(LocalPlayer.Name) then GF.queueText = "waiting for " .. name .. " to let you in" return end
 			if os.clock() - joinAt > 4 then
 				joinAt = os.clock()
 				GF.queueText = "joining " .. name
@@ -3137,14 +3360,26 @@ do
 			return
 		end
 		if Players:FindFirstChild(name) then GF.queueText = "waiting for " .. name .. " to open a dungeon" return end
-		local note = E.party.noteOf(GS.leaderId)
-		if note and note.place == LOBBY and note.job ~= game.JobId and type(note.job) == "string" and os.clock() - hopAt > 25 then
-			hopAt = os.clock()
-			GF.queueText = "going to " .. name .. "'s lobby"
-			pcall(function() TeleportService:TeleportToPlaceInstance(LOBBY, note.job, LocalPlayer) end)
+		if note then
+			if note.age > 6 then GF.queueText = name .. " is changing servers" since = os.clock() return end
+			if note.place ~= LOBBY then GF.queueText = name .. " is in a dungeon and comes for you after it" since = os.clock() return end
+			if type(note.job) ~= "string" or note.job == "" then return end
+			if note.room then joinFar(note.job, name) return end
+			-- no party open yet: give them a moment, then go and stand in the same lobby
+			if os.clock() - since > 20 then hop(note.job, name) else GF.queueText = "waiting for " .. name .. " to open a dungeon" end
 			return
 		end
-		GF.queueText = name .. " isn't in this lobby"
+		-- they play on another PC: look through the parties open on other servers, one dungeon at a time
+		local open = {}
+		for _, d in ipairs(LIST) do if d[2] <= E.stat("Level") then open[#open + 1] = d[1] end end
+		look = look % math.max(#open, 1) + 1
+		GF.queueText = "looking for " .. name .. "'s party on other servers"
+		if open[look] and E.remote("listGlobalParties") and os.clock() - joinAt > 4 then
+			local all = E.ask("listGlobalParties", open[look])
+			for _, g in ipairs(type(all) == "table" and all or {}) do
+				if type(g) == "table" and g.ownerName == name and type(g.jobId) == "string" then look -= 1; joinFar(g.jobId, name) return end
+			end
+		end
 	end
 	E.makeDungeon = function()
 		if not E.inLobby() then GF.queueText = "only in the lobby" return false end
@@ -3164,11 +3399,12 @@ do
 	local tried = -100
 	E.job(1, function()
 		if not E.inLobby() then return end
-		if not GS.autoQueue then GF.queueText = "off" return end
+		local lead = E.party.lead()
+		if not lead and not GS.autoQueue then GF.queueText = "off" return end
 		if E.value("teleporting", false) then GF.queueText = "teleporting" return end
 		local busy = E.lobbyBusy and E.lobbyBusy()
 		if busy then GF.queueText = busy return end
-		if GS.leader ~= "" then follow() return end
+		if lead then follow(lead) return end
 		local left = math.max(12 - (os.clock() - E.startedAt), 45 - (os.clock() - tried))
 		if left > 0 then
 			if tried < 0 or left < 35 then GF.queueText = ("next dungeon in %d s"):format(math.ceil(left)) end
@@ -3262,7 +3498,7 @@ do
 		return "about " .. E.clock((E.value("XPNeeded", 0) - E.value("XP", 0)) / rate)
 	end
 	GF.doingLine = function()
-		if E.inLobby() then return GS.autoQueue and GF.queueText or "in the lobby" end
+		if E.inLobby() then return GF.queueText ~= "off" and GF.queueText or "in the lobby" end
 		return GF.farmText
 	end
 end
@@ -3380,6 +3616,32 @@ do
 		local b = E.bag(true)
 		if not b then return end
 		local class, level, did = E.class(), E.stat("Level"), {}
+		-- A set with no attack in it only heals or buffs. If you own an attack of your class it goes in: in an empty slot if there
+		-- is one, else over the second heal, else over the one that isn't a heal.
+		local function inSlot(slot) for _, it in pairs(b.abilities or {}) do if type(it.equipped) == "table" and it.equipped[slot] == true then return it end end end
+		local function bestFree(top)
+			local best, key
+			for k, it in pairs(b.abilities or {}) do
+				local free = type(it.equipped) == "table"
+				if free then for _, v in pairs(it.equipped) do if v == true then free = false end end end
+				local r, side = rate(it)
+				if free and r and side == class and (tonumber(it.levelReq) or 0) <= level and r > top and id(k) then best, key, top = it, k, r end
+			end
+			return best, key
+		end
+		for _, set in ipairs({ { "q", "e" }, { "q2", "e2" } }) do
+			local one, two = inSlot(set[1]), inSlot(set[2])
+			if (one or two) and not (one and rate(one)) and not (two and rate(two)) then
+				local slot = not two and set[2] or not one and set[1] or E.skill(one.name).kind ~= "heal" and E.skill(two.name).kind == "heal" and set[1] or set[2]
+				local old, best, key = inSlot(slot), bestFree(0)
+				if best then
+					E.ask("equipItem", "ability", id(key), slot)
+					task.wait(0.4)
+					b = E.bag(true) or b
+					if (inSlot(slot) or {}).name == best.name then did[#did + 1] = best.name .. (old and " instead of " .. old.name or "") .. ", to have an attack" end
+				end
+			end
+		end
 		for _, slot in ipairs({ "q", "e", "q2", "e2" }) do
 			local now
 			for _, it in pairs(b.abilities or {}) do if type(it.equipped) == "table" and it.equipped[slot] == true then now = it end end
@@ -5699,7 +5961,7 @@ local function buildFarm(cols)
 	Pick(q, 4, false, "Dungeon", GF.DUNGEONS, "dungeon", 200)
 	Pick(q, 5, false, "Difficulty", GF.DIFFS, "difficulty", 200)
 	Pick(q, 5, false, "Modifier", GF.MODS, "modifier", 200)
-	StatusRow(q, 5, false, "Why", 1, function() return GS.fullAuto and GF.whyText or "your own choice" end)
+	StatusRow(q, 5, false, "Why", 1, function() return GF.whyText end)
 	Num(q, 6, false, { "Stay This Many Levels Below Mine", 0, 20, GS.margin, "", 0 }, "margin")
 	Flag(q, 7, false, "Private", "Nobody can join on their own", "private")
 	Flag(q, 8, false, "Hardcore", "One life, better loot", "hardcore")
@@ -5739,9 +6001,10 @@ local function buildCombat(cols)
 	StatusRow(d, 3, false, "Times Hurt Here", 1, function() return tostring(GF.hurtCount) end)
 
 	local h = Card(cols[2], "Health", 3)
-	Num(h, 1, true, { "Heal Below (% health)", 0, 95, GS.healAt, "%", 0 }, "healAt")
+	Num(h, 1, true, { "Heal Below (% health)", 0, 95, GS.healBelow, "%", 0 }, "healBelow")
 	StatusRow(h, 1, false, "Healing", 1, GF.healLine)
 	Num(h, 2, false, { "Back Off Below (% health)", 0, 80, GS.backOff, "%", 0 }, "backOff")
+	SubLabel(h, 3, "Attacks come first. Below Heal Below, a heal goes in only while no attack is ready, with at least three attacks between two heals. Under about half of that it heals right away.")
 end
 
 -- Skills: what each one does and how it's used
@@ -5761,7 +6024,7 @@ local function buildSkills(cols)
 	Flag(u, 4, false, "Both Skill Sets", "Swaps to your second set while the first is cooling down", "useSets")
 
 	local g = Card(cols[2], "Better Skills", 2)
-	Flag(g, 1, true, "Auto Pick", "In the lobby: puts in a damage skill of your class that does clearly more. Never replaces heals or buffs. Needs Auto Equip", "autoAbil")
+	Flag(g, 1, true, "Auto Pick", "In the lobby: puts in a damage skill of your class that does clearly more. Keeps one heal, but always at least one attack. Needs Auto Equip", "autoAbil")
 	StatusRow(g, 2, false, "Last", 0.5, function() return GF.abilText end)
 	ButtonRow(g, 3, { { "Pick Now", "check", false, E.pickSkills } })
 
@@ -5786,17 +6049,15 @@ local function buildParty(cols)
 	for _, q in ipairs(Players:GetPlayers()) do if q ~= LocalPlayer then names[#names + 1] = q.Name end end
 	table.sort(names)
 	local l = Card(cols[2], "Opening Dungeons Together", 1)
-	local lead = { LocalPlayer.Name }
-	for _, n in ipairs(names) do lead[#lead + 1] = n end
-	if GS.leader ~= "" and not table.find(lead, GS.leader) then lead[#lead + 1] = GS.leader end
-	DropRow(l, 1, true, "Who Opens Them", lead, GS.leader ~= "" and GS.leader or LocalPlayer.Name, E.party.follow, 190)
+	Flag(l, 1, true, "Join the Leader", "In the lobby: goes into the leader's party by itself, from any server", "joinLeader")
+	DropRow(l, 2, false, "Who Leads", E.party.pickFrom(), GS.leader ~= "" and GS.leader or E.party.AUTO, E.party.follow, 190)
 	StatusRow(l, 2, false, "Leader", 1, GF.leaderLine)
-	DropRow(l, 3, false, "Add Someone", #names > 0 and names or { "nobody else here" }, nil, function(n) if n ~= "nobody else here" then E.party.add(n) end end, 190)
+	DropRow(l, 3, false, "Add a Friend", #names > 0 and names or { "nobody else here" }, nil, function(n) if n ~= "nobody else here" then E.party.add(n) end end, 190)
 	StatusRow(l, 4, false, "Waits For", 1, GF.membersLine)
 	Num(l, 5, false, { "Longest Wait (seconds)", 10, 180, GS.partyWait, "", 0 }, "partyWait")
 	StatusRow(l, 6, false, "Now", 0.5, function() return E.inLobby() and GF.queueText or "in a dungeon" end)
 	ButtonRow(l, 7, { { "Clear List", "undo-2", false, E.party.clear } })
-	SubLabel(l, 8, "The leader adds the others here; the others pick the leader. With Auto Open on for everyone, the leader opens the dungeon, lets them in and starts once they're there.")
+	SubLabel(l, 8, "Automatic: of your accounts on this PC, the highest level one with Auto Open on, or with a dungeon you opened by hand, leads, and the others join it. The leader picks a dungeon everybody can enter, lets them in and starts once they're there. With friends on other PCs, they pick you under Who Leads and you add them here.")
 
 	local c = Card(cols[2], "How They Stay in Touch", 2)
 	StatusRow(c, 1, true, "Linked Clients", 1, GF.linkLine)
