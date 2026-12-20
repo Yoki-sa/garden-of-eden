@@ -4711,10 +4711,9 @@ end
 
 ------------------------------------------------------------------------------------------------ gear
 do
-	-- (these used to be autoSell, sellUpTo and sellAbilities, which went by rarity. Selling is off until it's switched on: the
-	-- first time it's everything that has piled up, and it's gone for good)
-	GS.autoEquip, GS.sellSpare, GS.sellMost, GS.sellSkills, GS.upgradeGear, GS.keepGold, GS.autoSkill, GS.skillStat =
-		true, false, "rare", true, true, 0, false, "Auto"
+	-- (these used to be autoSell, sellUpTo and sellAbilities, which went by rarity)
+	GS.autoEquip, GS.sellAuto, GS.sellMost, GS.sellSkills, GS.upgradeGear, GS.keepGold, GS.autoSkill, GS.skillStat =
+		true, true, "rare", true, true, 0, false, "Auto"
 	GF.RARITIES = { "common", "uncommon", "rare", "epic", "legendary" }
 	GF.SKILLS = { "Auto", "Spell Power", "Physical Power", "Stamina" }
 	GF.gearText, GF.sellText, GF.upgradeText, GF.skillText, GF.junkText = "-", "-", "-", "-", "press Look First"
@@ -4908,7 +4907,7 @@ do
 		return not (E.promised and E.promised(kind, key, it)) and E.spare(kind, key, it) and E.wantedBy(kind, it) == nil
 	end
 	E.willSell = function(kind, it)
-		if not GS.sellSpare then return false end
+		if not GS.sellAuto then return false end
 		for key, o in pairs(bag and bag[kind] or {}) do if o == it or o.UniqueItemID ~= nil and o.UniqueItemID == it.UniqueItemID then return sells(kind, key, o) end end
 		return false
 	end
@@ -5086,7 +5085,7 @@ do
 					if E.wantedBy(k[1], it) then kept += 1
 					else
 						-- the game wants each one as "number:its own id"; plain numbers are ignored without a word
-						table.insert(out[k[2]], ("%d:%s"):format(id(key), tostring(it.UniqueItemID or "none")))
+						table.insert(out[k[2]], ("%d:%s"):format(id(key), type(it.UniqueItemID) == "string" and it.UniqueItemID ~= "" and it.UniqueItemID or "none"))
 						n += 1
 						gold += tonumber(it.sellPrice) or 0
 						names[it.name] = (names[it.name] or 0) + 1
@@ -5104,22 +5103,74 @@ do
 		GF.junkNames = #l > 0 and table.concat(l, ", ") or "Nothing."
 		GF.junkText = (n == 0 and "nothing to sell" or ("%d item(s) for %s gold"):format(n, E.short(gold))) .. (kept > 0 and (", %d kept for your other accounts"):format(kept) or "")
 	end
+	-- Sells it a couple of dozen at a time and looks after each lot whether it's really gone. If the game takes nothing from where
+	-- you stand, it goes over to the seller and tries again there.
+	local BOX = { weapon = "weapons", ability = "abilities", chest = "chests", helmet = "helmets" }
+	local selling = false
 	E.sellJunk = function()
-		local list, n = E.junk()
-		if n == 0 then GF.sellText, GF.junkText = "nothing to sell", "nothing to sell" return true end
+		if selling then return false end
+		if not E.inLobby() then GF.sellText = "only in the lobby" return false end
 		if E.value("busyTrading", false) then GF.sellText = "not while you're trading" return false end
-		local before = E.stat("Gold")
-		if not E.fire("sellItemEvent", list) then GF.sellText = "can't sell here" return false end
-		task.wait(1.5)
-		local _, left = E.junk()
-		if left < n then
-			GF.sellText = ("sold %d item(s), +%s gold"):format(n - left, E.short(math.max(E.stat("Gold") - before, 0)))
-			GF.junkText = left == 0 and "nothing to sell" or (left .. " item(s)")
-			elog(GF.sellText)
-			return true
+		selling = true
+		local before, sold, refusedOnes, near, why = E.stat("Gold"), 0, {}, false, nil
+		local function still(kind, x)
+			local n, u = string.match(x, "^(%d+):(.*)$")
+			for key, it in pairs(bag and bag[BOX[kind]] or {}) do if id(key) == tonumber(n) and (u == "none" or it.UniqueItemID == u) then return true end end
+			return false
 		end
-		GF.sellText = "the game didn't take them here; try next to the seller in the lobby"
-		return false
+		-- one lot: how many of it are gone afterwards
+		local function lot(flat)
+			local list = { weapon = {}, ability = {}, chest = {}, helmet = {} }
+			for _, o in ipairs(flat) do table.insert(list[o[1]], o[2]) end
+			if not E.fire("sellItemEvent", list) then return nil end
+			local gone = 0
+			for _ = 1, 5 do
+				task.wait(0.7)
+				E.bag(true)
+				gone = 0
+				for _, o in ipairs(flat) do if not still(o[1], o[2]) then gone += 1 end end
+				if gone == #flat then break end
+			end
+			if gone < #flat then for _, o in ipairs(flat) do if still(o[1], o[2]) then refusedOnes[o[2]] = (refusedOnes[o[2]] or 0) + 1 end end end
+			return gone
+		end
+		local ok, err = pcall(function()
+			for _ = 1, 40 do
+				if not E.inLobby() or not E.alive() or E.value("busyTrading", false) or E.value("teleporting", false) then why = "interrupted" break end
+				local list, n = E.junk()
+				local flat = {}
+				for kind, l in pairs(list) do for _, x in ipairs(l) do if (refusedOnes[x] or 0) < 2 and #flat < 25 then flat[#flat + 1] = { kind, x } end end end
+				if #flat == 0 then break end
+				GF.sellText = ("selling, %d to go"):format(n)
+				local gone = lot(flat)
+				if gone == nil then why = "can't sell here" break end
+				sold += gone
+				if gone == 0 and sold == 0 and not near then
+					near = true
+					local lobby = Workspace:FindFirstChild("Lobby")
+					local npc = lobby and lobby:FindFirstChild("Seller", true)
+					local at = npc and (npc:IsA("BasePart") and npc.Position or npc:IsA("Model") and npc:GetPivot().Position)
+					if at and not (E.myRoom and E.myRoom()) then
+						GF.sellText = "going to the seller"
+						E.refreshRay()
+						local t = os.clock()
+						while os.clock() - t < 45 and E.alive() and E.inLobby() do if E.walk(at, 7) then break end task.wait(0.05) end
+						E.halt()
+					end
+				end
+			end
+		end)
+		selling = false
+		if not ok then elog("selling: " .. tostring(err)) why = "something went wrong, tried again in a while" end
+		local _, left = E.junk()
+		GF.junkText = left == 0 and "nothing to sell" or (left .. " item(s)")
+		if sold > 0 then
+			GF.sellText = ("sold %d item(s), +%s gold"):format(sold, E.short(math.max(E.stat("Gold") - before, 0))) .. (left > 0 and (", %d left"):format(left) or "")
+			elog(GF.sellText)
+			return left == 0
+		end
+		GF.sellText = why or left == 0 and "nothing to sell" or near and "the game didn't take them, not even next to the seller" or "the game didn't take them"
+		return left == 0
 	end
 
 	-- Puts your gold into what you wear, in the power your class uses, always where it brings the most for the money. Works in
@@ -5201,18 +5252,35 @@ do
 		-- trades go on for as long as they take, also ones that begin after the sorting: no dungeon is opened or joined meanwhile
 		local sharing = E.shareBusy and E.shareBusy()
 		if sharing then return sharing end
-		if not did and (GS.autoEquip or GS.sellSpare or GS.upgradeGear) then return "sorting your gear" end
+		if not did and (GS.autoEquip or GS.sellAuto or GS.upgradeGear) then return "sorting your gear" end
 		return E.rewardBusy and E.rewardBusy() or nil
 	end
+	-- Selling isn't only once: also when Auto Sell is switched on later, or when something new lies there. What the game refuses
+	-- twice is left for ten minutes.
+	local sellAt, sellFails, wasOn = -100, 0, false
+	local function sellAgain()
+		if not GS.sellAuto then wasOn = false return end
+		if not wasOn then wasOn, sellAt, sellFails = true, -100, 0 end
+		if os.clock() - sellAt < (sellFails >= 2 and 600 or 25) or E.value("busyTrading", false) or E.value("teleporting", false) or E.shareBusy and E.shareBusy() then return end
+		sellAt = os.clock()
+		local _, n = E.junk()
+		if n == 0 then sellFails = 0 return end
+		doing = "selling what you don't need"
+		local ok, all = pcall(E.sellJunk)
+		sellFails = ok and all and 0 or sellFails + 1
+		doing = nil
+	end
 	E.job(2, function()
-		if did or not E.inLobby() or os.clock() - E.startedAt < 6 then return end
+		if not E.inLobby() or os.clock() - E.startedAt < 6 or doing then return end
+		if did then sellAgain() return end
 		-- first whatever your accounts have for each other, then the rest
 		local sharing = E.shareBusy and E.shareBusy()
-		if sharing then doing = sharing return end
+		if sharing then return end
 		doing = "sorting your gear"
 		if GS.autoEquip then pcall(E.equipBetter) if GS.autoAbil then pcall(E.pickSkills) end end
 		if GS.upgradeGear then pcall(E.upgradeWorn) end
-		if GS.sellSpare then pcall(E.sellJunk) end
+		doing = nil
+		pcall(sellAgain)
 		did, doing = true, nil
 	end)
 end
@@ -6626,7 +6694,7 @@ do
 		if by and needs > level then return "keep", ("Waits for level %d, %s better"):format(needs, by) end
 		if by then return "keep", by .. " better, waiting to be put on" end
 		if E.willSell(box, it) then return "sell", ("Sold on the next lobby visit, %s gold"):format(E.short(tonumber(it.sellPrice) or 0)) end
-		if not GS.sellSpare then return "keep", "Not better; selling is off, worth " .. E.short(tonumber(it.sellPrice) or 0) end
+		if not GS.sellAuto then return "keep", "Not better; selling is off, worth " .. E.short(tonumber(it.sellPrice) or 0) end
 		return "keep", (RANK[string.lower(tostring(it.rarity))] or 9) > (RANK[GS.sellMost] or 1) and "Not better, but rarer than you sell" or E.wantedBy and E.wantedBy(box, it) and "For " .. E.wantedBy(box, it).name .. ", who can use it" or "Good to have later"
 	end
 	local function drops(had)
@@ -8027,7 +8095,7 @@ local function buildGear(cols)
 	SubLabel(k, 6, "Auto follows what you've already put your points into. Taking points back costs you in the game.")
 
 	local s = Card(cols[2], "Selling", 1)
-	Flag(s, 1, true, "Auto Sell", "In the lobby: sells what you can do without, going by what an item is without its upgrades", "sellSpare")
+	Flag(s, 1, true, "Auto Sell", "In the lobby: sells what you can do without, going by what an item is without its upgrades", "sellAuto")
 	Pick(s, 2, false, "Sell Up To", GF.RARITIES, "sellMost", 150)
 	Flag(s, 3, false, "Abilities Too", "Keeps what you'd use alone or in a group, the best of every kind and your next best attacks", "sellSkills")
 	StatusRow(s, 4, false, "Would Sell", 0.5, function() return GF.junkText end)
