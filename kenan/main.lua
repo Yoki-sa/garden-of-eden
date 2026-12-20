@@ -4347,7 +4347,7 @@ do
 		table.sort(all, function(a, b) if a.req ~= b.req then return a.req < b.req end return a.n < b.n end)
 		GF.whyText = low and ("for %s, level %d"):format(low, level) or "your own choice"
 		if not auto then
-			-- after losing the same choice twice Kenan goes one step easier, and tries the harder one again after ten wins
+			-- after losing the same choice twice Kenan goes one step easier, and tries the harder one again after ten wins (three if they were easy)
 			local c = all[math.max(1, #all - (GS.difficulty == BEST and GS.stepDown or 0))]
 			c.mod = modFor(c.name, c.diff)
 			return c
@@ -4643,6 +4643,7 @@ do
 	end
 	local gold, xp, need, kills = E.stat("Gold"), E.value("XP", 0), E.value("XPNeeded", 0), 0
 	local runFrom, counted, lostCounted = nil, false, false
+	local lowest = 1                                         -- your lowest health in this dungeon
 	E.job(1, function()
 		local g = E.stat("Gold")
 		if g > gold then s.gold += g - gold end
@@ -4654,6 +4655,7 @@ do
 		kills = E.kills
 		if not E.inLobby() then
 			if E.world("start", false) and not runFrom then runFrom = os.clock() end
+			if runFrom and not counted then local _, hum = E.me() if hum then lowest = math.min(lowest, hum.Health / math.max(hum.MaxHealth, 1)) end end
 			if E.world("dungeonProgress", "") == "bossKilled" and not counted then
 				counted = true
 				s.runs += 1
@@ -4661,7 +4663,8 @@ do
 				local t = runFrom and math.floor(os.clock() - runFrom) or 0
 				s.runTime += t
 				if t > 20 and (s.best == 0 or t < s.best) then s.best = t end
-				GS.winsSince += 1
+				-- an easy one, never under half your health and within six minutes, says as much as four others
+				GS.winsSince += lowest > 0.5 and t > 20 and t < 360 and 4 or 1
 				if GS.stepDown > 0 and GS.winsSince >= 10 then GS.stepDown -= 1; GS.winsSince = 0 end
 				GS.losses = 0
 				elog(("dungeon cleared in %d s"):format(t))
@@ -7896,7 +7899,7 @@ local function buildFarm(cols)
 	Flag(q, 8, false, "Hardcore", "One life, better loot", "hardcore")
 	Num(q, 9, false, { "Visit the Lobby Every (dungeons, 0 = never)", 0, 50, GS.lobbyEvery, "", 0 }, "lobbyEvery")
 	ButtonRow(q, 10, { { "Open It Now", "play", true, GF.makeNow } })
-	SubLabel(q, 11, "Full Auto goes over dungeon and difficulty: the hardest your level opens, unless its boss would nearly kill you, it was just lost twice, or an easier one earns clearly more. No Hit comes after five runs without a scratch. Without it, Best for My Level takes the hardest one your level allows. After losing twice it goes one step easier, and tries the harder one again after ten wins.")
+	SubLabel(q, 11, "Full Auto goes over dungeon and difficulty: the hardest your level opens, unless its boss would nearly kill you, it was just lost twice, or an easier one earns clearly more. No Hit comes after five runs without a scratch. Without it, Best for My Level takes the hardest one your level allows. After losing twice it goes one step easier, and tries the harder one again after ten wins (three if they were easy).")
 end
 
 -- Combat: your class, how it moves and dodges, health
