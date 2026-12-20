@@ -1072,6 +1072,7 @@ do
 	E.ray = RaycastParams.new()
 	E.ray.FilterType = Enum.RaycastFilterType.Exclude
 	E.ray.RespectCanCollide = true
+	E.ray.IgnoreWater = true
 	E.refreshRay = function()
 		local skip = {}
 		for _, p in ipairs(Players:GetPlayers()) do if p.Character then skip[#skip + 1] = p.Character end end
@@ -1087,20 +1088,145 @@ do
 		local d = b - a
 		return d.Magnitude < 0.5 or Workspace:Raycast(a, d, E.ray) == nil
 	end
-	-- room for the whole body to walk straight there, with a floor all the way
+	-- The ground isn't flat: terrain rises and falls, so everything that asks "can I walk there" follows it step by step. A
+	-- slope up to about 55 degrees is ground, anything steeper is a wall. `y` is where the feet are.
+	local SLOPE, FEET = 0.57, 3
+	local function ground(x, z, y)
+		local hit = Workspace:Raycast(Vector3.new(x, y + 3.4, z), Vector3.new(0, -9.5, 0), E.ray)
+		if hit and hit.Normal.Y >= SLOPE then return hit.Position.Y end
+		return nil
+	end
+	-- something in the way between two points that isn't just the slope going up
+	local function wall(a, d)
+		local hit = Workspace:Raycast(a, d, E.ray)
+		return hit ~= nil and hit.Normal.Y < SLOPE
+	end
+	-- one step of a few studs: the height of the ground there, or nil when you can't get there
+	local function footing(x, z, y, nx, nz)
+		local g = ground(nx, nz, y)
+		if not g then return nil end
+		local dx, dz = nx - x, nz - z
+		local d = math.sqrt(dx * dx + dz * dz)
+		if g - y > math.max(d * 1.35, 2) or y - g > 5.5 then return nil end
+		local sx, sz = -dz / d * 1.4, dx / d * 1.4
+		local go = Vector3.new(dx, g - y, dz)
+		if wall(Vector3.new(x + sx, y + 1.8, z + sz), go) or wall(Vector3.new(x - sx, y + 1.8, z - sz), go) or wall(Vector3.new(x, y + 0.75, z), go) then return nil end
+		return g
+	end
+	-- room for the whole body to walk straight there, with ground all the way
 	E.open = function(a, b)
 		local d = (b - a) * flat
-		if d.Magnitude < 1 then return true end
-		if math.abs(b.Y - a.Y) > 6 then return false end
-		local side = Vector3.new(-d.Z, 0, d.X).Unit * 1.4
-		local low = Vector3.new(0, -1.2, 0)
-		if Workspace:Raycast(a + side + low, d, E.ray) or Workspace:Raycast(a - side + low, d, E.ray) then return false end
-		-- rubble and steps: anything higher than the foot can take isn't a straight walk
-		if Workspace:Raycast(a + low * 1.9, d, E.ray) then return false end
-		for s = 5, d.Magnitude, 5 do
-			if not Workspace:Raycast(a + d.Unit * s, Vector3.new(0, -10, 0), E.ray) then return false end
+		local far = d.Magnitude
+		if far < 1 then return true end
+		if far > 120 then return false end
+		d = d.Unit
+		local x, z, y = a.X, a.Z, a.Y - FEET
+		local gone = 0
+		while gone < far do
+			local s = math.min(3, far - gone)
+			local nx, nz = x + d.X * s, z + d.Z * s
+			local g = footing(x, z, y, nx, nz)
+			if not g then return false end
+			x, z, y = nx, nz, g
+			gone += 3
 		end
-		return true
+		return math.abs(y + FEET - b.Y) < 7
+	end
+	-- The same for planning: squares of three studs with the height of their ground, or nil where there's none or something
+	-- stands in them. Remembered for a few seconds (doors open, walls come down).
+	local squares, squareN = {}, 0
+	E.looked = 0                                             -- how many were looked up fresh, for whoever has to mind the time
+	local function keyOf(x, z) return (math.floor(x / 3) + 20000) * 40000 + math.floor(z / 3) + 20000 end
+	E.cell = function(x, z, y)
+		local key, now = keyOf(x, z), os.clock()
+		local s = squares[key]
+		if s and now < s.till then
+			if s.g then if math.abs(s.g - y) < 4.2 then return s.g end
+			elseif math.abs(s.y - y) < 4 then return nil end
+		end
+		local mx, mz = math.floor(x / 3) * 3 + 1.5, math.floor(z / 3) * 3 + 1.5
+		E.looked += 1
+		local g = ground(mx, mz, y)
+		if g and (math.abs(g - y) > 4.2 or wall(Vector3.new(mx - 2, g + 1.8, mz), Vector3.new(4, 0, 0)) or wall(Vector3.new(mx, g + 1.8, mz - 2), Vector3.new(0, 0, 4))
+			or wall(Vector3.new(mx + 2, g + 0.75, mz), Vector3.new(-4, 0, 0)) or wall(Vector3.new(mx, g + 0.75, mz + 2), Vector3.new(0, 0, -4))) then g = nil end
+		if squareN > 8000 then table.clear(squares); squareN = 0; s = nil end
+		if not s then squareN += 1 end
+		squares[key] = { g = g, y = y, till = now + 5 + key % 4 }
+		return g
+	end
+	-- what you pushed against without getting anywhere counts as wall for a while
+	E.shutCell = function(p)
+		for _, o in ipairs({ { 0, 0 }, { 1.5, 0 }, { -1.5, 0 }, { 0, 1.5 }, { 0, -1.5 } }) do
+			local key = keyOf(p.X + o[1], p.Z + o[2])
+			if not squares[key] then squareN += 1 end
+			squares[key] = { y = p.Y - FEET, till = os.clock() + 25 }
+		end
+	end
+	-- Kenan's own way round things, for where the game's pathfinding finds none or leads into a slope nobody can climb: over
+	-- those squares, always the most promising one first. If it can't get all the way, it goes as near as it can.
+	E.findWay = function(from, goal)
+		local sx, sz = math.floor(from.X / 3), math.floor(from.Z / 3)
+		local gx, gz = math.floor(goal.X / 3), math.floor(goal.Z / 3)
+		local function left(x, z) return math.sqrt((x - gx) ^ 2 + (z - gz) ^ 2) end
+		local function id(x, z) return (x + 20000) * 40000 + z + 20000 end
+		local first = { x = sx, z = sz, y = from.Y - FEET, c = 0, f = left(sx, sz) }
+		local seen, heap, best = { [id(sx, sz)] = first }, { first }, first
+		local function push(n)
+			local i = #heap + 1
+			heap[i] = n
+			while i > 1 and heap[i // 2].f > heap[i].f do heap[i], heap[i // 2] = heap[i // 2], heap[i]; i //= 2 end
+		end
+		local function pop()
+			local top, last = heap[1], table.remove(heap)
+			if #heap > 0 then
+				heap[1] = last
+				local i = 1
+				while true do
+					local k = i * 2
+					if k > #heap then break end
+					if k < #heap and heap[k + 1].f < heap[k].f then k += 1 end
+					if heap[k].f >= heap[i].f then break end
+					heap[i], heap[k] = heap[k], heap[i]; i = k
+				end
+			end
+			return top
+		end
+		local tries, since = 0, os.clock()
+		while #heap > 0 and tries < 4000 do
+			local n = pop()
+			if not n.done then
+				n.done = true
+				tries += 1
+				if tries % 10 == 0 and os.clock() - since > 0.002 then task.wait() since = os.clock() end      -- two milliseconds a frame
+				if left(n.x, n.z) < left(best.x, best.z) then best = n end
+				if left(n.x, n.z) <= 1.5 then break end
+				for dx = -1, 1 do
+					for dz = -1, 1 do
+						if dx ~= 0 or dz ~= 0 then
+							local x, z = n.x + dx, n.z + dz
+							local k = id(x, z)
+							local o = seen[k]
+							if not (o and o.done) then
+								local g = E.cell(x * 3 + 1.5, z * 3 + 1.5, n.y)
+								if g and (g - n.y > 3.6 or dx ~= 0 and dz ~= 0 and not (E.cell(x * 3 + 1.5, n.z * 3 + 1.5, n.y) and E.cell(n.x * 3 + 1.5, z * 3 + 1.5, n.y))) then g = nil end
+								if g then
+									local c = n.c + (dx ~= 0 and dz ~= 0 and 1.414 or 1) + math.max(g - n.y, 0) * 0.4
+									if not o or c < o.c then
+										local m = { x = x, z = z, y = g, c = c, f = c + left(x, z) * 1.05, from = n }
+										seen[k] = m
+										push(m)
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		if left(best.x, best.z) > 1.5 and left(sx, sz) - left(best.x, best.z) < 4 then return nil end
+		local pts, n = {}, best
+		while n do table.insert(pts, 1, Vector3.new(n.x * 3 + 1.5, n.y + 1, n.z * 3 + 1.5)) n = n.from end
+		return pts, left(best.x, best.z) <= 1.5
 	end
 	-- how far up there's room above a point, up to `most`
 	E.headroom = function(p, most)
@@ -1136,7 +1262,7 @@ do
 	local was, wasV, wasOf, pulledAt, recent, blinkAt, setSpeed = nil, Vector3.zero, nil, -100, 0, -100, nil
 	local function pulled(far)
 		local now = os.clock()
-		recent = now - pulledAt < 30 and recent + 1 or 1
+		recent = now - pulledAt < 45 and recent + 1 or 1
 		pulledAt = now
 		E.pulls += 1
 		local what
@@ -1323,14 +1449,28 @@ do
 	end
 	root:add(function() for _, b in ipairs(blocks) do b.part:Destroy() end end)
 	E.avoid = function(at) if #blocks < 10 then block(at, true) end end           -- a place known from earlier runs
-	E.plans, E.planTime, E.noPlans = 0, 0, 0
+	E.plans, E.planTime, E.noPlans, E.ownWays = 0, 0, 0, 0
+	local ownTill = -1                                       -- the game's way led into something: use our own until then
+	local searching, searched = false, -10                   -- one search at a time and not more than one a second: it's work
+	local function ourWay(from, goal)
+		if searching or os.clock() - searched < 1 then return nil end
+		searching = true
+		local ok, pts = pcall(E.findWay, from, goal)
+		searching, searched = false, os.clock()
+		if not ok or not pts or #pts < 2 then return nil end
+		E.ownWays += 1
+		for i, p in ipairs(pts) do pts[i] = { Position = p, Action = Enum.PathWaypointAction.Walk } end
+		return pts
+	end
 	local function compute(from, goal)
 		busy = true
 		task.spawn(function()
 			local best
 			local t0 = os.clock()
+			if t0 < ownTill then best = ourWay(from, goal) end
 			-- round things rather than over them: jumps only when there's no other way
-			for _, r in ipairs({ 2.5, 1.5, -2.5, -1.5 }) do
+			for _, r in ipairs(best and {} or { 2.5, 1.5, "own", -2.5, -1.5 }) do
+				if r == "own" then best = ourWay(from, goal) if best then break end continue end
 				local p = PathfindingService:CreatePath({ AgentRadius = math.abs(r), AgentHeight = 5, AgentCanJump = r < 0, WaypointSpacing = 6, Costs = { Blocked = math.huge } })
 				local ok = pcall(function() p:ComputeAsync(from, goal) end)
 				if ok and p.Status == Enum.PathStatus.Success then best = p:GetWaypoints(); break end
@@ -1343,6 +1483,39 @@ do
 			if not best then E.noPlans += 1 end
 			busy = false
 		end)
+	end
+	-- a planned way to somewhere, for whoever wants to run along it with enemies behind: its points, or nil while it's worked out
+	local far = { at = -10 }
+	E.route = function(goal)
+		local _, _, hrp = E.me()
+		if not hrp then return nil end
+		local now = os.clock()
+		if not far.busy and (not far.goal or (far.goal - goal).Magnitude > 9 or now - far.at > 3) then
+			far.busy, far.goal, far.at = true, goal, now
+			local from = hrp.Position
+			task.spawn(function()
+				local got
+				for _, r in ipairs({ 2.5, 1.5 }) do
+					local p = PathfindingService:CreatePath({ AgentRadius = r, AgentHeight = 5, AgentCanJump = false, WaypointSpacing = 6, Costs = { Blocked = math.huge } })
+					local ok = pcall(function() p:ComputeAsync(from, goal) end)
+					if ok and p.Status == Enum.PathStatus.Success then
+						got = {}
+						for i, w in ipairs(p:GetWaypoints()) do got[i] = w.Position end
+						break
+					end
+				end
+				if not got then local pts = ourWay(from, goal) if pts then got = {} for i, w in ipairs(pts) do got[i] = w.Position end end end
+				far.pts, far.busy, far.ptsGoal = got, false, goal
+			end)
+		end
+		if not far.pts or (far.ptsGoal - goal).Magnitude > 25 then return nil end
+		-- from the point you're nearest to
+		local best, d
+		for i, p in ipairs(far.pts) do local x = ((p - hrp.Position) * flat).Magnitude if not d or x < d then best, d = i, x end end
+		if not best or d > 14 then far.at = math.min(far.at, now - 2.5) return nil end
+		local out = {}
+		for i = best + 1, #far.pts do out[#out + 1] = far.pts[i] end
+		return #out > 0 and out or nil
 	end
 	local function turn(d, a) return Vector3.new(d.X * math.cos(a) - d.Z * math.sin(a), 0, d.X * math.sin(a) + d.Z * math.cos(a)) end
 	-- a step towards a point, round any attack that's in the way, or waiting in front of it until it's over
@@ -1369,6 +1542,12 @@ do
 		hum:MoveTo(Vector3.new(to.X, to.Y, to.Z))
 	end
 	local cutAt = 0
+	local freeAt, freeFor, freeIs = -10, nil, false
+	local function free(pos, goal)                           -- asked thirty times a second, worked out eight times
+		local now = os.clock()
+		if now - freeAt > 0.12 or freeFor ~= goal then freeAt, freeFor, freeIs = now, goal, E.open(pos, goal) end
+		return freeIs
+	end
 	local jamAhead                                           -- the place in front of you that turned out to be blocked
 	local jamPos, jamAt, pathOnly, loose = nil, 0, -1, 1   -- hardly getting anywhere: since when, and what's done about it
 	-- one step of the way to a place; true once within `near` studs of it
@@ -1395,7 +1574,8 @@ do
 			if path and now - path.at > 1 then
 				local w = path.pts and path.pts[path.i]
 				local ahead = ((w and w.Position or goal) - pos) * flat
-				if ahead.Magnitude > 0.5 then jamAhead = pos + ahead.Unit * 4; block(jamAhead) end
+				if ahead.Magnitude > 0.5 then jamAhead = pos + ahead.Unit * 4; block(jamAhead); E.shutCell(pos + ahead.Unit * 2.5) end
+				ownTill = now + 20
 				path = nil
 				loose = -loose
 			end
@@ -1406,7 +1586,7 @@ do
 		end
 		if stuck > 0.8 and now - hopped > 1 then hopped = now; hum.Jump = true end
 		if stuck > 2.4 and path and now - path.at > 1.5 then path = nil end
-		if stuck < 0.8 and now > pathOnly and E.open(pos, goal) then
+		if stuck < 0.8 and now > pathOnly and free(pos, goal) then
 			path = nil
 			show({ goal })
 			E.stepTo(Vector3.new(goal.X, pos.Y, goal.Z), true)
@@ -1847,7 +2027,7 @@ end
 -- from the skill itself, the size of its hit box from the game while it runs, and the last word is what your own casts hit.
 do
 	GS.class, GS.skillRange, GS.useQ, GS.useE, GS.swing, GS.useSets = "Auto-Detect", "", true, true, true, true
-	GF.CLASSES = { "Auto-Detect", "Mage", "Warrior" }
+	GF.CLASSES = { "Auto-Detect", "Mage", "Warrior", "Guardian" }
 	local SHAPES, KNOWN = { L = "line", S = "spot", A = "around", H = "hunt" }, {}
 	for name, s, r, w in string.gmatch([[
 Arrow Rain=A26/0;Blade Storm=A26/0;Chromatic Rain=A28/0;Demonic Curse=A22/0;Demonic Strike=A13/0;Earth Spikes=A28/0;
@@ -1887,6 +2067,8 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		["Chain Heal"] = { reach = 40, says = "Heals one after the other, jumping from player to player." }, ["Holy Circle"] = { reach = 37, says = "Heals everyone in a wide circle around you." },
 		Redemption = { reach = 37, says = "Heals everyone in a wide circle around you." }, ["Aura of Life"] = { reach = 23, says = "Heals everyone near you for a while." },
 		["Life Pulse"] = { reach = 60, says = "Sends out waves that heal." }, ["Life Dash"] = { reach = 60, says = "A dash that heals." }, Revitalize = { reach = 75, says = "Heals everyone around you." } }
+	-- taunts: how far they reach, from the size of their hit boxes
+	local TAUNTS = { Taunt = 38, ["Taunting Aura"] = 22, ["Guardian Call"] = 24 }
 	local SHIELDS = { ["Holy Barrier"] = true, ["Guardian's Blessing"] = true }
 	local function num(o, name)
 		local v = o:FindFirstChild(name)
@@ -1906,7 +2088,8 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		return nil
 	end
 	E.classOf = function(player)
-		local sp, pp = num(player, "spellPower") or 0, num(player, "physicalPower") or 0
+		local sp, pp, st = num(player, "spellPower") or 0, num(player, "physicalPower") or 0, num(player, "stamina") or 0
+		if st > sp and st > pp then return "Guardian", "skill points" end
 		if sp ~= pp then return sp > pp and "Mage" or "Warrior", "skill points" end
 		for _, c in ipairs(player.Character and player.Character:GetChildren() or {}) do
 			if c:IsA("Accessory") and c:FindFirstChild("Weapon") then
@@ -1916,10 +2099,21 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		return "Mage", "nothing to go by yet"
 	end
 	E.class = function()
-		if GS.class == "Mage" or GS.class == "Warrior" then return GS.class, "you picked it" end
+		if GS.class == "Mage" or GS.class == "Warrior" or GS.class == "Guardian" then return GS.class, "you picked it" end
 		return E.classOf(LocalPlayer)
 	end
 	E.isMage = function() return (E.class()) == "Mage" end
+	E.isGuardian = function() return (E.class()) == "Guardian" end
+	-- The power you hit with. A guardian's points are in stamina, so for one it's whatever the weapon is made for.
+	E.side = function()
+		local c = E.class()
+		if c ~= "Guardian" then return c end
+		local sp, pp = E.value("spellPower", 0), E.value("physicalPower", 0)
+		if sp ~= pp then return sp > pp and "Mage" or "Warrior" end
+		local w = E.weapon()
+		return w and (num(w, "spellPower") or 0) > (num(w, "physicalDamage") or 0) and "Mage" or "Warrior"
+	end
+	E.bySpell = function() return E.side() == "Mage" end
 	GF.classLine = function()
 		local c, why = E.class()
 		return ("%s (%s: %d spell, %d physical, %d stamina)"):format(c, why, E.value("spellPower", 0), E.value("physicalPower", 0), E.value("stamina", 0))
@@ -1977,6 +2171,7 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		if i.kind == "heal" then i.heal = HEALS[name] or { reach = 35 } end
 		local k = KNOWN[name]
 		i.known = k ~= nil
+		if TAUNTS[name] then k = { shape = "around", reach = TAUNTS[name], width = 0 }; i.known, i.kind = true, "taunt" end
 		if k then i.shape, i.reach, i.width = k.shape, k.reach, k.width
 		elseif string.find(low, "around", 1, true) or string.find(low, "nearby", 1, true) then i.shape, i.reach = "around", 16 end
 		-- the game's own words win: what it says goes off in front of you has to be aimed
@@ -2082,8 +2277,8 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 	local KINDS = {
 		buff = "Makes your next hits stronger. Kenan casts it right before a hard-hitting skill, when that will hit a group or something tough.",
 		heal = "Heals. Attacks come first: Kenan only uses it below the health you set, while no attack is ready, or at once when you're about to die.",
-		shield = "Protects. Kenan casts it when a boss or several enemies are on you and you've lost health.",
-		taunt = "Makes enemies go for you. Kenan only uses it when you're the one in front, to keep them off the others.",
+		shield = "Protects. Kenan casts it when a boss or several enemies are on you and you've lost health; a guardian already when the group arrives.",
+		taunt = "Makes enemies go for you. Kenan uses it when you're the one in front: to pull in those that haven't come yet, and to get them off the others.",
 		help = "Kenan casts it when enemies are close.",
 	}
 	E.explain = function(name, tool)
@@ -2096,7 +2291,7 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		elseif i.kind == "heal" then s = (i.heal.says or "Heals.") .. " Attacks come first: Kenan uses it on you, or someone in its reach, below the health you set, " .. (i.lasts > 1.5 and "and only when somebody is about to die, because it keeps you from hitting." or "while no attack is ready, or at once when somebody is about to die.")
 		else s = KINDS[i.kind] end
 		if i.lasts > 1 then s = s .. (" You're busy with it for %s s; Kenan keeps it on the target."):format((string.format("%.1f", i.lasts):gsub("%.0$", ""))) end
-		if i.side and i.kind == "spell" then s = s .. (" It goes by %s power."):format(i.side == "Mage" and "spell" or "physical") .. (i.side ~= E.class() and " That's not your class, so it's weak for you." or "") end
+		if i.side and i.kind == "spell" then s = s .. (" It goes by %s power."):format(i.side == "Mage" and "spell" or "physical") .. (i.side ~= E.side() and " That's not your class, so it's weak for you." or "") end
 		return s, i
 	end
 	GF.skillLine = function(n)
@@ -2165,23 +2360,32 @@ do
 			local hum, hrp = ch and ch:FindFirstChildOfClass("Humanoid"), ch and ch:FindFirstChild("HumanoidRootPart")
 			local function stat(n) local v = p:FindFirstChild(n) return v and v:IsA("ValueBase") and tonumber(v.Value) or 0 end
 			local class = p == LocalPlayer and E.class() or E.classOf(p)
-			list[#list + 1] = { p = p, id = p.UserId, name = p.Name, mage = class == "Mage", alive = hum ~= nil and hrp ~= nil and hum.Health > 0, hrp = hrp,
+			list[#list + 1] = { p = p, id = p.UserId, name = p.Name, class = class, mage = class == "Mage", guard = class == "Guardian", alive = hum ~= nil and hrp ~= nil and hum.Health > 0, hrp = hrp,
 				pos = hrp and hrp.Position, hp = hum and hum.Health / math.max(hum.MaxHealth, 1) or 0, most = hum and hum.MaxHealth or 0,
 				stamina = stat("stamina"), heals = (has(p, "heal")), linked = notes[p.UserId] ~= nil }
 		end
 		table.sort(list, function(a, b)
+			if a.guard ~= b.guard then return a.guard end
 			if a.mage ~= b.mage then return not a.mage end
 			if a.stamina ~= b.stamina then return a.stamina > b.stamina end
 			return a.id < b.id
 		end)
-		P.tank = nil
+		P.tank, P.trainer = nil, nil
 		local warriors, mages = 0, 0
 		for i, m in ipairs(list) do
 			m.rank = i
 			if m.alive and not m.mage and not P.tank and #list > 1 then P.tank = m end
+			-- who gathers the enemies: the guardian, without one whoever can take it best
+			-- (among those without one, whoever can take the most: a strong mage rather than a warrior a fifth its size)
+			if m.alive then
+				m.tough = m.guard and 1e9 + m.most or m.most * (m.mage and 1 or 1.3)
+				if #list == 1 or not P.trainer or m.tough > P.trainer.tough * 1.05 then P.trainer = m end
+			end
 			if m.mage then mages += 1; m.slot = mages else warriors += 1; m.slot = warriors end
-			m.role = m == P.tank and "in front" or m.heals and "healer" or m.mage and "back row" or "close up"
 			if m.p == LocalPlayer then P.me = m end
+		end
+		for _, m in ipairs(list) do
+			m.role = m == P.trainer and #list > 1 and (m.mage and "gathers enemies" or "in front, gathers enemies") or m == P.tank and "in front" or m.heals and "healer" or m.mage and "back row" or "close up"
 		end
 		P.list, P.n, P.mages, P.warriors = list, #list, mages, warriors
 		return P
@@ -2255,7 +2459,7 @@ do
 			if m.alive and m.p ~= LocalPlayer then
 				local d, apart = ((place - m.pos) * flat).Magnitude, ((m.pos - pos) * flat).Magnitude
 				if apart > 55 and d > mine + 20 then why = "waiting for " .. m.name
-				elseif m == P.tank and P.me.mage and d > mine - 6 and apart < 40 then why = "letting " .. m.name .. " go first" end
+				elseif m == P.trainer and d > mine - 6 and apart < 40 then why = "letting " .. m.name .. " go first" end
 			end
 		end
 		if not why then return nil end
@@ -2389,7 +2593,7 @@ do
 		if hum then mostHp = hum.MaxHealth end
 		local d = { t = os.time(), name = LocalPlayer.Name, job = game.JobId, place = game.PlaceId, doing = GF.farmText, level = E.stat("Level"), hp = mostHp,
 			opens = GS.autoQueue, leads = GS.leader == LocalPlayer.Name, lone = not GS.joinLeader, follows = lead and lead.id or 0,
-			room = P.ownRoom(), skip = P.skip }
+			room = P.ownRoom(), skip = P.skip, sends = E.sends and E.sends() or false }
 		for _, k in ipairs({ "heal", "taunt", "shield", "buff" }) do local yes, ready = has(LocalPlayer, k) if yes then d[k] = ready end end
 		pcall(writefile, noteFile(LocalPlayer.UserId), HttpService:JSONEncode(d))
 		table.clear(notes)
@@ -2415,7 +2619,7 @@ do
 				local yes, ready = has(m.p, k)
 				if yes then can[#can + 1] = k .. (ready and " ready" or " on cooldown") end
 			end
-			t[#t + 1] = ("%d.  %s%s: %s, %s, %s%s%s"):format(i, m.name, m.p == LocalPlayer and " (you)" or "", m.mage and "Mage" or "Warrior", m.role,
+			t[#t + 1] = ("%d.  %s%s: %s, %s, %s%s%s"):format(i, m.name, m.p == LocalPlayer and " (you)" or "", m.class, m.role,
 				m.alive and math.floor(m.hp * 100) .. "% health" or "down", #can > 0 and ", " .. table.concat(can, ", ") or "", m.linked and ", linked" or "")
 		end
 		return table.concat(t, "\n")
@@ -2488,6 +2692,10 @@ do
 	local spare                                              -- a heal that would do somebody good, for when there's nothing to hit with
 	local healedAt, sinceHeal = -100, 99                     -- the last heal, and how many attacks since
 	E.heals, E.hits = 0, 0
+	GS.train, GS.trainMost, GS.bigHits = true, 10, 5
+	-- who's gathered and who isn't yet: worked out anew every step, see "gathering"
+	local train = { on = false, n = 0, asleep = {}, near = nil, rest = -100, since = nil, grewAt = 0, limit = 99, full = 0, low = 1 }
+	E.train = train
 	local function attacked() sinceHeal += 1; E.hits += 1 end
 
 	-- what a cast did ----------------------------------------------------------------------------------------------------
@@ -2610,7 +2818,7 @@ do
 	local function rateOf(name)
 		local i = E.skill(name)
 		if i.kind ~= "spell" then return 0 end
-		return i.dmg / math.max(i.cd, 1) * (i.side and i.side ~= E.class() and 0.3 or 1)
+		return i.dmg / math.max(i.cd, 1) * (i.side and i.side ~= E.side() and 0.3 or 1)
 	end
 	-- is there an attack in any slot, in this set or the other?
 	local function armed()
@@ -2654,7 +2862,7 @@ do
 					local gain, loss = 0, mine and rateOf(mine) * i.cd or 0
 					for s, n in pairs(homeKit.names) do if s ~= slot and left[s] < 1 then gain += rateOf(n) * 8 * (i.power or 0.8) end end
 					if gain > loss * 1.1 then return slot end
-				elseif i.kind == "spell" and not ready and rateOf(name) > (mine and rateOf(mine) or 0) * 1.3 and main.d <= E.reachOf(i) and main.seen then return slot end
+				elseif i.kind == "spell" and not ready and not (mine and E.isGuardian() and (E.skill(mine).kind == "taunt" or E.skill(mine).kind == "shield")) and rateOf(name) > (mine and rateOf(mine) or 0) * 1.3 and main.d <= E.reachOf(i) and main.seen then return slot end
 			end
 		end
 		return nil
@@ -2668,7 +2876,10 @@ do
 		local left, on = { q = 0, e = 0 }, {}
 		for _, a in ipairs(abil) do left[a.slot] = a.left; on[a.slot] = a.name end
 		local function same(t) return t and t.q == on.q and t.e == on.e end
-		local function worthOf(t) return (t.q and rateOf(t.q) or 0) + (t.e and rateOf(t.e) or 0) end
+		-- a guardian's home is where its taunt and barrier are
+		local guard = E.isGuardian()
+		local function one1(n) local kd = n and E.skill(n).kind return n and rateOf(n) + (guard and (kd == "taunt" or kd == "shield") and 1e6 or 0) or 0 end
+		local function worthOf(t) return one1(t.q) + one1(t.e) end
 		homeKit = { names = on }
 		if not (same(one) or same(two)) or not next(one) or not next(two) then for k, a in ipairs(abil) do homeKit[k] = a end return abil end
 		local home, away = one, two
@@ -2703,6 +2914,42 @@ do
 	-- which skill now, if any --------------------------------------------------------------------------------------------
 	-- Everything that's ready is worked out for where you stand, and the one that does most goes. A buff goes first when the
 	-- hit after it is worth it; shields and taunts when there's something to protect from.
+	-- The big ones, with a long cooldown and a wide area, aren't spent on one enemy while more could be in it: they wait for
+	-- the group. How long that pays off goes by the cooldown: one out of five is worth a long wait, four out of five hardly any.
+	local bigSince, held = {}, {}
+	local function waitForMore(a, p, list, frac)
+		local i, now = a.i, os.clock()
+		if GS.bigHits < 2 or i.cd < 5 or (i.shape == "line" and i.width < 8) then return false end
+		if not bigSince[a.name] then bigSince[a.name] = now end
+		local all, lone = 0, true
+		for _, f in ipairs(list) do
+			if f.boss and f.d < 80 then return false end
+			if f.d < 75 and f.awake or (train.on or train.theirs) and not f.awake and f.d < 100 then all += 1 end
+		end
+		for _, o in ipairs(homeKit) do if o.kind == "spell" and o.name ~= a.name then lone = false end end
+		local want = math.min(GS.bigHits, all)
+		if p.n >= want then return false end
+		if frac < 0.5 and list[1].d < 18 and p.n >= 2 then return false end           -- in trouble: whatever it hits helps
+		local patience = math.min(i.cd * (want / p.n - 1), 14) * (lone and 0.35 or 1)
+		return now - bigSince[a.name] < patience
+	end
+	local function pullable(f, r) return f.d <= r and f.m:GetAttribute("TauntImmune") ~= true end
+	-- a taunt: to pull in who's still standing around while you gather, and to get them off the others
+	local function tauntNow(a, list)
+		local P, r = E.party, E.reachOf(a.i)
+		if P.active() and P.trainer and P.trainer.p ~= LocalPlayer then return false end
+		local n, sleepers, stolen = 0, 0, 0
+		for _, f in ipairs(list) do
+			if f.d > r then break end
+			if pullable(f, r) then
+				n += 1
+				if not f.awake then sleepers += 1 end
+				if P.active() then for _, m in ipairs(P.list) do if m.alive and m.p ~= LocalPlayer and level(m.pos - f.pos) < f.d - 3 then stolen += 1 break end end end
+			end
+		end
+		if train.on and sleepers >= 1 then return true end
+		return P.active() and (stolen >= 1 or n >= 2)
+	end
 	local function attack(ch, hrp, abil, list, main, frac, mage)
 		local now, pos = os.clock(), hrp.Position
 		if busyCasting(ch) or now - castAt < 0.2 then return true end
@@ -2713,10 +2960,22 @@ do
 					-- once it's turning for one, it stays with it as long as that still hits something
 					local mine = cue and cue.name == a.name and now - cue.at < 0.8
 					local p = mine and plan(a, pos, list, main, cue.m) or plan(a, pos, list, main)
+					-- gathering: a shot from afar would only wake the one it hits; walked up to, the whole group comes
+					if p and train.on and not mine then
+						local up = false
+						for _, g in ipairs(list) do if g.awake and table.find(p.who, g.m) then up = true break end end
+						if not up then p = nil end
+					end
+					held[a.name] = p ~= nil and not mine and waitForMore(a, p, list, frac) or nil
+					if held[a.name] then
+						p = nil
+						GF.nextText = a.name .. ": waiting for more of them"
+					end
 					if p and (mine or not best or p.score > best.score) and not (best and cue and cue.name == bestA.name and now - cue.at < 0.8) then best, bestA = p, a end
 				elseif a.left < 0.5 and aims(a.i) and not hold then
 					E.look(main.pos, 0.2)                     -- nearly ready: already face them
 				end
+				if a.left > 0.3 then bigSince[a.name], held[a.name] = nil, nil end
 				if a.left <= 0.6 then soon = true; if a.left > 0 then cooling = true end end
 			elseif a.kind == "buff" and a.left <= 0 then buff = a end
 		end
@@ -2724,8 +2983,11 @@ do
 		for _, f in ipairs(list) do if f.d < 16 then crowd += 1 end end
 		for _, a in ipairs(abil) do
 			if a.left <= 0 then
-				if a.kind == "shield" and frac < 0.85 and (crowd >= 2 or main.boss) then GF.nextText = a.name .. ": protecting" return cast(a, hrp)
-				elseif a.kind == "taunt" and crowd >= 1 and E.party.active() and E.party.tank and E.party.tank.p == LocalPlayer then GF.nextText = a.name .. ": keeping them on you" return cast(a, hrp)
+				if a.kind == "shield" and (frac < 0.85 or E.isGuardian()) and (crowd >= 2 or main.boss and main.d < 30) then GF.nextText = a.name .. ": protecting" return cast(a, hrp)
+				elseif a.kind == "taunt" and tauntNow(a, list) then
+					if aims(a.i) then E.look(main.pos, 0.4) if not E.aimed(main.pos) then return true end end
+					GF.nextText = a.name .. (train.on and ": pulling them in" or ": keeping them on you")
+					return cast(a, hrp)
 				elseif a.kind == "help" and crowd >= 1 then GF.nextText = a.name return cast(a, hrp) end
 			end
 		end
@@ -2895,13 +3157,18 @@ do
 		for _, f in ipairs(list) do
 			f.d = level(f.pos - pos)
 			local l = lastAt[f.m]
-			if not l then lastAt[f.m] = { p = f.pos, t = now, v = Vector3.zero }
+			if not l then l = { p = f.pos, t = now, v = Vector3.zero, home = f.pos } lastAt[f.m] = l
 			elseif now - l.t > 0.12 then
 				l.v = (f.pos - l.p) / (now - l.t) * flat
 				if l.v.Magnitude > 60 then l.v = Vector3.zero end
 				l.p, l.t = f.pos, now
 			end
-			f.vel = lastAt[f.m].v
+			f.vel = l.v
+			-- Each one stands where it is until you come within about 50 studs or hit it; from then on it follows for good
+			if not l.awake and (f.boss or f.hurtAt > 0 or level(f.pos - l.home) > 3 or f.hum.Health < f.hum.MaxHealth - 1) then l.awake = true end
+			-- near it for a second and it still stands there: one that never walks, nothing to fetch
+			if f.d > 42 then l.close = nil elseif not l.awake then l.close = l.close or now if now - l.close > 1 then l.awake, l.stays = true, true end end
+			f.awake, f.stays = l.awake == true, l.stays == true
 		end
 		table.sort(list, function(a, b) return a.d < b.d end)
 	end
@@ -2951,26 +3218,6 @@ do
 	end
 	local ranDir, ranCurve, ranAngle, kiteAt, kiteTo = nil, nil, 0, -10, nil
 	local function pickWay(w) ranDir, ranCurve, ranAngle, kiteTo = w.d, w.curve, math.atan2(w.d.Z, w.d.X), w.to end
-	-- Is there floor to stand on and room for a body? Looked up in squares of three studs, remembered for a few seconds
-	-- (doors open, walls come down).
-	local squares, squareN = {}, 0
-	local shutSquare                                         -- what you pushed against without getting anywhere counts as wall
-	local function floorAt(x, z, y)
-		local cx, cz = math.floor(x / 3), math.floor(z / 3)
-		local key = (cx + 20000) * 40000 + cz + 20000
-		local s, now = squares[key], os.clock()
-		if s and now < s.till and math.abs(s.y - y) < 5 then return s.ok end
-		local mid = Vector3.new(cx * 3 + 1.5, y, cz * 3 + 1.5)
-		local ok = Workspace:Raycast(mid, Vector3.new(0, -9, 0), E.ray) ~= nil
-			and not Workspace:Raycast(mid + Vector3.new(-2, -1.2, 0), Vector3.new(4, 0, 0), E.ray)
-			and not Workspace:Raycast(mid + Vector3.new(0, -1.2, -2), Vector3.new(0, 0, 4), E.ray)
-			and not Workspace:Raycast(mid + Vector3.new(-2, -2.3, 0), Vector3.new(4, 0, 0), E.ray)
-			and not Workspace:Raycast(mid + Vector3.new(0, -2.3, -2), Vector3.new(0, 0, 4), E.ray)
-		if squareN > 6000 then table.clear(squares); squareN = 0 end
-		if not s then squareN += 1 end
-		squares[key] = { ok = ok, y = y, till = now + 5 + (cx + cz) % 4 }
-		return ok
-	end
 	-- the way you came, a point every few studs; going back over it shortens it again
 	local crumbs = {}
 	local function drop(pos)
@@ -2987,22 +3234,28 @@ do
 		local now = os.clock()
 		if now - kiteAt < 0.15 and kiteTo then return kiteTo end
 		kiteAt = now
-		local me, foes, asleep = E.speed() * 0.95, {}, {}
+		local me, foes, asleep, sleeping = E.speed() * 0.95, {}, {}, 0
 		for _, f in ipairs(list) do
 			if f.d > 110 then break end
 			local k = foeInfo(f)
-			-- a group further off that hasn't noticed you: don't run into it as well
-			if f.d > 38 and level(f.vel or Vector3.zero) < 2 then asleep[#asleep + 1] = f.pos
-			elseif f.d <= 55 and #foes < 8 then
+			-- a group further off that hasn't noticed you: don't run into it as well, unless you're gathering them
+			if train.on and not f.awake then
+				if sleeping < 6 and f.d < 100 then
+					sleeping += 1
+					foes[#foes + 1] = { x = f.pos.X, z = f.pos.Z, v = k.ranged and 2 or math.max(f.hum.WalkSpeed, 8), r = k.reach, asleep = true }
+				end
+			elseif f.d > 38 and level(f.vel or Vector3.zero) < 2 then asleep[#asleep + 1] = f.pos
+			elseif f.d <= 55 and #foes - sleeping < 8 then
 				foes[#foes + 1] = { x = f.pos.X, z = f.pos.Z, v = k.ranged and 2 or math.max(f.hum.WalkSpeed, level(f.vel or Vector3.zero), 8), r = k.reach }
 			end
 		end
-		local STEP, LONG = 0.25, 20
-		local ex, ez = {}, {}
+		-- how much air it wants: while gathering just enough not to be hit, so there's something left for getting on
+		local STEP, LONG, room = 0.25, 20, sleeping > 0 and 7 or 16
+		local ex, ez, up = {}, {}, {}
 		-- five seconds of `steer(x, z, n)`, which says where the next step goes (or nil: standing still)
 		local function play(steer)
 			local x, z, ax, az = pos.X, pos.Z, pos.X, pos.Z
-			for i, f in ipairs(foes) do ex[i], ez[i] = f.x, f.z end
+			for i, f in ipairs(foes) do ex[i], ez[i], up[i] = f.x, f.z, not f.asleep end
 			local worst, last, sum = 99, 99, 0
 			for n = 1, LONG do
 				local nx, nz = steer(x, z, n)
@@ -3012,21 +3265,31 @@ do
 				for i, f in ipairs(foes) do
 					local dx, dz = x - ex[i], z - ez[i]
 					local d = math.sqrt(dx * dx + dz * dz)
-					local s = math.min(f.v * STEP, math.max(d - 2, 0))
+					if not up[i] and d < 47 then up[i] = true end
+					local s = up[i] and math.min(f.v * STEP, math.max(d - 2, 0)) or 0
 					if d > 0.01 then ex[i] += dx / d * s; ez[i] += dz / d * s end
 					last = math.min(last, d - s - f.r)
 				end
 				-- what goes wrong soon counts more than what may go wrong in five seconds
 				worst = math.min(worst, last + n * 0.25)
-				sum += math.min(last, 16)
+				sum += math.min(last, room)
 			end
-			local s = math.min(worst, 16) * 10 + sum / LONG * 6 + math.min(last, 25) * 2
-			s -= math.max(math.sqrt((x - t.pos.X) ^ 2 + (z - t.pos.Z) ^ 2) - keep - 8, 0)       -- still in reach to hit something
+			local s = math.min(worst, room) * (sleeping > 0 and 20 or 10) + sum / LONG * 6 + math.min(last, sleeping > 0 and 8 or 25) * 2
+			if sleeping > 0 then
+				-- gathering: every one that comes along counts, and getting nearer to the next one
+				local woke, next_ = 0, nil
+				for i, f in ipairs(foes) do
+					if f.asleep then
+						if up[i] then woke += 1 else local d = math.sqrt((x - ex[i]) ^ 2 + (z - ez[i]) ^ 2) if not next_ or d < next_ then next_ = d end end
+					end
+				end
+				s += math.min(woke * 8, 40) - (woke == 0 and next_ and math.max(math.min(next_ - 46, 60), 0) * 1.2 or 0)
+			else s -= math.max(math.sqrt((x - t.pos.X) ^ 2 + (z - t.pos.Z) ^ 2) - keep - 8, 0) end       -- still in reach to hit something
 			for _, p in ipairs(asleep) do
 				local d = math.sqrt((x - p.X) ^ 2 + (z - p.Z) ^ 2)
 				if d < 56 then s -= 12 + (56 - d) * 1.5 break end
 			end
-			return s, ax, az
+			return s, ax, az, worst
 		end
 		local ways = {}
 		local function way(s, ax, az, curve)
@@ -3040,9 +3303,11 @@ do
 			ways[#ways + 1] = { s = s, d = d, to = to, curve = curve }
 		end
 		local go = me * STEP
+		local looked = E.looked
 		for i = 0, 15 do
-			for _, curve in ipairs({ 0, 0.11, -0.11, 0.24, -0.24 }) do
+			for _, curve in ipairs(E.looked - looked > 500 and { 0 } or { 0, 0.11, -0.11, 0.24, -0.24 }) do
 				local a = i * math.pi / 8 + (ranDir and ranAngle or 0)
+				local feet = pos.Y - 3
 				local s, ax, az = play(function(x, z, n)
 					if n > 1 then a += curve end
 					-- a wall: along it, to the side it's curving to first
@@ -3050,7 +3315,8 @@ do
 						for _, side in ipairs(k == 0 and { 0 } or curve < 0 and { -k, k } or { k, -k }) do
 							local b = a + side * 0.4
 							local nx, nz = x + math.cos(b) * go, z + math.sin(b) * go
-							if floorAt(nx, nz, pos.Y) then a = b return nx, nz end
+							local g = E.cell(nx, nz, feet)
+							if g then a, feet = b, g return nx, nz end
 						end
 					end
 					return nil
@@ -3065,20 +3331,29 @@ do
 			if #back > 0 or level(p - pos) > 5 then far += level(p - (back[#back] or pos)); back[#back + 1] = p end
 			if far > 75 then break end
 		end
-		if back[1] and level(back[1] - pos) < 14 then
-			local k = 1
-			for i = 2, math.min(#back, 4) do if E.open(pos, back[i]) then k = i end end
-			local s, ax, az = play(function(x, z)
+		local function along(line, k)
+			return play(function(x, z)
 				local left = go
-				while left > 0.01 and back[k] do
-					local dx, dz = back[k].X - x, back[k].Z - z
+				while left > 0.01 and line[k] do
+					local dx, dz = line[k].X - x, line[k].Z - z
 					local d = math.sqrt(dx * dx + dz * dz)
-					if d <= left then x, z = back[k].X, back[k].Z; left -= d; k += 1
+					if d <= left then x, z = line[k].X, line[k].Z; left -= d; k += 1
 					else x += dx / d * left; z += dz / d * left; left = 0 end
 				end
 				return x, z
 			end)
-			way(s + 24, ax, az, "back")
+		end
+		-- gathering: the planned way to the next group, round the walls. Preferred as long as nobody gets you on it
+		local route = sleeping > 0 and train.near and E.route(train.near.pos)
+		if route then
+			local s, ax, az, worst = along(route, 1)
+			if worst > 3 then way(s + 60, ax, az, "route") end
+		end
+		if back[1] and level(back[1] - pos) < 14 then
+			local k = 1
+			for i = 2, math.min(#back, 4) do if E.open(pos, back[i]) then k = i end end
+			local s, ax, az = along(back, k)
+			way(s + (sleeping > 0 and 4 or 24), ax, az, "back")
 		end
 		table.sort(ways, function(a, b) return a.s > b.s end)
 		kiteTo = nil
@@ -3086,12 +3361,8 @@ do
 		if not kiteTo and ways[1] then pickWay(ways[1]) end
 		return kiteTo
 	end
-	shutSquare = function(p)
-		for _, o in ipairs({ { 0, 0 }, { 1.5, 0 }, { -1.5, 0 }, { 0, 1.5 }, { 0, -1.5 } }) do
-			local key = (math.floor((p.X + o[1]) / 3) + 20000) * 40000 + math.floor((p.Z + o[2]) / 3) + 20000
-			if not squares[key] then squareN += 1 end
-			squares[key] = { ok = false, y = p.Y, till = os.clock() + 12 }
-		end
+	local function shutSquare(p)
+		E.shutCell(p)
 		ranDir, kiteTo, kiteAt = nil, nil, -10
 	end
 	local pushAt, pushFrom = 0, nil
@@ -3110,21 +3381,75 @@ do
 	local running, readySince, standTill = false, nil, -1
 	local function chased(list, keep, hrpPos)
 		local now, ready = os.clock(), false
-		for _, a in ipairs(homeKit) do if a.kind == "spell" and a.left <= 0 then ready = true end end
-		if not ready then readySince = nil else readySince = readySince or now end
+		for _, a in ipairs(homeKit) do if a.kind == "spell" and a.left <= 0 and not held[a.name] then ready = true end end
+		if not ready or train.on then readySince = nil else readySince = readySince or now end
 		if readySince and now - math.max(readySince, castAt) > 3 and now > standTill then standTill = now + 5 end
 		if castAt > standTill - 5 then standTill = math.min(standTill, castAt + 0.3) end
 		local far = math.min(math.max(GS.keepAway, math.min(keep * 0.7, 30)) * (running and 1.25 or 1), keep * 0.9)
 		if now < standTill then far = math.min(GS.keepAway * 0.8, far) end
+		if train.on then far = running and 24 or 19 end           -- they're supposed to come along
 		for _, f in ipairs(list) do
 			if f.d > 45 then break end
 			local k = foeInfo(f)
 			-- one that's already coming for you: keep the lead you have instead of waiting till it's used up
 			local v, off = f.vel or Vector3.zero, (hrpPos - f.pos) * flat
-			local mine = now >= standTill and off.Magnitude > 1 and v:Dot(off.Unit) > 6 and math.max(far, keep * 0.95) or far
+			local mine = now >= standTill and not train.on and off.Magnitude > 1 and v:Dot(off.Unit) > 6 and math.max(far, keep * 0.95) or far
 			if not k.ranged and f.d < mine + k.reach - 8 and (f.seen ~= false or f.d < 18) then running = true return f end
 		end
 		running, ranDir = false, nil
+		return nil
+	end
+
+	-- gathering ("training") ---------------------------------------------------------------------------------------------
+	-- One of the party runs past the groups, near enough that they come along, until they're one big bunch behind it; that's
+	-- when the area skills are worth it. The guardian does it, without one a warrior, without one a mage; alone it's you.
+	local skipped = setmetatable({}, { __mode = "k" })       -- enemies that couldn't be fetched -> until when
+	local function planTrain(list, pos, frac)
+		local now, P = os.clock(), E.party
+		local guard = E.isGuardian()
+		local mine = not P.active() or P.trainer ~= nil and P.trainer.p == LocalPlayer
+		local n, boss, rooms, shoot = 0, false, {}, 0
+		for _, f in ipairs(list) do
+			if f.awake and not f.stays and f.d < 80 then n += 1; if foeInfo(f).ranged then shoot += 1 end rooms[f.m.Parent or f.m] = true; if f.boss then boss = true end end
+		end
+		if list[1] then rooms[list[1].m.Parent or list[1].m] = true end
+		table.clear(train.asleep)
+		for _, f in ipairs(list) do
+			if not f.awake and not f.boss and f.d < 115 and rooms[f.m.Parent or f.m] and math.abs(f.pos.Y - pos.Y) < 16 and (skipped[f.m] or 0) < now then train.asleep[#train.asleep + 1] = f end
+		end
+		if n > train.n then train.grewAt = now end
+		-- it learns how many it can handle: fewer after dying of it, one more each time a big group was no trouble
+		train.low = n > 0 and math.min(train.low, frac) or 1
+		if n == 0 and train.full >= math.min(train.limit, GS.trainMost) and train.was and train.was > 0.7 then train.limit = math.min(train.limit + 1, 99) end
+		train.was = n > 0 and train.low or nil
+		train.full = n > 0 and math.max(train.full, n) or 0
+		train.n = n
+		-- a guardian with friends takes more, a warrior, who has to get right among them, fewer
+		local most = math.max(math.min(GS.trainMost, train.limit), 2) * (guard and P.active() and 1.5 or guard and 1 or E.isMage() and 1 or 0.6)
+		local enough = frac < (guard and 0.4 or E.isMage() and 0.55 or 0.65)
+		-- shooters don't come along, they stand back and fire: up close, two of them are reason enough to start fighting
+		if shoot >= 2 and not E.isMage() and not guard then enough = true end
+		local on = GS.train and mine and not boss and not retreating and not enough and #train.asleep > 0 and n < most and now > train.rest
+		if not on or n == 0 then train.since = nil else train.since = train.since or now end
+		if on and n > 0 and (now - math.max(train.grewAt, train.since) > 12 or now - train.since > 40) then
+			-- nobody new for a while: what's still standing there can't be fetched from here
+			if now - train.grewAt > 12 then skipped[train.asleep[1].m] = now + 30 end
+			train.rest, on = now + 8, false
+		end
+		train.on = on
+		train.near = train.asleep[1]
+	end
+	-- everyone who isn't gathering leaves the sleeping ones alone and stays near the one who does, for fifteen seconds at most
+	local waitFrom, onMyOwn = nil, -1
+	local function leaveToTrainer(list, pos)
+		local P = E.party
+		train.theirs = false
+		if not (GS.train and P.active()) or not P.trainer or P.trainer.p == LocalPlayer or not P.trainer.alive or os.clock() < onMyOwn or level(P.trainer.pos - pos) > 140 then waitFrom = nil return list end
+		local up = {}
+		for _, f in ipairs(list) do if f.awake or f.d < 20 then up[#up + 1] = f elseif level(f.pos - P.trainer.pos) < 100 then train.theirs = true end end
+		if #up > 0 then waitFrom = nil return up end
+		waitFrom = waitFrom or os.clock()
+		if os.clock() - waitFrom > 15 then train.theirs, onMyOwn = false, os.clock() + 60 return list end      -- nothing's coming of it
 		return nil
 	end
 
@@ -3157,7 +3482,8 @@ do
 		local name = t.m.Name
 		local from = not (bare and close) and chased(list, keep, pos)
 		if from then
-			GF.farmText = ("%s %s (%d left)"):format(retreating and "hurt, running from" or "keeping away from", from.m.Name, #list)
+			GF.farmText = train.on and ("gathering them: %d with you, %d to fetch"):format(train.n, #train.asleep)
+				or ("%s %s (%d left)"):format(retreating and "hurt, running from" or "keeping away from", from.m.Name, #list)
 			local to = kite(pos, list, t, keep)
 			if to then
 				moving = true
@@ -3167,10 +3493,17 @@ do
 				return
 			end
 		end
+		if train.on and train.n > 0 and train.near.d > 36 then
+			GF.farmText = ("gathering them: %d with you, %d to fetch"):format(train.n, #train.asleep)
+			moving = true
+			E.walk(train.near.pos, 34)
+			return
+		end
 		if retreating or (near.d < GS.keepAway * 0.7 and keep > 9) then GF.farmText = (retreating and "hurt, keeping away from " or "backing away from ") .. near.m.Name
 		else GF.farmText = ("%s %s from %d studs (%d left)"):format(t.d > keep + 10 and "walking to" or "fighting", name, math.floor(t.d), #list) end
 		-- never stop short of where the skill reaches: up to there it's walked along a planned way, not guessed
 		local enough = a and math.min(keep + 10, E.reachOf(a.i) - 3) or keep + 10
+		if train.on and not t.awake then enough = math.min(enough, 36) end            -- near enough that the whole group wakes
 		if (not retreating or t.d > enough + 15) and (t.d > enough or not t.seen) then
 			moving = true
 			E.walk(t.pos, t.seen and math.max(math.min(keep, enough) - 2, 3) or 2)
@@ -3190,13 +3523,26 @@ do
 		local over = math.min(GS.floatHeight + (E.lift or 0), E.headroom(t.pos + UP, 14))
 		local air = GS.float and not E.grounded and over >= 2.5
 		local near = list[1]
-		if air and t.seen and t.d < (E.flying() and 20 or 12) then
+		-- in front: first run past the groups that aren't here yet, then fight all of them at once
+		if train.on and not E.flying() and (train.n > 0 or train.near.d > 12) then
+			local dodging = dodge(pos)
+			attack(ch, hrp, abil, list, t, frac, false)
+			if dodging then return end
+			GF.farmText = ("gathering them: %d with you, %d to fetch"):format(train.n, #train.asleep)
+			moving = true
+			local to = chased(list, 30, pos) and kite(pos, list, t, 30)
+			if to then E.stepTo(to); pushing(pos, to) else E.walk(train.near.pos, 36) end
+			return
+		end
+		if air and t.seen and t.d < ((E.flying() or train.n >= 4) and 20 or 12) then
 			local angle = E.party.angle(t.pos)
 			local back = (pos - t.pos) * flat
 			angle = angle or (back.Magnitude > 0.5 and math.atan2(back.Z, back.X) or 0)
 			local h = over
 			if retreating then h = math.min(over + 5, E.headroom(t.pos + UP, over + 6)) end
 			local goal = t.pos + Vector3.new(math.cos(angle) * 2.5, h, math.sin(angle) * 2.5)
+			-- a whole bunch coming: up first, then over them, not through them
+			if train.n >= 3 and pos.Y < t.pos.Y + h - 2 then goal = Vector3.new(pos.X, t.pos.Y + h, pos.Z) end
 			-- a small hop up clears a swing; anything bigger is left sideways, not by going up and up
 			local out = GS.dodge and E.wayOut(pos, true)
 			if out and out.Y - pos.Y > 4 then
@@ -3245,7 +3591,11 @@ do
 		if E.inLobby() then GF.farmText = "waiting for a dungeon" return end
 		if not E.inDungeon() then GF.farmText = "waiting for the dungeon to start" stop() return end
 		local ch, hum, hrp = E.me()
-		if not ch then GF.farmText = "waiting to respawn" moving = false return end
+		if not ch then
+			if train.full >= 4 then train.limit = math.max(math.min(GS.trainMost, train.limit, train.full) - 2, 3) end
+			train.full, train.n, train.was = 0, 0, nil
+			GF.farmText = "waiting to respawn" moving = false return
+		end
 		if steering() then
 			if E.flying() then E.land() end
 			GF.farmText = "you're steering"
@@ -3281,6 +3631,16 @@ do
 			return
 		end
 		ready(list, pos)
+		planTrain(list, pos, hum.Health / math.max(hum.MaxHealth, 1))
+		list = leaveToTrainer(list, pos)
+		if not list then
+			if E.flying() then E.land() end
+			if dodge(pos) then return end
+			local tr = E.party.trainer
+			GF.farmText = "waiting while " .. tr.name .. " gathers them"
+			if level(tr.pos - pos) > (E.isMage() and 34 or 20) then moving = true; E.walk(tr.pos, E.isMage() and 30 or 16) else stop() end
+			return
+		end
 		holdAim(ch, list)
 		if cue and now - cue.at > 1 then cue = nil end
 		local abil = E.abilities()
@@ -3338,6 +3698,14 @@ do
 		local keep, a = stance(#homeKit > 0 and homeKit or E.abilities(), E.isMage())
 		if E.isMage() then return a and ("stands back, about %d studs, for %s"):format(math.floor(keep), a.name) or "no attack skill in your slots: can only use the staff" end
 		return GS.float and (E.grounded and "on the ground in this dungeon" or ("walks up, floats %.1f studs over the enemy"):format(math.max(GS.floatHeight + (E.lift or 0), 2.5))) or "walks up and fights on the ground"
+	end
+	GF.trainLine = function()
+		if not GS.train then return "off" end
+		local P = E.party
+		if P.active() and P.trainer and P.trainer.p ~= LocalPlayer then return P.trainer.name .. " gathers, you hit the group" end
+		local most = math.max(math.min(GS.trainMost, train.limit), 2)
+		if E.inLobby() or train.n == 0 and not train.on then return ("you gather, up to %d"):format(most) end
+		return ("%d with you, %d to fetch, up to %d"):format(train.n, #train.asleep, most)
 	end
 	GF.serverLine = function()
 		return ("put you back %d time%s, %d blink%s%s"):format(E.pulls, E.pulls == 1 and "" or "s", E.blinks, E.blinks == 1 and "" or "s",
@@ -3874,9 +4242,12 @@ do
 	local costs, c0 = { [0] = 100 }, 100
 	for n = 1, 466 do c0 = (c0 * 1.06 + 50 - c0 > 220) and c0 + 220 or c0 * 1.06 + 50 costs[n] = math.floor(math.min(c0, 100000)) end
 	local function upgradeCost(n) return costs[n] or 100000 end
-	-- What one upgrade adds, measured in the game: the same amount every time, 10 on a weapon and 2 on armor. Corrected by
-	-- what your own upgrades bring, should that ever be different.
-	local GAIN = { weapons = 10, chests = 2, helmets = 2 }
+	-- What one upgrade adds: five percent of what it is by then, at least 1 and at most 10. Worked out from upgrades made in
+	-- the game (54 to 240 in 34, 22 to 139 in 47, 689 to 829 in 14), and it fits every one of them exactly.
+	local function step(v) return math.clamp(math.floor(v * 0.05), 1, 10) end
+	local function grown(v, n) for _ = 1, n do v += step(v) end return v end
+	-- A guardian lives off health: armor goes by it and is upgraded in it (the game allows that on armor only)
+	local function tanky(kind) return kind ~= "weapons" and E.isGuardian() end
 	local noUpgrades = -1000                                 -- when the game last refused
 	local function upgrading() return GS.upgradeGear and os.clock() - noUpgrades > 300 end
 	-- upgrades an item still has room for and you have the gold for
@@ -3888,22 +4259,23 @@ do
 	-- How good a piece is for your class: the power you use, and a little for the health on it. With Auto Upgrade it's what it
 	-- will be once upgraded that counts: a plain new staff with room for a hundred upgrades beats an old one that's full.
 	local function score(it, mage, kind)
+		if kind and tanky(kind) then return grown(tonumber(it.health) or 0, upgrading() and roomFor(it) or 0) + power(it, mage) * 0.3 end
 		local p = power(it, mage)
-		if kind and upgrading() then p += roomFor(it) * GAIN[kind] end
+		if kind and upgrading() then p = grown(p, roomFor(it)) end
 		return p + (tonumber(it.health) or 0) * (mage and 0.05 or 0.12)
 	end
 	-- for the report: how much better a piece is than what you wear, or nil; and whether Auto Sell would take it
 	E.betterBy = function(kind, it)
-		local mage = E.isMage()
+		local mage = E.bySpell()
 		local on = worn(bag and bag[kind])
-		if not GAIN[kind] then return nil end
+		if kind == "abilities" then return nil end
 		local a, b = score(it, mage, kind), on and score(on, mage, kind) or 0
 		return a > b * 1.001 and (b > 0 and ("%d%%"):format(math.floor((a / b - 1) * 100 + 0.5)) or "much") or nil
 	end
 	E.willSell = function(kind, it)
 		if not GS.autoSell or rank(it) > (RANK[GS.sellUpTo] or 1) then return false end
 		if kind == "abilities" then return GS.sellAbilities end
-		local mage = E.isMage()
+		local mage = E.bySpell()
 		local on = worn(bag and bag[kind])
 		return on ~= nil and it.equipped == false and power(it, mage) <= power(on, mage) and score(it, mage, kind) <= score(on, mage, kind)
 	end
@@ -3921,7 +4293,7 @@ do
 	-- does something better wait that could only be put on in the lobby?
 	E.gearWaiting = function()
 		if not GS.autoEquip or not E.bag() then return false end
-		for _, k in ipairs(KINDS) do if better(k[1], E.isMage(), E.stat("Level")) then return true end end
+		for _, k in ipairs(KINDS) do if better(k[1], E.bySpell(), E.stat("Level")) then return true end end
 		return false
 	end
 	-- put on whatever is better than what you wear, piece by piece, wherever the game lets you
@@ -3930,7 +4302,7 @@ do
 		if not E.bag(true) then return false end
 		local did, left = {}, {}
 		for _, k in ipairs(KINDS) do
-			local it, key = better(k[1], E.isMage(), E.stat("Level"))
+			local it, key = better(k[1], E.bySpell(), E.stat("Level"))
 			if it then
 				E.ask("equipItem", k[2], id(key))
 				task.wait(0.4)
@@ -3975,7 +4347,8 @@ do
 	E.pickSkills = function()
 		local b = E.bag(true)
 		if not b then return end
-		local class, level, did = E.class(), E.stat("Level"), {}
+		local class, level, did = E.side(), E.stat("Level"), {}
+		local guard = E.isGuardian()
 		-- With no attack in either set you only heal or buff. If you own an attack of your class it goes in: in an empty slot if there
 		-- is one, else over the second heal, else over the one that isn't a heal.
 		local function inSlot(slot) for _, it in pairs(b.abilities or {}) do if type(it.equipped) == "table" and it.equipped[slot] == true then return it end end end
@@ -3989,7 +4362,29 @@ do
 			end
 			return best, key
 		end
-		local attacks = false
+		-- a guardian first: a taunt and a barrier next to each other in the first set, if it owns them
+		if guard then
+			for _, kind in ipairs({ "taunt", "shield" }) do
+				local function is(slot) local it = inSlot(slot) return it and E.skill(it.name).kind == kind end
+				if not is("q") and not is("e") then
+					local best, key, top
+					for k, it in pairs(b.abilities or {}) do
+						local i = E.skill(it.name)
+						local s = i.kind == kind and i.reach * 100 + (tonumber(it.levelReq) or 0) - i.cd
+						if s and type(it.equipped) == "table" and (tonumber(it.levelReq) or 0) <= level and id(k) and (not top or s > top) then best, key, top = it, k, s end
+					end
+					if best then
+						local function kept(slot) local it = inSlot(slot) local x = it and E.skill(it.name).kind return x == "taunt" or x == "shield" end
+						local slot = not inSlot("q") and "q" or not inSlot("e") and "e" or kept("q") and "e" or "q"
+						E.ask("equipItem", "ability", id(key), slot)
+						task.wait(0.4)
+						b = E.bag(true) or b
+						if (inSlot(slot) or {}).name == best.name then did[#did + 1] = best.name .. ", to " .. (kind == "taunt" and "draw them in" or "take the hits") end
+					end
+				end
+			end
+		end
+		local attacks = guard
 		for _, slot in ipairs({ "q", "e", "q2", "e2" }) do local it = inSlot(slot) if it and rate(it) then attacks = true end end
 		for _, set in ipairs(attacks and {} or { { "q", "e" } }) do
 			local one, two = inSlot(set[1]), inSlot(set[2])
@@ -4059,7 +4454,7 @@ do
 		local b = E.bag(true)
 		local out, n, gold = { weapon = {}, ability = {}, chest = {}, helmet = {} }, 0, 0
 		if not b then return out, 0, 0 end
-		local limit, mage = RANK[GS.sellUpTo] or 1, E.isMage()
+		local limit, mage = RANK[GS.sellUpTo] or 1, E.bySpell()
 		local function add(kind, key, it)
 			table.insert(out[kind], id(key))
 			n += 1
@@ -4114,30 +4509,36 @@ do
 		local on, have, full, did, tried = {}, E.stat("Gold") - GS.keepGold, true, {}, false
 		for _, k in ipairs(KINDS) do
 			local it, key = worn(b[k[1]])
-			if it and id(key) and (tonumber(it.currentUpgrade) or 0) < (tonumber(it.maxUpgrades) or 0) then full = false; on[#on + 1] = { k = k, it = it, key = key, from = it.currentUpgrade or 0, n = 0 } end
+			if it and id(key) and (tonumber(it.currentUpgrade) or 0) < (tonumber(it.maxUpgrades) or 0) then full = false; on[#on + 1] = { k = k, it = it, key = key, from = it.currentUpgrade or 0, n = 0, v = tanky(k[1]) and (tonumber(it.health) or 0) or power(it, E.bySpell()) } end
 		end
 		while true do
 			local best, rate
 			for _, o in ipairs(on) do
 				local c = upgradeCost(o.from + o.n)
-				if o.from + o.n < o.it.maxUpgrades and c <= have and (not rate or GAIN[o.k[1]] / c > rate) then best, rate = o, GAIN[o.k[1]] / c end
+				if o.from + o.n < o.it.maxUpgrades and c <= have then
+					local each = step(o.v) / c
+					if not rate or each > rate then best, rate = o, each end
+				end
 			end
 			if not best then break end
 			have -= upgradeCost(best.from + best.n)
 			best.n += 1
+			best.v += step(best.v)
 		end
-		local mage = E.isMage()
+		local mage = E.bySpell()
 		for _, o in ipairs(on) do
 			if o.n > 0 then
 				tried = true
-				E.fire("upgradeItem", o.k[2], id(o.key), mage and "spell" or "physical", o.n, o.from + o.n == o.it.maxUpgrades and "spendAll" or nil)
+				E.fire("upgradeItem", o.k[2], id(o.key), tanky(o.k[1]) and "health" or mage and "spell" or "physical", o.n, o.from + o.n == o.it.maxUpgrades and "spendAll" or nil)
 				task.wait(1)
 				local now = (E.bag(true) or b)[o.k[1]][o.key]
 				local got = now and (now.currentUpgrade or 0) - o.from or 0
 				if got > 0 then
+					if tanky(o.k[1]) then
+						did[#did + 1] = ("%s +%d (%s health)"):format(o.it.name, got, E.short(tonumber(now.health) or 0))
+						continue
+					end
 					did[#did + 1] = ("%s +%d (%s %s power)"):format(o.it.name, got, E.short(power(now, mage)), mage and "spell" or "physical")
-					local each = (power(now, mage) - power(o.it, mage)) / got
-					if each > 0 then GAIN[o.k[1]] = each end
 				end
 			end
 		end
@@ -4163,7 +4564,7 @@ do
 		local n = E.value("skillPoints", 0)
 		if n <= 0 then GF.skillText = "no points to spend" return end
 		local sp, pp = E.value("spellPower", 0), E.value("physicalPower", 0)
-		local stat = STAT[GS.skillStat] or (sp > pp and "spellPower" or pp > sp and "physicalPower" or E.isMage() and "spellPower" or "physicalPower")
+		local stat = STAT[GS.skillStat] or E.isGuardian() and "stamina" or (sp > pp and "spellPower" or pp > sp and "physicalPower" or E.bySpell() and "spellPower" or "physicalPower")
 		E.fire("spendSkillPoint", stat, n)
 		GF.skillText = ("%d point(s) into %s"):format(n, stat == "spellPower" and "spell power" or stat == "physicalPower" and "physical power" or "stamina")
 	end
@@ -5080,12 +5481,12 @@ do
 	-- what becomes of a drop: the same rules the gear page follows, put into words
 	local RANK = { common = 1, uncommon = 2, rare = 3, epic = 4, legendary = 5, ultimate = 6 }
 	local function decide(box, key, it)
-		local level, mage = E.stat("Level"), E.isMage()
+		local level, mage = E.stat("Level"), E.bySpell()
 		local needs = tonumber(it.levelReq) or 0
 		if box == "abilities" then
 			for slot, on in pairs(type(it.equipped) == "table" and it.equipped or {}) do if on == true then return "worn", "Put in your " .. string.upper(slot) .. " slot" end end
 			local i = E.skill(it.name)
-			if i.side and i.side ~= E.class() then return E.willSell("abilities", it) and "sell" or "keep", "For a " .. string.lower(i.side) .. ", not for you" end
+			if i.side and i.side ~= E.side() then return E.willSell("abilities", it) and "sell" or "keep", "For a " .. string.lower(i.side) .. ", not for you" end
 			if needs > level then return "keep", "Waits for level " .. needs end
 			if E.willSell("abilities", it) then return "sell", "Sold on the next lobby visit" end
 			return "keep", i.kind ~= "spell" and "A " .. i.kind .. " skill, yours to place" or "Your own skills do more"
@@ -5363,7 +5764,10 @@ do
 			local head = picture("head", p.uid, "150x150")
 			D.box(cv, PAD + 18, y + 18, 76, 76, 0x3A2150, 1, 16, 0x1A1024)
 			if head then D.image(cv, head, PAD + 18, y + 18, 76, 76, { fill = true, rad = 16 }) end
-			D.text(cv, D.cut(p.shown or p.name, 4, 250), PAD + 110, y + 14, 4, INK)
+			-- long names get smaller letters before anything is cut off: the end is what tells your accounts apart
+			local name, big = p.shown or p.name, 4
+			while big > 2 and D.width(name, big) > 252 do big -= 1 end
+			D.text(cv, D.cut(name, big, 252), PAD + 110, y + (big == 4 and 14 or big == 3 and 20 or 25), big, INK)
 			local e = D.text(cv, ("%s  ·  level %d"):format(p.class, p.level[1]), PAD + 111, y + 54, 1, SOFT)
 			if p.level[2] > p.level[1] then D.text(cv, "  up to " .. p.level[2], e, y + 54, 2, GREEN) end
 			if p.deaths and p.deaths > 0 then D.text(cv, ("died %d time%s"):format(p.deaths, p.deaths == 1 and "" or "s"), PAD + 111, y + 77, 6, RED)
@@ -5606,30 +6010,20 @@ do
 	end
 	local function post(method, url, file, embed)
 		local b = "kenan" .. string.gsub(HttpService:GenerateGUID(false), "%-", "")
-		local payload = { embeds = { embed }, attachments = { { id = 0, filename = "report.png" } }, allowed_mentions = { parse = {} } }
+		-- no embed: the message is the picture and nothing else
+		local payload = { embeds = embed and { embed } or method == "PATCH" and {} or nil, attachments = { { id = 0, filename = "report.png" } }, allowed_mentions = { parse = {} } }
 		if method == "POST" then payload.username = "Kenan" end
 		local body = table.concat({ "--", b, "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n", HttpService:JSONEncode(payload), "\r\n--", b,
 			"\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"report.png\"\r\nContent-Type: image/png\r\n\r\n", file, "\r\n--", b, "--\r\n" })
 		return call({ Url = url, Method = method, Headers = { ["Content-Type"] = "multipart/form-data; boundary=" .. b }, Body = body })
 	end
-	local function embedFor(kind, parts)
+	local function embedFor(parts)                          -- for the path report; the run report says everything in its picture
 		local r = parts[1]
-		local color = DIFF[r.diff] or PURPLE
-		local lines = {}
-		if kind == "run" then
-			for _, p in ipairs(parts) do
-				local best = p.drops[1]
-				lines[#lines + 1] = ("**%s** · %s · %d kill%s · %d drop%s%s"):format(p.shown or p.name, p.class, p.count or 0, (p.count or 0) == 1 and "" or "s", #p.drops, #p.drops == 1 and "" or "s", best and (" · best: " .. best.name .. " (" .. best.rarity .. ")") or "")
-			end
-			if not r.won then color = 0x8E2430 end
-		else
-			local lost, n = 0, 0
-			for _, p in ipairs(parts) do for _, k in ipairs(p.stuck) do lost += k.sec; n += 1 end end
-			lines[1] = n == 0 and "Kept moving the whole way." or ("Got stuck in %d place%s, %s in all."):format(n, n == 1 and "" or "s", clock(lost))
-			color = n == 0 and GREEN or GOLD
-		end
-		return { title = ("%s · %s%s%s"):format(r.dungeon, r.diff, r.mod and r.mod ~= "None" and " · " .. r.mod or "", r.won and " · cleared in " .. clock(r.sec) or " · failed"), description = table.concat(lines, "\n"), color = color,
-			image = { url = "attachment://report.png" }, footer = { text = kind == "run" and "Kenan · run report" or "Kenan · path report" }, timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ", r.time) }
+		local lost, n = 0, 0
+		for _, p in ipairs(parts) do for _, k in ipairs(p.stuck) do lost += k.sec; n += 1 end end
+		return { title = ("%s · %s%s%s"):format(r.dungeon, r.diff, r.mod and r.mod ~= "None" and " · " .. r.mod or "", r.won and " · cleared in " .. clock(r.sec) or " · failed"),
+			description = n == 0 and "Kept moving the whole way." or ("Got stuck in %d place%s, %s in all."):format(n, n == 1 and "" or "s", clock(lost)), color = n == 0 and GREEN or GOLD,
+			image = { url = "attachment://report.png" }, footer = { text = "Kenan · path report" }, timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ", r.time) }
 	end
 	local function union(a, b)
 		local have = {}
@@ -5645,7 +6039,7 @@ do
 		local id = string.sub((string.gsub(tostring(parts[1].id), "%W", "")), 1, 12)
 		local function make()
 			local cv = kind == "run" and drawRun(parts) or drawPath(parts, plan)
-			return D.encode(cv, HttpService:JSONEncode(parts)), embedFor(kind, parts)
+			return D.encode(cv, HttpService:JSONEncode(parts)), kind ~= "run" and embedFor(parts) or nil
 		end
 		local function merge(msg)
 			local m = call({ Url = hook .. "/messages/" .. msg, Method = "GET" })
@@ -5731,6 +6125,7 @@ do
 		end
 		if ok then pcall(writefile, DIR .. "/sent_" .. id .. ".txt", tostring(os.time())) end
 	end
+	E.sends = function() return E.goodHook(GS.hookRun) or E.goodHook(GS.hookPath) end
 	E.mates = function()
 		local mates, apart, order = {}, false, { me }
 		for _, p in ipairs(Players:GetPlayers()) do
@@ -5743,18 +6138,22 @@ do
 		return mates, apart, order
 	end
 	E.report = function(run, path)
-		if not ask or not (E.goodHook(GS.hookRun) or E.goodHook(GS.hookPath)) then return end
+		-- an account without a webhook of its own still hands in its part, for the one beside it that has one
+		local can = ask ~= nil and E.sends()
+		if not can and #E.mates() == 0 then return end
+		run.sends, path.sends = can, can
 		folder(CACHE .. "/kenan")
 		folder(DIR)
 		local id = string.sub((string.gsub(tostring(run.id), "%W", "")), 1, 40)
 		pcall(writefile, partFile("run", id, me), HttpService:JSONEncode(run))
 		pcall(writefile, partFile("path", id, me), HttpService:JSONEncode(path))
+		if not can then GF.reportText = "handed in, another account sends it" return end
 		local plan = GS.sendPaths and E.goodHook(GS.hookPath) and floorPlan() or nil
 		if plan then pcall(writefile, DIR .. "/plan_" .. id .. ".json", HttpService:JSONEncode(plan)) end      -- in case the server closes first
 		-- who else of this party is on this PC, and who isn't
 		local mates, apart, order = E.mates()
 		local mine = 0
-		for _, u in ipairs(mates) do if u < me then mine += 1 end end
+		for _, u in ipairs(mates) do local n = E.party.noteOf(u, 60) if u < me and n and n.sends then mine += 1 end end
 		-- the first of them sends, once the others' parts are there; the next one only if nothing came of that
 		local t = os.clock()
 		while os.clock() - t < (mine == 0 and 9 or 22 * mine) do
@@ -5781,7 +6180,11 @@ do
 				if age > 86400 then
 					for _, g in ipairs(list) do if string.find(g, id, 1, true) then pcall(delfile, DIR .. "/" .. g) end end
 				elseif not sent(id) and age < 3600 then
-					for k, q in ipairs(p) do if q.uid == me then task.wait((k - 1) * 25) send(id, nil, false, 0) break end end
+					local k = 0
+					for _, q in ipairs(p) do
+						if q.uid == me then task.wait(k * 25) send(id, nil, false, 0) break end
+						if q.sends ~= false then k += 1 end
+					end
 				end
 			end
 		end
@@ -6365,6 +6768,16 @@ local function buildCombat(cols)
 	Num(m, 1, true, { "Keep Enemies Away (studs)", 6, 25, GS.keepAway, "", 0 }, "keepAway")
 	SubLabel(m, 2, "Stands back at the distance your strongest ready skill needs, and moves off when something comes closer than this. Never goes in to hit with the staff.")
 
+	local tr = Card(cols[1], "Gathering", 5)
+	Flag(tr, 1, true, "Gather Enemies", "Runs past the groups until they follow in one bunch, then hits all of them. In a party the guardian does it, without one a warrior or mage", "train")
+	Num(tr, 2, false, { "Gather at Most", 2, 25, GS.trainMost, "", 0 }, "trainMost")
+	Num(tr, 3, false, { "Big Spells Wait for (enemies)", 1, 12, GS.bigHits, "", 0 }, "bigHits")
+	StatusRow(tr, 4, false, "Right Now", 1, GF.trainLine)
+	SubLabel(tr, 5, "Big spells are those with a wide area and a long cooldown, like Fire Bomb. They wait until that many can be hit, never longer than it pays off, and not for a boss. It gathers fewer after dying and more when it goes well.")
+
+	local gu = Card(cols[1], "Guardian", 4)
+	SubLabel(gu, 1, "The one in front: gathers the enemies, pulls them in with taunts, takes them off the others, and puts its barrier up when the group arrives. Gear goes by health, points go into stamina. Pick it above, or put most of your points into stamina.")
+
 	local w = Card(cols[1], "Warrior", 3)
 	Flag(w, 1, true, "Float Over Enemies", "Walks up, then rises just out of their reach once close, and swings from there", "float")
 	Num(w, 2, false, { "Height (studs)", 3, 10, GS.floatHeight, "", 1 }, "floatHeight")
@@ -6560,7 +6973,7 @@ local function buildReports(cols)
 	Flag(r, 2, false, "Send After Every Run", "A picture with everyone's kills, damage, XP and gold, every drop with its stats, and what was done with it", "sendRuns")
 	StatusRow(r, 3, false, "Last", 0.5, function() return GF.reportText end)
 	ButtonRow(r, 4, { { "Send a Test", "play", true, function() E.testReport("run") end } })
-	SubLabel(r, 5, "In Discord: channel settings, Integrations, Webhooks, New Webhook, Copy Webhook URL. Keep the address to yourself: anyone who has it can post there.")
+	SubLabel(r, 5, "Posts one picture with everything in it, no text. In Discord: channel settings, Integrations, Webhooks, New Webhook, Copy Webhook URL. Keep the address to yourself: anyone who has it can post there.")
 
 	local p = Card(cols[2], "Path Report", 1)
 	SecretRow(p, 1, true, "Webhook", "Can be another channel", "hookPath", E.goodHook)
@@ -6572,7 +6985,7 @@ local function buildReports(cols)
 
 	local m = Card(cols[1], "One Message per Run", 2)
 	Flag(m, 1, true, "Merge With Other PCs", "When someone in your party plays on another PC: their Kenan adds its part to the same message", "mergePCs")
-	SubLabel(m, 2, "Accounts on this PC always share one report. For other PCs, use the same webhook on all of them; the webhook's name in Discord changes by itself, that's how they find the message.")
+	SubLabel(m, 2, "Accounts on this PC always share one report; the address only has to be on one of them. For other PCs, use the same webhook on all of them; the webhook's name in Discord changes by itself, that's how they find the message.")
 end
 
 local TABS = {
