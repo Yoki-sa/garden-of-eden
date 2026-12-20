@@ -1706,12 +1706,13 @@ do
 					E.hurtAt = os.clock()
 					b.hurtAt = os.clock()
 					b.lost = was - hum.Health
+					b.total = (b.total or 0) + b.lost
 					if hum.Health <= 0 and was > 0 then E.kills += 1 if E.onDeath then E.onDeath(m, part.Position) end end
 				end
 				health[m] = hum.Health
 				b.pos = part.Position
 				if hum.Health > 0 and m:IsDescendantOf(Workspace) and not m:FindFirstChildOfClass("ForceField") then
-					foes[#foes + 1] = { m = m, hum = hum, part = part, pos = part.Position, boss = b.boss, hurtAt = b.hurtAt or -100, lost = b.lost or 0 }
+					foes[#foes + 1] = { m = m, hum = hum, part = part, pos = part.Position, boss = b.boss, hurtAt = b.hurtAt or -100, lost = b.lost or 0, total = b.total or 0 }
 				end
 			end
 		end
@@ -2305,6 +2306,301 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		end
 	end
 end
+------------------------------------------------------------------------------------------------ which skills go together
+-- A skill's number says little on its own: some hit once, some ten times, some make the next hits stronger, some keep you busy
+-- for seconds. And the two skills in one slot share its cooldown. So Kenan plays it through: a whole fight with every pair
+-- you own, against one tough enemy, a small group and a crowd, and takes what does most. Alone that also has to keep you
+-- alive; in a group it's what the others don't bring that counts.
+do
+	-- hits on one enemy per cast, counted in the game's own effect scripts; the ones not listed hit once. What your own casts
+	-- really do corrects it.
+	local HITS = {}
+	for n, h in string.gmatch([[
+Arcane Barrage=8;Arcane Spray=9;Arrow Rain=8;Berserk=8;Blade Revolver=6;Blade Storm=5;Blade Throw=2;Carrot Barrage=5;Chained Energy Blasts=4;
+Chromatic Rain=5;Demonic Curse=4;Demonic Spikes=9;Demonic Strike=2;Electric Boom=6;Electric Field=2;Electric Grinder=4;Enchanted Shuriken=2;
+Enchanted Spinning Blades=9;Flame Cyclone=10;Forgotten Army=7;Fungal Poison=6;Gale Barrage=3;Gale Slice=7;Ghostly Cannon Barrage=10;
+Ghostly Rampage=6;Glacial Blows=4;Gravebound=5;Ice Needles=5;Ice Nova=8;Ice Totem=6;Icicle Barrage=5;Illusion Blast=4;Infernal Blast=2;
+Infernal Orbs=8;Infernal Strike=3;Jack-o-Nade=4;Lava Barrage=4;Lava Cage=5;Lava Lash=2;Lightning Beam=10;Mystery Matter=3;
+Orb Of Destruction=5;Overcharge=4;Phantom Blades=4;Phantom Flames=10;Phantom Striker=4;Phase Barrage=4;Piercing Rain=12;Poison Cloud=8;
+Pulse Waves=6;Pulsefire=14;Rending Slice=12;Searing Beam=10;Skull Flames=10;Soul Drain=5;Star Barrage=6;Sugarstorm=8;Triple Blade Throw=2;
+Twin Slash=2;Void Beam=6;Void Spheres=8;Vortex=3;Vortex Grenade=2;Whirlwind=12;Witches Brew=4;]], "%s*([^=;]+)=(%d+);") do HITS[n] = tonumber(h) end
+	-- how long a boost lasts, from its description or its effect, and whether the others get it as well
+	local BOOST = { ["Inner Focus"] = 4.2, ["Inner Rage"] = 4.2, ["Enhanced Inner Focus"] = 4.5, ["Enhanced Inner Rage"] = 4.5, Innervate = 8, ["Battle Shout"] = 8 }
+	-- heals: what one is worth a second for yourself, and for a group
+	local MEND = { ["Chain Heal"] = { 12, 14 }, ["Universal Heal"] = { 5, 13 }, ["Aura of Life"] = { 10, 11 }, ["Holy Circle"] = { 7, 10 }, ["Rejuvenating Spray"] = { 0.5, 9 },
+		Revitalize = { 7, 10 }, ["Life Pulse"] = { 9, 11 }, ["Life Dash"] = { 5, 3 }, Redemption = { 4, 8 } }
+	local SHARED = CACHE .. "/kenan/skillhits.json"
+	local seen = {}                                          -- name -> { hits as measured, how often }
+	pcall(function() local d = isfile(SHARED) and HttpService:JSONDecode(readfile(SHARED)) if type(d) == "table" then seen = d end end)
+	E.seenHits = seen
+	E.hitsOf = function(name)
+		local base, s = HITS[name] or 1, seen[name]
+		if type(s) ~= "table" or not tonumber(s[1]) then return base end
+		local w = math.min((tonumber(s[2]) or 0) / 6, 1)     -- six good looks and it's believed
+		return base * (1 - w) + math.clamp(s[1], base / 4, base * 4) * w
+	end
+	-- What your power makes of a skill's number: learned from skills that hit once, and then the other way round how often the
+	-- rest hit. Only from casts nothing else of yours could be mixed up with, on enemies that survived.
+	local mult, multN = nil, 0
+	E.power = function() return mult end
+	E.learnHit = function(i, lost)
+		if not (i.dmg > 0 and lost > 0) then return end
+		if not HITS[i.name] then
+			local m = lost / i.dmg
+			-- new gear, new power: a clear change is taken over at once
+			if not mult or math.abs(m / mult - 1) > 0.6 and multN > 3 then mult, multN = m, 1 else mult = mult * 0.75 + m * 0.25; multN += 1 end
+		elseif mult and multN >= 2 then
+			local h = lost / (i.dmg * mult)
+			if h < 0.3 or h > 60 then return end
+			local s = type(seen[i.name]) == "table" and seen[i.name] or { h, 0 }
+			s[1] = s[2] == 0 and h or s[1] * 0.7 + h * 0.3
+			s[2] += 1
+			seen[i.name] = s
+			pcall(writefile, SHARED, HttpService:JSONEncode(seen))
+		end
+	end
+	local function fits(i) return not i.side or i.side == E.side() end
+	-- one cast on one enemy, in the skill's own number; another class's skill only gets the little of that power you have
+	E.castDamage = function(i) return i.dmg * E.hitsOf(i.name) * (fits(i) and 1 or 0.15) end
+	E.boostFor = function(i) return BOOST[i.name] or 4.2 end
+	E.boostFits = function(i) return i.mark == nil or (i.mark == "spellBuff") == E.bySpell() end
+	local function busyFor(i) return i.kind == "buff" and 0.35 or math.max(i.lasts or 0.6, 0.5) end
+	E.busyFor = busyFor
+	-- how many of a group of n one cast reaches
+	local function caught(i, n)
+		if n <= 1 then return 1 end
+		local w = i.shape == "around" and math.min(i.reach, 30) * 0.9 or i.width
+		return 1 + (n - 1) * math.clamp(w / 14, 0.2, 1)
+	end
+
+	-- What a skill is worth to you in practice: a mage has to walk right up for the round ones, the ones that keep you standing
+	-- for seconds leave you open, and a number of hits nobody has seen yet is only a guess.
+	local function practice(i)
+		local w = 1
+		if i.kind ~= "spell" then return w end
+		if E.isMage() and i.shape == "around" and i.reach < 34 then w *= i.reach < 26 and 0.5 or 0.65 end
+		if (i.lasts or 0) > 2.5 then w *= 0.75 end
+		if i.shape == "line" and i.width <= 4 then w *= 0.75 end            -- one thin shot misses what moves (11 of 18 hit in the game)
+		if HITS[i.name] then local s = seen[i.name] w *= 0.7 + 0.3 * math.min((type(s) == "table" and tonumber(s[2]) or 0) / 6, 1) end
+		return w
+	end
+	local function real(i) return E.castDamage(i) * practice(i) end
+	-- how much the enemies around here can take, in the skills' own numbers; seen while fighting
+	local mob = nil
+	E.seeMob = function(health) if health and health > 0 then mob = mob and mob * 0.98 + health * 0.02 or health end end
+	local function toughness(list)
+		if mob and mult and mult > 0 then return mob / mult end
+		local t = {}
+		for _, i in ipairs(list) do if i.kind == "spell" then t[#t + 1] = E.castDamage(i) end end
+		table.sort(t)
+		return (t[math.ceil(#t / 2)] or 100) * 1.6
+	end
+
+	-- A fight with these two in Q and E: what's ready and does most for the time goes next, a boost only right before something,
+	-- nothing big on what's nearly dead while the quick one is about to be ready. The same way Kenan fights, so what wins here
+	-- wins there. One tough enemy (`h` nil): forty seconds of damage. A group: five of them one after the other with a short
+	-- walk in between, and what counts is how soon they're dead, so overkill and waiting for a cooldown both cost.
+	E.playThrough = function(a, b, n, h)
+		local s = { a, b }
+		local ready, t, total, till, boost = { 0, 0 }, 0, 0, -1, 0
+		local best1 = 0
+		for k = 1, 2 do local i = s[k] if i and i.kind == "spell" then best1 = math.max(best1, real(i) / i.cd) end end
+		if best1 <= 0 then return 0 end
+		local swing = not E.isMage() and best1 * 0.45 or 0       -- a warrior swings in between, and a boost counts for that too
+		-- standing there with nothing to cast for more than three and a half seconds, while they're at you, costs more than time
+		local gap, lastCast = 0, 0
+		local hp, pack = {}, 0
+		local function fresh() pack += 1 for k = 1, n do hp[k] = h end end
+		if h then fresh() end
+		local function hit(d, c)                                 -- one cast on the `c` nearest: what it really takes off them
+			if not h then return d * c end
+			local did = 0
+			for k = 1, n do
+				if hp[k] > 0 and c > 0 then local x = math.min(hp[k], d * math.min(c, 1)) hp[k] -= x; did += x; c -= 1 end
+			end
+			return did
+		end
+		local function alive() if not h then return n end local c = 0 for k = 1, n do if hp[k] > 0 then c += 1 end end return c end
+		while t < (h and 120 or 40) do
+			local up = alive()
+			if up == 0 then
+				if pack >= 5 then break end
+				t += 5
+				lastCast = t
+				fresh()
+				up = n
+			end
+			local pick, worth
+			for k = 1, 2 do
+				local i, o = s[k], s[3 - k]
+				if i and ready[k] <= t then
+					local w
+					if i.kind == "spell" then
+						local d, c = real(i), caught(i, up)
+						local does = 0
+						if h then
+							local left = c
+							for x = 1, n do if hp[x] > 0 and left > 0 then does += math.min(hp[x], d * math.min(left, 1)); left -= 1 end end
+						else does = d * c end
+						-- a scrap: leave it to the quick one if that's nearly ready
+						if not (o and o.kind == "spell" and o.cd < i.cd * 0.75 and ready[3 - k] <= t + 1.5 and does < d * 0.45) then w = (till > t and does or does / i.cd ^ 0.5) / busyFor(i) ^ 0.5 end
+					elseif i.kind == "buff" and E.boostFits(i) and t >= till then
+						local soon = o and o.kind == "spell" and ready[3 - k] <= t + 0.5
+						if soon then w = math.huge elseif swing > 0 and not (o and o.kind == "spell") then w = 1 end
+					end
+					if w and (not worth or w > worth) then pick, worth = k, w end
+				end
+			end
+			if pick then
+				local i = s[pick]
+				local busy = busyFor(i)
+				ready[pick] = t + math.max(i.cd, busy)
+				if i.kind == "buff" then boost = i.power or 0.8; till = t + busy + E.boostFor(i)
+				else total += hit(real(i) * (till > t and 1 + boost * math.clamp((till - t) / math.max(busy, 0.1), 0, 1) or 1), caught(i, up)) end
+				t += busy
+				lastCast = t
+			else
+				local nxt = math.max(math.min(s[1] and ready[1] > t and ready[1] or 999, s[2] and ready[2] > t and ready[2] or 999, t + 0.5), t + 0.1)
+				if swing > 0 then total += hit(swing * (nxt - t) * (till > t and 1 + boost or 1), 1.5) end
+				gap += math.max(nxt - math.max(t, lastCast + 3.5), 0)
+				t = nxt
+			end
+		end
+		return total / t * (1 - 0.4 * math.min(gap / t, 1))
+	end
+	local function fight(a, b, group, h)
+		h = h or toughness({ a, b })
+		local boss, few, many = E.playThrough(a, b, 1), E.playThrough(a, b, 3, h), E.playThrough(a, b, group and 12 or 8, h)
+		-- alone you meet small groups and one boss; in a group somebody gathers them
+		if group then return math.max(boss, 1) ^ 0.4 * math.max(few, 1) ^ 0.15 * math.max(many, 1) ^ 0.45 end
+		return math.max(boss, 1) ^ 0.35 * math.max(few, 1) ^ 0.4 * math.max(many, 1) ^ 0.25
+	end
+	E.pairValue = fight
+
+	-- who's with you: { group, healer, taunter } as far as it's known from the notes, the bags and what was cast
+	E.team = function()
+		local P = E.party
+		local t = { group = false, heals = false, taunts = false, shields = false }
+		local ids = {}
+		local lead = P.lead and P.lead()
+		if lead then t.group = true; ids[lead.id] = true end
+		for _, d in ipairs(P.coming and P.coming() or {}) do t.group = true; ids[d.id] = true end
+		if P.crew then for _, d in ipairs(P.crew()) do t.group = true; ids[d.id] = true end end
+		for _, m in ipairs(P.list or {}) do if m.p ~= LocalPlayer then t.group = true; ids[m.id] = true
+			for _, k in ipairs({ "heal", "taunt", "shield" }) do if (P.has(m.p, k)) then t[k .. "s"] = true end end end end
+		-- among your own accounts one heals, the one that can do it best; everybody works it out from the same bags
+		local mine = E.mendValue and E.mendValue() or 0
+		t.healer = mine > 0
+		for _, o in ipairs(E.bags and E.bags() or {}) do
+			if ids[o.id] then
+				if (o.mend or 0) > mine or (o.mend or 0) == mine and o.id < LocalPlayer.UserId then if (o.mend or 0) > 0 then t.healer = false end end
+				if o.class == "Guardian" then t.taunts = true end
+			end
+		end
+		return t
+	end
+
+	-- The best use of what you own. `own`: list of { name, n (copies), key }. Gives the four slots, what it does a second, and why.
+	-- `fixed`: two names that stay in Q and E whatever else
+	E.unproven = function(i) local s = seen[i.name] return HITS[i.name] ~= nil and (type(s) ~= "table" or (tonumber(s[2]) or 0) < 4) end
+	E.bestLoadout = function(own, team, fixed)
+		local level, guard = E.stat("Level"), E.isGuardian()
+		local group = team and team.group
+		local info, pool = {}, {}
+		local function have(kind, test)
+			local l = {}
+			for _, o in ipairs(own) do local i = info[o.name] if i.kind == kind and (not test or test(i)) then l[#l + 1] = i end end
+			return l
+		end
+		for _, o in ipairs(own) do info[o.name] = info[o.name] or E.skill(o.name) end
+		-- enough candidates: the strongest for one enemy, for a crowd, and the quickest
+		local att = have("spell", fits)
+		if #att == 0 then att = have("spell") end
+		local rank = {}
+		local function top(f, n) table.sort(att, function(x, y) local a, b = f(x), f(y) if a ~= b then return a > b end return x.name < y.name end) for k = 1, math.min(n, #att) do rank[att[k]] = true end end
+		top(function(i) return real(i) / math.max(i.cd, busyFor(i)) end, 6)
+		top(function(i) return real(i) * caught(i, 8) / math.max(i.cd, busyFor(i)) end, 6)
+		top(function(i) return -i.cd + math.min(E.castDamage(i) / 1e7, 0.5) end, 3)
+		for i in pairs(rank) do pool[#pool + 1] = i end
+		for _, i in ipairs(have("buff", E.boostFits)) do pool[#pool + 1] = i end
+		table.sort(pool, function(a, b) return a.name < b.name end)
+		local copies = {}
+		for _, o in ipairs(own) do copies[o.name] = (copies[o.name] or 0) + (o.n or 1) end
+		local out, used = { why = {} }, {}
+		local function use(slot, i, why) if i then out[slot] = i.name; used[i.name] = (used[i.name] or 0) + 1; out.why[#out.why + 1] = i.name .. ": " .. why end end
+		local function left(i) return (copies[i.name] or 0) - (used[i.name] or 0) > 0 end
+		local function bestOf(list, f) local b, v for _, i in ipairs(list) do if left(i) then local x = f(i) if x and (not v or x > v or x == v and i.name < b.name) then b, v = i, x end end end return b, v end
+		local taunt = function(i) return i.reach - i.cd + (i.name == "Guardian Call" and 14 or 0) end        -- the call brings a barrier along
+		local guardOf = function(i) return (group and i.name == "Guardian's Blessing" and 20 or 0) - i.cd + 30 end
+		if guard then
+			use("q", bestOf(have("taunt"), taunt), "draws them in")
+			use("e", bestOf(have("shield"), guardOf), "takes the hits")
+		end
+		-- the two that do the fighting
+		local a, b, value
+		local h = toughness(att)
+		if fixed then a, b = E.skill(fixed[1]), E.skill(fixed[2]); value = fight(a, b, group, h) end
+		for x = 1, fixed and 0 or #pool do
+			for y = x, #pool do
+				local p, q = pool[x], pool[y]
+				if (x ~= y or (copies[p.name] or 0) > 1) and (p.kind == "spell" or q.kind == "spell") then
+					local v = fight(p, q, group, h)
+					if not value or v > value * 1.0001 then a, b, value = p, q, v end
+				end
+			end
+		end
+		if not a and pool[1] then a = pool[1]; value = fight(a, nil, group, h) end
+		if a and b and b.kind == "spell" and (a.kind == "buff" or b.cd > a.cd) and a ~= b then a, b = b, a end        -- the slower one in Q
+		local function says(i, o) return i.kind == "buff" and "right before " .. (o and o.name or "your hits") or i.cd >= 5 and "for groups and tough ones" or "quick, in between" end
+		if not guard then
+			use("q", a, a and says(a, b)); use("e", b, b and says(b, a))
+		else
+			if not out.q then use("q", a, "to hit with") elseif not out.e then use("e", a, "to hit with") end
+		end
+		out.value, out.h = value or 0, h
+		-- The second set. Whatever is used from it costs its slot that long, so a heal goes where it costs least: with the slot
+		-- whose own skill does less in that time. The other one gets something quick for when the big one would be wasted.
+		local heals = have("heal", function(i) return (MEND[i.name] or { 4, 5 })[group and 2 or 1] > 1 end)
+		local mend = bestOf(heals, function(i) local v = (MEND[i.name] or { 4, 5 })[group and 2 or 1] return v * ((i.lasts or 0.6) > 1.5 and 0.5 or 1) - i.cd * 0.1 end)
+		local wants = mend and (not group or not team or team.healer and not team.heals)
+		local function rate(i) return i and i.kind == "spell" and real(i) / math.max(i.cd, busyFor(i)) or 0 end
+		local Q, K = out.q and info[out.q], out.e and info[out.e]
+		local free = { "q2", "e2" }
+		if rate(Q) > rate(K) then free = { "e2", "q2" } end
+		if wants then use(table.remove(free, 1), mend, group and "for everyone" or "keeps you going") end
+		if guard and #free > 0 then
+			if mend and not wants and not (team and team.heals) then use(table.remove(free, 1), mend, "in case nobody heals") end
+			while #free > 0 do
+				local i = bestOf(att, rate)
+				if not i then break end
+				use(table.remove(free, 1), i, "to hit with in between")
+			end
+		end
+		-- the slot with the slower skill first: that's where something quick is missing
+		table.sort(free, function(x, y) local a, b = info[out[x == "q2" and "q" or "e"] or ""], info[out[y == "q2" and "q" or "e"] or ""] return (a and a.cd or 0) > (b and b.cd or 0) end)
+		while #free > 0 do
+			local slot = table.remove(free, 1)
+			local host = info[out[slot == "q2" and "q" or "e"] or ""]
+			local i, why
+			-- quicker than what it shares the slot with, and good against one enemy
+			i = bestOf(att, function(x) if host and (x.cd >= host.cd * 0.75 or x == host) then return nil end return rate(x) end)
+			why = "when " .. (host and host.name or "the other") .. " would be wasted"
+			if not i then i, why = bestOf(have("shield"), guardOf), "when it gets rough" end
+			if not i then i, why = bestOf(att, rate), "in reserve" end
+			if not i then break end
+			use(slot, i, why)
+		end
+		return out
+	end
+	-- how good a healer these skills make you, for a group
+	E.mendOf = function(own)
+		local best = 0
+		for _, o in ipairs(own) do local i = E.skill(o.name) if i.kind == "heal" then best = math.max(best, (MEND[i.name] or { 4, 5 })[2]) end end
+		-- a mage's heals are stronger, and a guardian's hands are full
+		return best * (E.isMage() and 1 or E.isGuardian() and 0.3 or 0.6)
+	end
+end
+
 
 ------------------------------------------------------------------------------------------------ party
 -- Everyone's Kenan sees the same dungeon and follows the same rules, so they end up with one plan without talking: who's in
@@ -2516,16 +2812,14 @@ do
 	end
 	-- Who you played the last dungeon with, and whose it was. That's how a group from several PCs finds together again: there are
 	-- no notes between PCs, but everyone remembers the one who led, and the one who led remembers who was there.
-	GS.quiet = true
 	local LAST = CACHE .. "/kenan/last_" .. tostring(LocalPlayer.UserId) .. ".json"
 	P.last = {}
 	pcall(function() local d = isfile(LAST) and HttpService:JSONDecode(readfile(LAST)) if type(d) == "table" then P.last = d end end)
-	P.keepLast = function() pcall(writefile, LAST, HttpService:JSONEncode(P.last)) end
 	local function recent() return os.time() - (tonumber(P.last.t) or 0) < 300 end
 	E.job(8, function()
 		if E.inLobby() then return end
 		local id = E.ownerId()
-		local l = { t = os.time(), job = game.JobId, dungeon = E.world("dungeonName"), hopped = P.last.hopped, crew = {} }
+		local l = { t = os.time(), job = game.JobId, dungeon = E.world("dungeonName"), crew = {} }
 		for _, p in ipairs(Players:GetPlayers()) do
 			if p.UserId == id then l.host = { name = p.Name, id = p.UserId } end
 			if p ~= LocalPlayer then
@@ -2534,9 +2828,9 @@ do
 				l.crew[#l.crew + 1] = { name = p.Name, id = p.UserId, level = lv and lv.Value, hp = hum and hum.MaxHealth }
 			end
 		end
-		l.host = l.host or P.last.job == game.JobId and P.last.host or nil                       -- gone already: still the one to look for
+		l.host = l.host or P.last.job == game.JobId and P.last.host or nil   -- gone already: still the one to look for
 		P.last = l
-		P.keepLast()
+		pcall(writefile, LAST, HttpService:JSONEncode(l))
 	end)
 	local function noted(id) for _, d in ipairs(P.linked()) do if d.id == id then return true end end return false end
 	-- the ones from other PCs who were in your last dungeon: let in and waited for again
@@ -2632,8 +2926,7 @@ do
 		if hum then mostHp = hum.MaxHealth end
 		local d = { t = os.time(), name = LocalPlayer.Name, job = game.JobId, place = game.PlaceId, doing = GF.farmText, level = E.stat("Level"), hp = mostHp,
 			opens = GS.autoQueue, leads = GS.leader == LocalPlayer.Name, lone = not GS.joinLeader, follows = lead and lead.id or 0,
-			room = P.ownRoom(), skip = P.skip, sends = E.sends and E.sends() or false,
-			go = P.go, quiet = GS.quiet }
+			room = P.ownRoom(), skip = P.skip, sends = E.sends and E.sends() or false }
 		for _, k in ipairs({ "heal", "taunt", "shield", "buff" }) do local yes, ready = has(LocalPlayer, k) if yes then d[k] = ready end end
 		pcall(writefile, noteFile(LocalPlayer.UserId), HttpService:JSONEncode(d))
 		table.clear(notes)
@@ -2744,13 +3037,19 @@ do
 	local shifts, tries = { -6, 6, -11, 11 }, {}
 	local function judge(list)
 		local c = pending
-		if not c or os.clock() - c.at < (c.i.late or 1.6) then return end
+		if not c or os.clock() - c.at < math.max(c.i.late or 1.6, (c.i.lasts or 0) + 0.9) then return end
 		pending = nil
 		if #Players:GetPlayers() > 1 then return end
 		if E.hurtAt > c.at then
 			misses[c.name] = 0
 			if c.alone then
-				for _, f in ipairs(list) do if f.m == c.m and f.hurtAt > c.at then typical[c.name] = f.lost end end
+				for _, f in ipairs(list) do
+					if f.m == c.m and f.hurtAt > c.at then
+						local all = f.total - (c.total or 0)           -- everything this one cast did to it
+						typical[c.name] = all
+						if c.total and not c.boosted then E.learnHit(c.i, all) end
+					end
+				end
 				-- still hits from near the edge: try a little further next time
 				local r = E.reachOf(c.i)
 				if c.i.shape ~= "spot" and c.still and c.d > r - 2.5 and r < c.i.reach * 1.2 then E.setFit(c.name, r + 1) end
@@ -2771,10 +3070,15 @@ do
 	end
 
 	-- what a skill would do from where you stand: who it hits, which way to turn, and what that's worth
-	local function worth(f, name)
-		local t = typical[name]
-		local w = t and t > 0 and math.clamp(f.hum.Health / t, 0.2, 1) or 1    -- a big hit is wasted on something nearly dead
-		return f.m == focus.m and w * 1.25 or w
+	-- how much of a cast an enemy can still take: a big hit is wasted on something nearly dead
+	local function expect(i) return typical[i.name] or E.power() and E.castDamage(i) * E.power() or nil end
+	local function useful(f, i)
+		local t = expect(i)
+		return t and t > 0 and math.clamp(f.hum.Health / t, 0.03, 1) or 1
+	end
+	local function worth(f, i)
+		local w = useful(f, i)
+		return f.m == focus.m and w * 1.2 or w
 	end
 	local function plan(a, pos, list, main, only)
 		local i = a.i
@@ -2783,7 +3087,7 @@ do
 		if i.shape == "around" then
 			local sum, n = 0, 0
 			local who = {}
-			for _, f in ipairs(list) do if f.d <= r and math.abs(f.pos.Y - pos.Y) < 14 then sum += worth(f, a.name); n += 1; who[n] = f.m end end
+			for _, f in ipairs(list) do if f.d <= r and math.abs(f.pos.Y - pos.Y) < 14 then sum += worth(f, i); n += 1; who[n] = f.m end end
 			if n > 0 then best = { who = who, sum = sum, n = n, at = main.pos, d = main.d, m = main.m, still = level(main.vel) < 4 } end
 		else
 			for k = 1, math.min(#list, 9) do
@@ -2803,13 +3107,17 @@ do
 							local along = rel:Dot(dir)
 							hit = along > -1 and along <= r and level(rel - dir * along) <= w
 						end
-						if hit then sum += worth(g, a.name); n += 1; who[n] = g.m; if g.m == f.m then hitsIt = true end end
+						if hit then sum += worth(g, i); n += 1; who[n] = g.m; if g.m == f.m then hitsIt = true end end
 					end
 					if n > 0 and (hitsIt or i.shape == "spot") and (not best or sum > best.sum) then best = { who = who, sum = sum, n = n, at = lead, d = f.d, m = f.m, still = level(f.vel or Vector3.zero) < 4 } end
 				end
 			end
 		end
-		if best then best.score = best.sum * math.max(i.dmg, 1) end
+		-- `score`: what the cast does, in all; `rate`: that for the time its slot is gone afterwards
+		if best then
+			best.score = best.sum * math.max(E.castDamage(i), 1)
+			best.rate = best.score / math.max(i.cd, E.busyFor(i))
+		end
 		return best
 	end
 	local function useTool(a)
@@ -2844,7 +3152,12 @@ do
 		if a.kind == "spell" and p then
 			if focus.m == p.m then focus.shots += 1 end
 			if pending then pending.alone = false
-			else pending = { name = a.name, i = a.i, d = p.d, at = castAt, m = p.m, alone = castAt - before > 1.2, still = p.still } end
+			else
+				pending = { name = a.name, i = a.i, d = p.d, at = castAt, m = p.m, alone = castAt - before > 1.2, still = p.still }
+				for _, f in ipairs(E.foes(1)) do if f.m == p.m then pending.total = f.total end end
+				local ch = LocalPlayer.Character
+				pending.boosted = ch ~= nil and (ch:FindFirstChild("spellBuff") or ch:FindFirstChild("physicalBuff")) ~= nil
+			end
 		end
 		return true
 	end
@@ -2858,7 +3171,7 @@ do
 	local function rateOf(name)
 		local i = E.skill(name)
 		if i.kind ~= "spell" then return 0 end
-		return i.dmg / math.max(i.cd, 1) * (i.side and i.side ~= E.side() and 0.3 or 1)
+		return E.castDamage(i) / math.max(i.cd, E.busyFor(i))
 	end
 	-- is there an attack in any slot, in this set or the other?
 	local function armed()
@@ -2881,7 +3194,8 @@ do
 		end)
 	end
 	-- what the other set is needed for right now: the slot, or nil
-	local function errand(away, left, ch, main, frac, pos)
+	local held = {}                                          -- big skills waiting for a group
+	local function errand(away, left, ch, main, frac, pos, list)
 		local now = os.clock()
 		if now < noErrand then return nil end
 		for slot, name in pairs(away) do
@@ -2897,18 +3211,27 @@ do
 						if E.party.active() and GS.partyHeal then if E.party.needsHeal(pos, low, i.heal.reach) then return slot end
 						elseif frac * 100 < low then return slot end
 					end
-				elseif i.kind == "buff" and main.d < 45 and main.seen and not ch:FindFirstChild(i.mark or "?") and (main.boss or main.hum.Health > main.hum.MaxHealth * 0.6) then
+				elseif i.kind == "buff" and E.boostFits(i) and main.d < 45 and main.seen and not ch:FindFirstChild(i.mark or "?") and (main.boss or main.hum.Health > main.hum.MaxHealth * 0.6) then
 					-- eight seconds of harder hits from the other slot, against what this slot could have done meanwhile
 					local gain, loss = 0, mine and rateOf(mine) * i.cd or 0
 					for s, n in pairs(homeKit.names) do if s ~= slot and left[s] < 1 then gain += rateOf(n) * 8 * (i.power or 0.8) end end
 					if gain > loss * 1.1 then return slot end
-				elseif i.kind == "spell" and not ready and not (mine and E.isGuardian() and (E.skill(mine).kind == "taunt" or E.skill(mine).kind == "shield")) and rateOf(name) > (mine and rateOf(mine) or 0) * 1.3 and main.d <= E.reachOf(i) and main.seen then return slot end
+				elseif i.kind == "spell" and not ready and (main.awake or not train.on) and not (mine and E.isGuardian() and (E.skill(mine).kind == "taunt" or E.skill(mine).kind == "shield")) then
+					-- What would each of the two do to who's here this moment, for the time the slot is gone? Three seconds of a quick
+					-- skill beat nine of a big one on a single enemy with a sliver of health; on a group it's the other way round.
+					local p = plan({ i = i, name = name, slot = slot }, pos, list, main)
+					if p then
+						local m = mine and E.skill(mine).kind == "spell" and not held[mine] and plan({ i = E.skill(mine), name = mine, slot = slot }, pos, list, main)
+						local theirs = p.score / (math.max(i.cd, E.busyFor(i)) + 0.7)                          -- swapping there and back takes time
+						if theirs > (m and m.rate or 0) * 1.3 then return slot end
+					end
+				end
 			end
 		end
 		return nil
 	end
 	-- the skills to use this moment: home's, the one the other set was put on for, or none while it's being swapped
-	local function chooseSet(abil, ch, hrp, main, frac)
+	local function chooseSet(abil, ch, hrp, main, frac, list)
 		local now = os.clock()
 		local s = E.slots and E.slots()
 		local function set(q, e) local t = {} if GS.useQ then t.q = s[q] end if GS.useE then t.e = s[e] end return t end
@@ -2930,7 +3253,7 @@ do
 		end
 		if swapsDead >= 2 then if now - deadAt < 30 then return abil end swapsDead = 0 end
 		if busyCasting(ch) or now - castAt < 0.35 then return same(home) and abil or {} end
-		local need = (GS.useSets or worthOf(home) == 0) and errand(away, left, ch, main, frac, hrp.Position) or nil
+		local need = (GS.useSets or worthOf(home) == 0) and errand(away, left, ch, main, frac, hrp.Position, list) or nil
 		if need then
 			errandAt = errandAt or now
 			-- it doesn't come off (nobody in reach any more, the game says no): back to the attacks for a while
@@ -2956,11 +3279,15 @@ do
 	-- hit after it is worth it; shields and taunts when there's something to protect from.
 	-- The big ones, with a long cooldown and a wide area, aren't spent on one enemy while more could be in it: they wait for
 	-- the group. How long that pays off goes by the cooldown: one out of five is worth a long wait, four out of five hardly any.
-	local bigSince, held = {}, {}
+	local bigSince = {}
 	local function waitForMore(a, p, list, frac)
 		local i, now = a.i, os.clock()
-		if GS.bigHits < 2 or i.cd < 5 or (i.shape == "line" and i.width < 8) then return false end
+		if GS.bigHits < 2 or i.cd < 4 or (i.shape == "line" and i.width < 8) then return false end
 		if not bigSince[a.name] then bigSince[a.name] = now end
+		local spent, quick = 0, false
+		for _, f in ipairs(list) do if table.find(p.who, f.m) then spent += useful(f, i) end end
+		for _, o in ipairs(homeKit) do if o.kind == "spell" and o.name ~= a.name and o.i.cd < i.cd * 0.75 and o.left < 2 then quick = true end end
+		if quick and spent < 0.45 then return true end                                 -- a scrap: the quick one does it
 		local all, lone = 0, true
 		for _, f in ipairs(list) do
 			if f.boss and f.d < 80 then return false end
@@ -2993,7 +3320,11 @@ do
 	local function attack(ch, hrp, abil, list, main, frac, mage)
 		local now, pos = os.clock(), hrp.Position
 		if busyCasting(ch) or now - castAt < 0.2 then return true end
-		local best, bestA, buff, soon, cooling
+		local best, bestA, buff, buffSoon, soon, cooling
+		local boosted = ch:FindFirstChild(mage and "spellBuff" or "physicalBuff") ~= nil
+		-- Order: while boosted the one that does most; otherwise the one that does most for the time it's gone, so a quick skill
+		-- goes first against few and the big one when it catches a crowd. Both go as soon as they can, one right after the other.
+		local function value(p, i) return boosted and p.score or p.score / math.max(i.cd, 1) ^ 0.5 end
 		for _, a in ipairs(abil) do
 			if a.kind == "spell" then
 				if a.left <= 0 then
@@ -3011,13 +3342,13 @@ do
 						p = nil
 						GF.nextText = a.name .. ": waiting for more of them"
 					end
-					if p and (mine or not best or p.score > best.score) and not (best and cue and cue.name == bestA.name and now - cue.at < 0.8) then best, bestA = p, a end
+					if p and (mine or not best or value(p, a.i) > value(best, bestA.i)) and not (best and cue and cue.name == bestA.name and now - cue.at < 0.8) then best, bestA = p, a end
 				elseif a.left < 0.5 and aims(a.i) and not hold then
 					E.look(main.pos, 0.2)                     -- nearly ready: already face them
 				end
 				if a.left > 0.3 then bigSince[a.name], held[a.name] = nil, nil end
 				if a.left <= 0.6 then soon = true; if a.left > 0 then cooling = true end end
-			elseif a.kind == "buff" and a.left <= 0 then buff = a end
+			elseif a.kind == "buff" and E.boostFits(a.i) then if a.left <= 0 then buff = a elseif a.left <= 1.2 then buffSoon = a end end
 		end
 		local crowd = 0
 		for _, f in ipairs(list) do if f.d < 16 then crowd += 1 end end
@@ -3042,7 +3373,14 @@ do
 				GF.nextText = a.name .. ": healing " .. (who.p == LocalPlayer and "you" or who.name)
 				return cast(a, hrp)
 			end
-			if buff and soon and not mage and main.d < 9 and (main.boss or crowd >= 2) and not ch:FindFirstChild(buff.i.mark or "?") then GF.nextText = buff.name .. ": hits harder now" return cast(buff, hrp) end
+			-- a warrior's own swings are boosted as well: worth it as soon as it stands in a fight
+			if buff and not mage and main.d < 11 and (main.boss or crowd >= 2 or main.hum.Health > main.hum.MaxHealth * 0.6) and not ch:FindFirstChild(buff.i.mark or "?") then GF.nextText = buff.name .. ": hits harder now" return cast(buff, hrp) end
+			return false
+		end
+		-- a boost is nearly back and this is a big cast: the second is worth waiting for, it nearly doubles it
+		if buffSoon and not boosted and bestA.i.cd >= 4 and (best.n >= 3 or main.boss) and frac > 0.4 then
+			GF.nextText = bestA.name .. ": waiting for " .. buffSoon.name
+			E.look(best.at, 0.3)
 			return false
 		end
 		if buff and (best.n >= 2 or main.boss or main.hum.Health > main.hum.MaxHealth * 0.5) and not ch:FindFirstChild(buff.i.mark or "?") then
@@ -3068,7 +3406,7 @@ do
 				if a.kind == "spell" then
 					local r = E.reachOf(a.i)
 					local want = a.i.shape == "spot" and r or a.i.shape == "around" and r * 0.85 or math.min(r * 0.86, 43)
-					local dps = a.i.dmg / math.max(a.i.cd, 1)
+					local dps = rateOf(a.name)
 					all += dps
 					wants[#wants + 1] = { want = want, dps = dps, a = a }
 				end
@@ -3085,7 +3423,7 @@ do
 			if a.kind == "spell" then
 				local r = E.reachOf(a.i)
 				local want = a.i.shape == "spot" and r or a.i.shape == "around" and r * 0.65 or math.min(r * 0.85, 30)
-				local s = a.i.dmg / (1 + math.max(a.left, 0)) * (want >= 12 and 3 or 1)
+				local s = E.castDamage(a.i) / (1 + math.max(a.left, 0)) * (want >= 12 and 3 or 1)
 				if not score or s > score then keep, score, name = want, s, a end
 			end
 		end
@@ -3209,6 +3547,7 @@ do
 			-- near it for a second and it still stands there: one that never walks, nothing to fetch
 			if f.d > 42 then l.close = nil elseif not l.awake then l.close = l.close or now if now - l.close > 1 then l.awake, l.stays = true, true end end
 			f.awake, f.stays = l.awake == true, l.stays == true
+			if not l.seen and not f.boss then l.seen = true; E.seeMob(f.hum.MaxHealth) end
 		end
 		table.sort(list, function(a, b) return a.d < b.d end)
 	end
@@ -3689,7 +4028,7 @@ do
 		if focus.m ~= t.m then focus.m, focus.since, focus.shots = t.m, now, 0 end
 		if t.hurtAt > focus.since then focus.since, focus.shots = now, 0 end
 		if not t.boss and focus.shots >= 6 and now - focus.since > 10 then ignored[t.m] = now + 25; focus.since, focus.shots = now, 0 end
-		abil = chooseSet(abil, ch, hrp, t, frac)
+		abil = chooseSet(abil, ch, hrp, t, frac, list)
 		-- Heals: you, or whoever in the party it's your turn to help. Somebody about to die gets it at once; everyone else once
 		-- no attack is ready (see attack), and long ones, which keep you from hitting for seconds, only in that emergency.
 		spare = nil
@@ -4046,10 +4385,10 @@ do
 			for _, d in ipairs(E.party.crew()) do allow(d.name) end
 		end
 	end)
-	-- Let your party in and wait for those who are in the lobby or on the way, for a minute at most. Somebody from another PC
-	-- has to find you through the game's list first, which is only renewed every half a minute: they get longer.
+	-- let your party in and wait for those who are in the lobby or on the way, for a minute at most
 	E.gather = function()
 		local t, missing, ids = os.clock(), {}, {}
+		-- somebody from another PC has to find you through the game's list first, which is renewed every half a minute
 		local long = #E.party.crew() > 0 and math.max(GS.partyWait, 110) or GS.partyWait
 		while os.clock() - t < long and E.alive() do
 			local names = {}
@@ -4092,87 +4431,15 @@ do
 		GF.queueText = "joining " .. name .. " in another server"
 		if E.remote("joinGlobalParty") then E.ask("joinGlobalParty", job, name) else farTries = 2 end
 	end
-	-- The emptiest lobby. Whoever leads looks it up in Roblox's public list of servers, tells the others on this PC in its note,
-	-- and goes there. Those on other PCs find it through the party it opens there: the game lists every open party of all its
-	-- servers, with the leader's name and the server.
-	GF.lobbyText = "-"
-	pcall(function() for _, n in ipairs({ "private.json", "private_" .. tostring(LocalPlayer.UserId) .. ".json" }) do if isfile(CACHE .. "/kenan/" .. n) then delfile(CACHE .. "/kenan/" .. n) end end end)
-	local LISTED = "https://games.roblox.com/v1/games/" .. LOBBY .. "/servers/Public?sortOrder=Asc&excludeFullGames=true&limit=100"
-	local settled, setOff, movesTried, full = false, nil, 0, {}
-	E.emptiest = function(need)
-		local ok, d = pcall(function() return HttpService:JSONDecode(game:HttpGet(LISTED)) end)
-		local best
-		for _, s in ipairs(ok and type(d) == "table" and type(d.data) == "table" and d.data or {}) do
-			local n, most = tonumber(s.playing), tonumber(s.maxPlayers) or 0
-			if type(s.id) == "string" and n and s.id ~= game.JobId and not full[s.id] and n + need + 2 <= most and (not best or n < best.n) then best = { id = s.id, n = n } end
-		end
-		return best, ok and type(d) == "table" and type(d.data) == "table"
-	end
-	local failed = TeleportService.TeleportInitFailed
-	if failed then root:add(failed:Connect(function(p) if p == LocalPlayer then if setOff then setOff.failed = true end end end)) end
-	-- true while the one who leads is on the way there
-	local function toEmptiest()
-		if not GS.quiet then GF.lobbyText = "switched off" E.party.go = nil return false end
-		if settled then return false end
-		if E.party.ownRoom() or E.myRoom() or not setOff and os.time() - (tonumber(E.party.last.hopped) or 0) < 300 then settled = true; E.party.go = nil; GF.lobbyText = "staying here" return false end
-		local now = os.clock()
-		if now - E.startedAt < 4 then return true end
-		if setOff then
-			if not setOff.went then
-				-- the others read the note once a second: give them time to
-				if now - setOff.at < 4 then return true end
-				setOff.went = now
-				E.party.last.hopped = os.time()
-				E.party.keepLast()
-				if GF.saveConfig then pcall(GF.saveConfig) end
-				pcall(function() TeleportService:TeleportToPlaceInstance(LOBBY, setOff.id, LocalPlayer) end)
-				return true
-			end
-			if not setOff.failed and now - setOff.went < 25 then return true end
-			full[setOff.id] = true
-			setOff, E.party.go, E.party.last.hopped = nil, nil, nil
-			E.party.keepLast()
-			movesTried += 1
-		end
-		if movesTried >= 3 then settled = true; GF.lobbyText = "couldn't get into an emptier one" return false end
-		local mine = { [LocalPlayer.Name] = true }
-		for _, d in ipairs(E.party.coming()) do mine[d.name] = true end
-		for _, d in ipairs(E.party.crew()) do mine[d.name] = true end
-		local group, strangers = 0, 0
-		for _ in pairs(mine) do group += 1 end
-		for _, p in ipairs(Players:GetPlayers()) do if not mine[p.Name] then strangers += 1 end end
-		local best, listed = E.emptiest(group)
-		if not best then settled = true; GF.lobbyText = listed and "no emptier one" or "couldn't get the list of lobbies" return false end
-		if strangers <= best.n + 3 then settled = true; GF.lobbyText = ("this one is empty enough (%d others)"):format(strangers) return false end
-		setOff = { id = best.id, at = now }
-		E.party.go = { job = best.id, t = os.time() }
-		GF.lobbyText = ("going to the emptiest one (%d players)"):format(best.n)
-		elog(GF.lobbyText)
-		return true
-	end
-	GF.lobbyAgain = function()
-		if not E.inLobby() then notify("Emptiest Lobby", "It looks by itself after the dungeon.") return false end
-		settled, setOff, movesTried, E.party.go, E.party.last.hopped = false, nil, 0, nil, nil
-		table.clear(full)
-		E.party.keepLast()
-		GF.lobbyText = "looking"
-		return true
-	end
 	local function follow(lead)
 		local name, note = lead.name, lead.note
 		if sinceFor ~= name then sinceFor, since = name, os.clock() end
 		local mine = E.myRoom()
 		local room = roomOf(name)
-		local go = note and type(note.go) == "table" and os.time() - (tonumber(note.go.t) or 0) < 90 and note.go.job or nil
 		if sitsIn(room, LocalPlayer.Name) then farTries = 0; GF.queueText = "in " .. name .. "'s party, waiting for the start" return end
 		if mine and mine.Name ~= name then
 			if os.clock() - joinAt > 4 then joinAt = os.clock(); GF.queueText = "leaving the other party"; E.fire("leaveGame") end
 			return
-		end
-		-- it said which lobby it's going to: straight there, no need to wait and see
-		if go then
-			if go ~= game.JobId then hop(go, name) elseif not Players:FindFirstChild(name) then GF.queueText = "in the lobby " .. name .. " picked, waiting for it" end
-			if go ~= game.JobId or not Players:FindFirstChild(name) then return end
 		end
 		if room then
 			local shut = room:FindFirstChild("private", true)
@@ -4191,7 +4458,7 @@ do
 			if type(note.job) ~= "string" or note.job == "" then return end
 			if note.room then joinFar(note.job, name) return end
 			-- no party open yet: give them a moment, then go and stand in the same lobby
-			if os.clock() - since > (note.quiet and 4 or 20) then hop(note.job, name) else GF.queueText = "waiting for " .. name .. " to open a dungeon" end
+			if os.clock() - since > 20 then hop(note.job, name) else GF.queueText = "waiting for " .. name .. " to open a dungeon" end
 			return
 		end
 		-- they play on another PC: look through the parties open on other servers, one dungeon at a time
@@ -4230,8 +4497,6 @@ do
 		local lead = E.party.lead()
 		if not lead and not GS.autoQueue then GF.queueText = "off" return end
 		if E.value("teleporting", false) then GF.queueText = "teleporting" return end
-		if lead and lead.note and type(lead.note.go) == "table" and lead.note.go.job ~= game.JobId then follow(lead) return end
-		if not lead and toEmptiest() then GF.queueText = GF.lobbyText ~= "-" and GF.lobbyText or "looking for the emptiest lobby" return end
 		local busy = E.lobbyBusy and E.lobbyBusy()
 		if busy then GF.queueText = busy return end
 		if lead then follow(lead) return end
@@ -4335,8 +4600,9 @@ end
 
 ------------------------------------------------------------------------------------------------ gear
 do
-	GS.autoEquip, GS.autoSell, GS.sellUpTo, GS.sellAbilities, GS.upgradeGear, GS.keepGold, GS.autoSkill, GS.skillStat =
-		true, false, "uncommon", false, true, 0, false, "Auto"
+	-- (sellAuto, sellMost and sellSkills used to be autoSell, sellUpTo and sellAbilities, which went by rarity)
+	GS.autoEquip, GS.sellAuto, GS.sellMost, GS.sellSkills, GS.upgradeGear, GS.keepGold, GS.autoSkill, GS.skillStat =
+		true, true, "rare", true, true, 0, false, "Auto"
 	GF.RARITIES = { "common", "uncommon", "rare", "epic", "legendary" }
 	GF.SKILLS = { "Auto", "Spell Power", "Physical Power", "Stamina" }
 	GF.gearText, GF.sellText, GF.upgradeText, GF.skillText, GF.junkText = "-", "-", "-", "-", "press Look First"
@@ -4387,6 +4653,120 @@ do
 		if kind and upgrading() then p = grown(p, roomFor(it)) end
 		return p + (tonumber(it.health) or 0) * (mage and 0.05 or 0.12)
 	end
+	-- What an item is in itself, whatever has been put into it so far: its power without its upgrades, and what it would be with
+	-- all of them. That's what pieces are compared by when it's about keeping, selling and giving away.
+	local function bare(v, n)
+		for _ = 1, n do
+			local was
+			for d = 10, 1, -1 do if v - d > 0 and step(v - d) == d then was = v - d break end end
+			if not was then break end
+			v = was
+		end
+		return v
+	end
+	local function pw_(it) return (tonumber(it.spellPower) or 0) * 7 + (tonumber(it.physicalDamage or it.physicalPower) or 0) end
+	local known = setmetatable({}, { __mode = "k" })        -- worked out once per item; a fresh look into the bag brings fresh ones
+	local function measure_(it, kind, tank, mage)
+		local up, most = tonumber(it.currentUpgrade) or 0, tonumber(it.maxUpgrades) or 0
+		local pw, hp = power(it, mage), tonumber(it.health) or 0
+		if tank and kind ~= "weapons" then
+			local more = pw * 0.3
+			return hp + more, grown(hp, most) + more
+		end
+		-- upgrades go into one power; into this one if it's the bigger of the two
+		local v = pw >= power(it, not mage) and bare(pw, up) or pw
+		local more = hp * (mage and 0.05 or 0.12)
+		return v + more, grown(v, most) + more
+	end
+	E.measure = function(it, kind, tank, mage)
+		local all = known[it]
+		if not all then all = {} known[it] = all end
+		local k = (tank and 2 or 0) + (mage and 1 or 0) + 1
+		local m = all[k]
+		if not m or m[3] ~= it.currentUpgrade or m[4] ~= pw_(it) then local b, f = measure_(it, kind, tank, mage) m = { b, f, it.currentUpgrade, pw_(it) } all[k] = m end
+		return m[1], m[2]
+	end
+	local function mine(it, kind) return E.measure(it, kind, E.isGuardian(), E.bySpell()) end
+	-- the best piece you could wear at your level right now: plain, and fully upgraded
+	E.bestOwned = function(kind)
+		local level, b1, f1 = E.stat("Level"), nil, nil
+		for _, it in pairs(bag and bag[kind] or {}) do
+			if (tonumber(it.levelReq) or 0) <= level then
+				local b, f = mine(it, kind)
+				if not f1 or f > f1 or f == f1 and b > b1 then b1, f1 = b, f end
+			end
+		end
+		return b1, f1
+	end
+	-- Nothing you'd ever put on: something else of yours that you can wear today is at least as good, plain and fully upgraded.
+	local function outdone(kind, key, it)
+		local b, f = mine(it, kind)
+		local level = E.stat("Level")
+		for k, o in pairs(bag and bag[kind] or {}) do
+			if k ~= key and (tonumber(o.levelReq) or 0) <= level then
+				local ob, of = mine(o, kind)
+				if ob >= b and of >= f and (ob > b or of > f or o.equipped == true or it.equipped ~= true and tostring(k) < tostring(key)) then return o end
+			end
+		end
+		return nil
+	end
+	-- your skills by name, with how many copies; with `all` also the ones your level doesn't allow yet
+	E.ownSkills = function(all)
+		local level, by, out = E.stat("Level"), {}, {}
+		for _, it in pairs(bag and bag.abilities or {}) do
+			if it.name and (all or (tonumber(it.levelReq) or 0) <= level) then
+				local o = by[it.name]
+				if not o then o = { name = it.name, n = 0 } by[it.name] = o out[#out + 1] = o end
+				o.n += 1
+			end
+		end
+		table.sort(out, function(a, b) return a.name < b.name end)
+		return out
+	end
+	E.rateAlone = function(i) return i.kind == "spell" and E.castDamage(i) / math.max(i.cd, E.busyFor(i)) or 0 end
+	E.mendAlone = function(i) return i.kind == "heal" and E.mendOf({ { name = i.name } }) or 0 end
+	E.mendValue = function() return bag and E.mendOf(E.ownSkills()) or 0 end
+	-- Skills worth keeping: what you'd use alone and in a group, as healer or not, the best of every other kind, the next best
+	-- attacks, and what a higher level opens if it's better.
+	local keep, keepAt, keepFor = nil, -100, nil
+	local function keepSkills()
+		if keep and keepFor == bag and os.clock() - keepAt < 30 then return keep end
+		local want, own = {}, E.ownSkills()
+		local function need(name, n) if name then want[name] = math.max(want[name] or 0, n or 1) end end
+		for _, team in ipairs({ { group = false }, { group = true, healer = true }, { group = true, healer = false, heals = true } }) do
+			local l = E.bestLoadout(own, team)
+			local c = {}
+			for _, s in ipairs({ "q", "e", "q2", "e2" }) do if l[s] then c[l[s]] = (c[l[s]] or 0) + 1 end end
+			for n, k in pairs(c) do need(n, k) end
+		end
+		local best, atk = {}, {}
+		for _, o in ipairs(E.ownSkills(true)) do
+			local i = E.skill(o.name)
+			if i.side == nil and i.kind == "spell" then need(o.name)                             -- nobody here knows yet who it's for
+			elseif i.kind == "spell" then if i.side == E.side() then atk[#atk + 1] = i end
+			elseif i.kind == "buff" then
+				if E.boostFits(i) and (not best.buff or (i.power or 0) * E.boostFor(i) / i.cd > (best.buff.power or 0) * E.boostFor(best.buff) / best.buff.cd) then best.buff = i end
+			elseif i.kind == "heal" then if not best.heal or E.mendAlone(i) > E.mendAlone(best.heal) then best.heal = i end
+			else if not best[i.kind] or i.cd < best[i.kind].cd then best[i.kind] = i end end
+		end
+		for _, i in pairs(best) do need(i.name) end
+		table.sort(atk, function(a, b) return E.rateAlone(a) > E.rateAlone(b) end)
+		for k = 1, math.min(#atk, 4) do need(atk[k].name) end
+		keep, keepAt, keepFor = want, os.clock(), bag
+		return want
+	end
+	local function inUse(it) if type(it.equipped) ~= "table" then return true end for _, v in pairs(it.equipped) do if v ~= false then return true end end return false end
+	-- something you can do without, whoever else might like it
+	E.spare = function(kind, key, it)
+		if kind ~= "abilities" then return it.equipped == false and outdone(kind, key, it) ~= nil end
+		if inUse(it) then return false end
+		local n = keepSkills()[it.name] or 0
+		if n == 0 then return true end
+		-- copies: the ones in use count first, then by their number
+		local before = 0
+		for k, o in pairs(bag.abilities or {}) do if k ~= key and o.name == it.name and (inUse(o) or tostring(k) < tostring(key)) then before += 1 end end
+		return before >= n
+	end
 	-- for the report: how much better a piece is than what you wear, or nil; and whether Auto Sell would take it
 	E.betterBy = function(kind, it)
 		local mage = E.bySpell()
@@ -4395,12 +4775,14 @@ do
 		local a, b = score(it, mage, kind), on and score(on, mage, kind) or 0
 		return a > b * 1.001 and (b > 0 and ("%d%%"):format(math.floor((a / b - 1) * 100 + 0.5)) or "much") or nil
 	end
+	local function sells(kind, key, it)
+		if rank(it) > (RANK[GS.sellMost] or 1) or kind == "abilities" and not GS.sellSkills then return false end
+		return E.spare(kind, key, it) and E.wantedBy(kind, it) == nil
+	end
 	E.willSell = function(kind, it)
-		if not GS.autoSell or rank(it) > (RANK[GS.sellUpTo] or 1) then return false end
-		if kind == "abilities" then return GS.sellAbilities end
-		local mage = E.bySpell()
-		local on = worn(bag and bag[kind])
-		return on ~= nil and it.equipped == false and power(it, mage) <= power(on, mage) and score(it, mage, kind) <= score(on, mage, kind)
+		if not GS.sellAuto then return false end
+		for key, o in pairs(bag and bag[kind] or {}) do if o == it or o.UniqueItemID ~= nil and o.UniqueItemID == it.UniqueItemID then return sells(kind, key, o) end end
+		return false
 	end
 	local function better(kind, mage, level)
 		local on = worn(bag and bag[kind])
@@ -4457,95 +4839,74 @@ do
 		end
 		return s
 	end
-	-- better damage skills for your class: only where the game's own words say what class a skill is for, and only in place
-	-- of another damage skill, never a heal or a buff
+	-- Puts in what goes together best (see "which skills go together"), for the way you're playing right now: alone or in a group,
+	-- and there by what the others bring. What's in stays unless the new choice is clearly better.
 	GS.autoAbil = true
 	GF.abilText = "-"
-	local SIZE = { line = 1.5, spot = 1.6, around = 1.8, hunt = 1.4 }
-	local function rate(it)
-		local i = E.skill(it.name)
-		if i.kind ~= "spell" then return nil end
-		return i.dmg / math.max(i.cd, 1) * SIZE[i.shape], i.side
+	local pickedFor
+	local function teamKey(t)
+		local own = {}
+		for k, o in ipairs(E.ownSkills()) do own[k] = o.name .. o.n end
+		return table.concat({ E.class(), E.side(), E.stat("Level"), tostring(t.group), tostring(t.healer), tostring(t.heals), tostring(t.taunts), table.concat(own, ",") }, "|")
 	end
 	E.pickSkills = function()
 		local b = E.bag(true)
 		if not b then return end
-		local class, level, did = E.side(), E.stat("Level"), {}
-		local guard = E.isGuardian()
-		-- With no attack in either set you only heal or buff. If you own an attack of your class it goes in: in an empty slot if there
-		-- is one, else over the second heal, else over the one that isn't a heal.
-		local function inSlot(slot) for _, it in pairs(b.abilities or {}) do if type(it.equipped) == "table" and it.equipped[slot] == true then return it end end end
-		local function bestFree(top)
-			local best, key
-			for k, it in pairs(b.abilities or {}) do
-				local free = type(it.equipped) == "table"
-				if free then for _, v in pairs(it.equipped) do if v == true then free = false end end end
-				local r, side = rate(it)
-				if free and r and side == class and (tonumber(it.levelReq) or 0) <= level and r > top and id(k) then best, key, top = it, k, r end
+		local level, did = E.stat("Level"), {}
+		local team = E.team()
+		local want = E.bestLoadout(E.ownSkills(), team)
+		pickedFor = teamKey(team)
+		local function inSlot(slot) for k, it in pairs(b.abilities or {}) do if type(it.equipped) == "table" and it.equipped[slot] == true then return it, k end end return nil end
+		local function nameIn(slot) local it = inSlot(slot) return it and it.name or nil end
+		-- the fighting pair: the same two the other way round is the same thing, and a hair more isn't worth a change
+		local q, e = nameIn("q"), nameIn("e")
+		if q and e and (q == want.e and e == want.q) then want.q, want.e, want.q2, want.e2 = want.e, want.q, want.e2, want.q2
+		elseif q and e and not E.isGuardian() then
+			local a, c = E.skill(q), E.skill(e)
+			-- (a little more when the new pair counts on a number of hits that's only been counted, not seen)
+			local sure = not (want.q and E.unproven(E.skill(want.q)) or want.e and E.unproven(E.skill(want.e)))
+			if (a.kind == "spell" or c.kind == "spell") and E.pairValue(a, c, team.group, want.h) * (sure and 1.05 or 1.2) >= (want.value or 0) then
+				want = E.bestLoadout(E.ownSkills(), team, { q, e })
+				want.q, want.e = q, e
+				if want.q2 and nameIn("e2") == want.q2 and nameIn("q2") == want.e2 then want.q2, want.e2 = want.e2, want.q2 end
 			end
-			return best, key
 		end
-		-- a guardian first: a taunt and a barrier next to each other in the first set, if it owns them
-		if guard then
-			for _, kind in ipairs({ "taunt", "shield" }) do
-				local function is(slot) local it = inSlot(slot) return it and E.skill(it.name).kind == kind end
-				if not is("q") and not is("e") then
-					local best, key, top
+		for _ = 1, 2 do
+			for _, slot in ipairs({ "q", "e", "q2", "e2" }) do
+				local name = want[slot]
+				if name and nameIn(slot) ~= name then
+					-- a copy that isn't in any slot, else one that isn't where it's wanted
+					local key, loose
 					for k, it in pairs(b.abilities or {}) do
-						local i = E.skill(it.name)
-						local s = i.kind == kind and i.reach * 100 + (tonumber(it.levelReq) or 0) - i.cd
-						if s and type(it.equipped) == "table" and (tonumber(it.levelReq) or 0) <= level and id(k) and (not top or s > top) then best, key, top = it, k, s end
+						if it.name == name and (tonumber(it.levelReq) or 0) <= level and id(k) and type(it.equipped) == "table" then
+							local at
+							for s, v in pairs(it.equipped) do if v == true then at = s end end
+							if not at then key, loose = k, true elseif not loose and want[at] ~= name then key = k end
+						end
 					end
-					if best then
-						local function kept(slot) local it = inSlot(slot) local x = it and E.skill(it.name).kind return x == "taunt" or x == "shield" end
-						local slot = not inSlot("q") and "q" or not inSlot("e") and "e" or kept("q") and "e" or "q"
+					if key then
+						local old = nameIn(slot)
 						E.ask("equipItem", "ability", id(key), slot)
 						task.wait(0.4)
 						b = E.bag(true) or b
-						if (inSlot(slot) or {}).name == best.name then did[#did + 1] = best.name .. ", to " .. (kind == "taunt" and "draw them in" or "take the hits") end
+						if nameIn(slot) == name then did[#did + 1] = name .. " in " .. string.upper(slot) .. (old and " instead of " .. old or "") end
 					end
 				end
 			end
 		end
-		local attacks = guard
-		for _, slot in ipairs({ "q", "e", "q2", "e2" }) do local it = inSlot(slot) if it and rate(it) then attacks = true end end
-		for _, set in ipairs(attacks and {} or { { "q", "e" } }) do
-			local one, two = inSlot(set[1]), inSlot(set[2])
-			if true then
-				local slot = not two and set[2] or not one and set[1] or E.skill(one.name).kind ~= "heal" and E.skill(two.name).kind == "heal" and set[1] or set[2]
-				local old, best, key = inSlot(slot), bestFree(0)
-				if best then
-					E.ask("equipItem", "ability", id(key), slot)
-					task.wait(0.4)
-					b = E.bag(true) or b
-					if (inSlot(slot) or {}).name == best.name then did[#did + 1] = best.name .. (old and " instead of " .. old.name or "") .. ", to have an attack" end
-				end
-			end
-		end
-		for _, slot in ipairs({ "q", "e", "q2", "e2" }) do
-			local now
-			for _, it in pairs(b.abilities or {}) do if type(it.equipped) == "table" and it.equipped[slot] == true then now = it end end
-			local have = now and rate(now) or nil
-			if have then
-				local best, key, top = nil, nil, have * 1.15
-				for k, it in pairs(b.abilities or {}) do
-					local free = type(it.equipped) == "table"
-					if free then for _, v in pairs(it.equipped) do if v == true then free = false end end end
-					local r, side = rate(it)
-					if free and r and side == class and (tonumber(it.levelReq) or 0) <= level and r > top and id(k) then best, key, top = it, k, r end
-				end
-				if best then
-					E.ask("equipItem", "ability", id(key), slot)
-					task.wait(0.4)
-					b = E.bag(true) or b
-					local n = b.abilities[key]
-					if n and type(n.equipped) == "table" and n.equipped[slot] == true then did[#did + 1] = best.name .. " instead of " .. now.name end
-				end
-			end
-		end
+		GF.loadoutText = (team.group and "In this group:\n" or "Alone:\n") .. table.concat(want.why, "\n")
 		GF.abilText = #did > 0 and table.concat(did, ", ") or "nothing better to put in"
 		if #did > 0 then elog("skills: " .. GF.abilText) end
 	end
+	GF.loadoutText = "worked out in the lobby"
+	-- others joined or left, a new skill, a new level: worked out again, between fights
+	E.job(12, function()
+		if not (GS.autoEquip and GS.autoAbil) or not bag or not pickedFor or E.value("busyTrading", false) then return end
+		if teamKey(E.team()) == pickedFor then return end
+		local _, _, hrp = E.me()
+		if not E.inLobby() then for _, f in ipairs(E.foes(0.5)) do if hrp and (f.pos - hrp.Position).Magnitude < 90 then return end end end
+		E.pickSkills()
+	end)
 	GF.wornLine = function(i)
 		return function()
 			if not bag then return "reading" end
@@ -4572,36 +4933,28 @@ do
 		return r.ok == true
 	end
 
-	-- what Auto Sell would sell: not worn, at or below the chosen rarity, and not stronger than what you wear
+	-- What Auto Sell would sell: what you can do without, up to the rarity you allow, unless one of your other accounts could use it
 	E.junk = function()
 		local b = E.bag(true)
-		local out, n, gold = { weapon = {}, ability = {}, chest = {}, helmet = {} }, 0, 0
-		if not b then return out, 0, 0 end
-		local limit, mage = RANK[GS.sellUpTo] or 1, E.bySpell()
-		local function add(kind, key, it)
-			table.insert(out[kind], id(key))
-			n += 1
-			gold += tonumber(it.sellPrice) or 0
-		end
-		for _, k in ipairs(KINDS) do
-			local on = worn(b[k[1]])
+		local out, n, gold, kept = { weapon = {}, ability = {}, chest = {}, helmet = {} }, 0, 0, 0
+		if not b then return out, 0, 0, 0 end
+		for _, k in ipairs({ KINDS[1], KINDS[2], KINDS[3], { "abilities", "ability" } }) do
 			for key, it in pairs(b[k[1]] or {}) do
-				-- kept if it beats what you wear for the way you play, even when you can't wear it yet
-				if it.equipped == false and on and rank(it) <= limit and id(key) and power(it, mage) <= power(on, mage) and score(it, mage, k[1]) <= score(on, mage, k[1]) then add(k[2], key, it) end
+				if id(key) and rank(it) <= (RANK[GS.sellMost] or 1) and (k[1] ~= "abilities" or GS.sellSkills) and E.spare(k[1], key, it) then
+					if E.wantedBy(k[1], it) then kept += 1
+					else
+						table.insert(out[k[2]], id(key))
+						n += 1
+						gold += tonumber(it.sellPrice) or 0
+					end
+				end
 			end
 		end
-		if GS.sellAbilities then
-			for key, it in pairs(b.abilities or {}) do
-				local used = type(it.equipped) ~= "table"
-				if not used then for _, v in pairs(it.equipped) do if v ~= false then used = true end end end
-				if not used and rank(it) <= limit and id(key) then add("ability", key, it) end
-			end
-		end
-		return out, n, gold
+		return out, n, gold, kept
 	end
 	GF.lookJunk = function()
-		local _, n, gold = E.junk()
-		GF.junkText = n == 0 and "nothing to sell" or ("%d item(s) for %s gold"):format(n, E.short(gold))
+		local _, n, gold, kept = E.junk()
+		GF.junkText = (n == 0 and "nothing to sell" or ("%d item(s) for %s gold"):format(n, E.short(gold))) .. (kept > 0 and (", %d kept for your other accounts"):format(kept) or "")
 	end
 	E.sellJunk = function()
 		local list, n = E.junk()
@@ -4697,15 +5050,18 @@ do
 	local did, doing = false, nil
 	E.lobbyBusy = function()
 		if doing then return doing end
-		if not did and (GS.autoEquip or GS.autoSell or GS.upgradeGear) then return "sorting your gear" end
+		if not did and (GS.autoEquip or GS.sellAuto or GS.upgradeGear) then return "sorting your gear" end
 		return E.rewardBusy and E.rewardBusy() or nil
 	end
 	E.job(2, function()
 		if did or not E.inLobby() or os.clock() - E.startedAt < 6 then return end
+		-- first whatever your accounts have for each other, then the rest
+		local sharing = E.shareBusy and E.shareBusy()
+		if sharing then doing = sharing return end
 		doing = "sorting your gear"
 		if GS.autoEquip then pcall(E.equipBetter) if GS.autoAbil then pcall(E.pickSkills) end end
 		if GS.upgradeGear then pcall(E.upgradeWorn) end
-		if GS.autoSell then pcall(E.sellJunk) end
+		if GS.sellAuto then pcall(E.sellJunk) end
 		did, doing = true, nil
 	end)
 end
@@ -4898,6 +5254,386 @@ do
 		return ("%d of %d on"):format(on, #LIST)
 	end
 end
+------------------------------------------------------------------------------------------------ sharing between your accounts
+-- Every account on this PC writes down what's in its bag, what it wears and what it could use. From that each one works out what
+-- another has lying around that would make it stronger, and asks for it; the owner hands it over in the game's own trade window.
+-- Three rules keep that safe: only with accounts that leave such a file in this PC's folder and stand in the same lobby, only
+-- gifts (nobody puts gold in, the one who gets something puts nothing in), and the receiver only accepts exactly what was agreed.
+do
+	GS.shareItems = true
+	GF.shareText = "-"
+	local DIR = CACHE .. "/kenan/bags"
+	local KINDS = { { "weapons", "weapon" }, { "chests", "chest" }, { "helmets", "helmet" }, { "abilities", "ability" } }
+	local ONE = { weapons = "weapon", chests = "chest", helmets = "helmet", abilities = "ability" }
+	local made = false
+	local ask, give = {}, nil                                -- what this account asks for; what it's handing over right now
+	local failed = {}                                        -- item -> until when not to try again
+	local bags, bagsAt = {}, -10
+	-- the bags of the others, also of those who aren't playing right now (a week back)
+	E.bags = function()
+		if os.clock() - bagsAt < 1.5 then return bags end
+		bagsAt = os.clock()
+		bags = {}
+		local ok, all = pcall(function() return listfiles(DIR) end)
+		for _, f in ipairs(ok and type(all) == "table" and all or {}) do
+			local id = tonumber(string.match(tostring(f), "(%d+)%.json$"))
+			if id and id ~= LocalPlayer.UserId then
+				local good, d = pcall(function() return HttpService:JSONDecode(readfile(f)) end)
+				if good and type(d) == "table" and d.v == 1 and d.id == id and type(d.items) == "table" and os.time() - (tonumber(d.t) or 0) < 604800 then bags[#bags + 1] = d end
+			end
+		end
+		table.sort(bags, function(a, b) return a.id < b.id end)
+		return bags
+	end
+	-- one that's here with you: its note says this very lobby, and the game shows the player
+	local function here(id)
+		for _, d in ipairs(E.party.linked()) do
+			if d.id == id and d.job == game.JobId and d.age <= 8 then
+				local p = Players:FindFirstChild(d.name)
+				if p and p:IsA("Player") and p.UserId == id then return p end
+			end
+		end
+		return nil
+	end
+	E.matesHere = function()
+		local t = {}
+		for _, o in ipairs(E.bags()) do if here(o.id) then t[#t + 1] = o end end
+		return t
+	end
+
+	-- what an item would be to somebody, by their class: plain, and fully upgraded
+	local function worthTo(it, kind, o) return E.measure(it, kind, o.class == "Guardian", o.side == "Mage") end
+	-- would it help one of your other accounts, playing right now or not? Then it isn't sold.
+	E.wantedBy = function(kind, it)
+		if not GS.shareItems then return nil end
+		local lv = tonumber(it.levelReq) or 0
+		for _, o in ipairs(E.bags()) do
+			if lv <= (o.level or 0) + 3 then
+				if kind ~= "abilities" then
+					local b, f = worthTo(it, kind, o)
+					local best = type(o.best) == "table" and o.best[kind]
+					if f > 0 and (type(best) ~= "table" or f > (best[2] or 0) * 1.03 and b > (best[1] or 0) * 0.8) then return o end
+				elseif not (type(o.skills) == "table" and o.skills[it.name]) then
+					local i = E.skill(it.name)
+					if i.kind == "spell" and i.side == o.side and E.rateAlone(i) > (o.third or 0) then return o end
+					if i.kind == "buff" and (i.mark == "spellBuff") == (o.side == "Mage") then return o end
+					if (i.kind == "taunt" or i.kind == "shield") and o.class == "Guardian" and not (o.has or {})[i.kind] then return o end
+					if i.kind == "heal" and E.mendAlone(i) > (o.mendBest or 0) then return o end
+				end
+			end
+		end
+		return nil
+	end
+
+	-- this account's page ---------------------------------------------------------------------------------------------------
+	local written
+	local function publish()
+		local b = E.bag()
+		if not b or not writefile then return end
+		if not made then
+			made = true
+			for _, d in ipairs({ CACHE, CACHE .. "/kenan", DIR }) do pcall(function() if not isfolder(d) then makefolder(d) end end) end
+		end
+		local own = E.ownSkills(true)
+		local d = { v = 1, id = LocalPlayer.UserId, name = LocalPlayer.Name, t = os.time(), level = E.stat("Level"), class = E.class(), side = E.side(), items = {}, best = {}, skills = {}, has = {},
+			mend = E.mendOf(own), mendBest = 0, third = 0, ask = ask, give = give, wants = GS.shareItems }
+		for _, k in ipairs(KINDS) do
+			if k[1] ~= "abilities" then local x, y = E.bestOwned(k[1]) if x then d.best[k[1]] = { x, y } end end
+			for key, it in pairs(b[k[1]] or {}) do
+				local n = tonumber(string.match(key, "(%d+)$"))
+				if n and it.UniqueItemID and E.spare(k[1], key, it) then
+					d.items[#d.items + 1] = { k = k[1], n = n, u = it.UniqueItemID, name = it.name, levelReq = it.levelReq, spellPower = it.spellPower, physicalDamage = it.physicalDamage, physicalPower = it.physicalPower,
+						health = it.health, currentUpgrade = it.currentUpgrade, maxUpgrades = it.maxUpgrades, rarity = it.rarity }
+				end
+			end
+		end
+		local rates = {}
+		for _, o in ipairs(own) do
+			local i = E.skill(o.name)
+			d.skills[o.name] = o.n
+			d.has[i.kind] = true
+			if i.kind == "heal" then d.mendBest = math.max(d.mendBest, E.mendAlone(i)) elseif i.kind == "spell" and i.side == d.side then rates[#rates + 1] = E.rateAlone(i) end
+		end
+		table.sort(rates, function(x, y) return x > y end)
+		d.third = rates[3] or 0
+		pcall(writefile, DIR .. "/" .. tostring(d.id) .. ".json", HttpService:JSONEncode(d))
+		written = d
+		return d
+	end
+	E.publishBag = publish
+
+	-- what others have lying around that would help this account, best first
+	local tried, triedFor = {}, nil                           -- what one more skill would bring, worked out once per skill
+	local function wishes()
+		local out = {}
+		local level = E.stat("Level")
+		local best = {}
+		local own = E.ownSkills()
+		local team = E.team()
+		local now = E.bestLoadout(own, team)
+		local kinds = {}
+		for _, o in ipairs(own) do kinds[E.skill(o.name).kind] = true end
+		local sig = { E.class(), E.stat("Level"), tostring(team.group), tostring(team.healer) }
+		for _, o in ipairs(own) do sig[#sig + 1] = o.name end
+		sig = table.concat(sig, "|")
+		if sig ~= triedFor then tried, triedFor = {}, sig end
+		local fresh = 0
+		for _, o in ipairs(E.matesHere()) do
+			for _, it in ipairs(o.items) do
+				if (tonumber(it.levelReq) or 0) <= level and (failed[it.u] or 0) < os.clock() then
+					local gain
+					if it.k ~= "abilities" then
+						local _, mine = E.bestOwned(it.k)
+						local _, f = E.measure(it, it.k, E.isGuardian(), E.bySpell())
+						gain = mine and f / math.max(mine, 1) - 1 or f > 0 and 9 or nil
+						if gain and gain < 0.03 then gain = nil end
+					else
+						local i = E.skill(it.name)
+						if (i.kind == "spell" and i.side == E.side() or i.kind == "buff" and E.boostFits(i)) then
+							if tried[it.name] == nil and fresh < 4 then         -- a few at a time, the rest the next second
+								fresh += 1
+								local with = table.clone(own)
+								with[#with + 1] = { name = it.name, n = 1 }
+								local l = E.bestLoadout(with, team)
+								tried[it.name] = l.value > (now.value or 0) * 1.05 and l.value / math.max(now.value or 0, 1) - 1 or false
+							end
+							gain = tried[it.name] or nil
+						elseif i.kind == "taunt" or i.kind == "shield" then gain = E.isGuardian() and not kinds[i.kind] and 5 or nil
+						elseif i.kind == "heal" then gain = not kinds.heal and (E.isMage() or E.isGuardian()) and 1 or nil end
+					end
+					local slot = it.k == "abilities" and "abilities" .. E.skill(it.name).kind or it.k
+					if gain and (not best[slot] or gain > best[slot].gain) then best[slot] = { to = o.id, u = it.u, k = it.k, n = it.n, name = it.name, gain = math.min(gain, 9) } end
+				end
+			end
+		end
+		for _, w in pairs(best) do out[#out + 1] = w end
+		table.sort(out, function(a, b) if a.gain ~= b.gain then return a.gain > b.gain end return a.u < b.u end)
+		return out
+	end
+
+	-- the trade window, as the server keeps it --------------------------------------------------------------------------------
+	local function trade()
+		local all = Workspace:FindFirstChild("trading")
+		for _, t in ipairs(all and all:GetChildren() or {}) do
+			local mine, theirs
+			for _, v in ipairs(t:GetChildren()) do
+				if v:IsA("ObjectValue") then if v.Value == LocalPlayer then mine = v elseif v.Value ~= nil then theirs = v end end
+			end
+			if mine then return t, mine, theirs end
+		end
+		return nil
+	end
+	local function offered(side)
+		local t = {}
+		for _, v in ipairs(side and side:GetChildren() or {}) do
+			local kind = v:FindFirstChild("type")
+			if kind and v:GetAttribute("uniqueTradeId") ~= nil then
+				local name = v:FindFirstChild("name")
+				t[#t + 1] = { kind = kind.Value, n = tonumber(v:GetAttribute("uniqueTradeId")), name = name and name.Value or v.Name }
+			end
+		end
+		local gold = side and side:FindFirstChild("goldOffer")
+		return t, gold and tonumber(gold.Value) or 0
+	end
+	local function accepted(t, name) local v = t and t:FindFirstChild(name .. "Accepted") return v ~= nil and v.Value == true end
+	local function wait_(sec, test) local at = os.clock() while os.clock() - at < sec and E.alive() do local r = test() if r then return r end task.wait(0.2) end return nil end
+	local function stopTrade() if trade() then E.fire("changePlayerToNotBusyTrading") task.wait(0.5) end end
+	local function locked() return ReplicatedStorage:GetAttribute("TradingLocked") == true and LocalPlayer:GetAttribute("TradeAllowlisted") ~= true end
+	local function free() return E.inLobby() and not E.value("busyTrading", false) and not E.value("teleporting", false) and not trade() end
+
+	-- handing over: ask them into a trade, put in what was promised and nothing else, accept, look whether it's gone
+	local busyWith
+	local function handOver(o, p, items)
+		busyWith = p.Name
+		GF.shareText = "giving " .. p.Name .. " " .. items[1].name .. (#items > 1 and " and " .. (#items - 1) .. " more" or "")
+		give = { to = o.id, t = os.time(), items = {} }
+		for i, it in ipairs(items) do give.items[i] = { name = it.name, k = ONE[it.k] } end
+		publish()
+		task.wait(1.2)                                        -- they have to have read it before the request comes
+		local function fail(why, sec)
+			stopTrade()
+			for _, it in ipairs(items) do failed[it.u] = os.clock() + (sec or 300) end
+			GF.shareText = "didn't work with " .. p.Name .. ": " .. why
+			elog("trade: " .. GF.shareText)
+			give, busyWith = nil, nil
+			publish()
+			return false
+		end
+		local said = E.ask("sendTradeRequest", p)
+		if said ~= "sent" then return fail(said == "DND" and "they have trade requests switched off in the game's settings" or tostring(said), (said == "busyTrading" or said == nil) and 10 or nil) end
+		local t = wait_(14, function() local t, _, theirs = trade() return theirs and theirs.Value == p and t or nil end)
+		if not t then return fail("they didn't come into the trade") end
+		for _, it in ipairs(items) do E.fire("addItemToTradeFolder", ONE[it.k], it.n) task.wait(0.35) end
+		local function right()
+			local _, mine, theirs = trade()
+			if not mine or not theirs or theirs.Value ~= p then return nil end
+			local a, gold = offered(mine)
+			if gold ~= 0 or #a ~= #items then return nil end
+			for _, x in ipairs(a) do
+				local ok = false
+				for _, it in ipairs(items) do if x.n == it.n and x.kind == ONE[it.k] then ok = true end end
+				if not ok then return nil end
+			end
+			return true
+		end
+		if not wait_(6, right) then return fail("the items didn't go in") end
+		local at = os.clock()
+		while trade() and os.clock() - at < 25 do
+			if not right() then return fail("something else lay in the trade") end
+			if not accepted(trade(), LocalPlayer.Name) then E.fire("playerAcceptTrade") end
+			task.wait(1.2)
+		end
+		if trade() then return fail("it took too long") end
+		task.wait(1)
+		local b = E.bag(true)
+		local gone = 0
+		for _, it in ipairs(items) do
+			local still = false
+			for _, x in pairs(b and b[it.k] or {}) do if x.UniqueItemID == it.u then still = true end end
+			if not still then gone += 1 else failed[it.u] = os.clock() + 300 end
+		end
+		give, busyWith = nil, nil
+		publish()
+		GF.shareText = gone == #items and ("gave %s %d item%s"):format(p.Name, gone, gone == 1 and "" or "s") or ("only %d of %d went over"):format(gone, #items)
+		elog("trade: " .. GF.shareText)
+		return gone > 0
+	end
+	-- getting something: only from the account whose file says it's giving to you, and only exactly that
+	local function receive(p)
+		local o
+		for _, x in ipairs(E.bags()) do if x.id == p.UserId then o = x end end
+		local g = o and here(p.UserId) and type(o.give) == "table" and o.give
+		if not g or g.to ~= LocalPlayer.UserId or os.time() - (tonumber(g.t) or 0) > 60 or type(g.items) ~= "table" or #g.items == 0 then return false end
+		busyWith = p.Name
+		GF.shareText = "getting " .. g.items[1].name .. " from " .. p.Name
+		local function out(why) stopTrade() GF.shareText = "called off: " .. why elog("trade: " .. GF.shareText) busyWith = nil return false end
+		local said = E.ask("acceptTradeRequest", p)
+		pcall(function() local gui = LocalPlayer.PlayerGui:FindFirstChild("tradeRequest") if gui then gui:Destroy() end end)
+		if said ~= "beginTrade" then return out(tostring(said)) end
+		if not wait_(8, function() local _, _, theirs = trade() return theirs and theirs.Value == p or nil end) then return out("the trade didn't open") end
+		local function right()
+			local _, mine, theirs = trade()
+			if not mine or not theirs or theirs.Value ~= p then return nil end
+			local a, gold = offered(mine)
+			if #a > 0 or gold ~= 0 then return nil end           -- never anything of yours
+			local need = {}
+			for _, x in ipairs(g.items) do need[x.k .. "|" .. x.name] = (need[x.k .. "|" .. x.name] or 0) + 1 end
+			local b = offered(theirs)
+			if #b ~= #g.items then return nil end
+			for _, x in ipairs(b) do local k = x.kind .. "|" .. x.name if (need[k] or 0) < 1 then return nil end need[k] -= 1 end
+			return true
+		end
+		if not wait_(15, right) then return out("not what was agreed") end
+		local at = os.clock()
+		while trade() and os.clock() - at < 25 do
+			if not right() then return out("it was changed") end
+			if not accepted(trade(), LocalPlayer.Name) then E.fire("playerAcceptTrade") end
+			task.wait(1.2)
+		end
+		if trade() then return out("it took too long") end
+		task.wait(1)
+		E.bag(true)
+		GF.shareText = ("got %s%s from %s"):format(g.items[1].name, #g.items > 1 and " and " .. (#g.items - 1) .. " more" or "", p.Name)
+		elog("trade: " .. GF.shareText)
+		busyWith = nil
+		ask = {}
+		pcall(E.equipBetter)
+		if GS.autoAbil then pcall(E.pickSkills) end
+		publish()
+		return true
+	end
+	E.tradeParts = { trade = trade, offered = offered, receive = receive, handOver = handOver, wishes = wishes, here = here }
+
+	local knocked
+	local ev = E.remote("cloneTradeRequestGui")
+	if ev and ev:IsA("RemoteEvent") then root:add(ev.OnClientEvent:Connect(function(p) if typeof(p) == "Instance" and p:IsA("Player") then knocked = { p = p, at = os.clock() } end end)) end
+
+	-- Anything still to be settled before the next dungeon opens? A minute and a half at most, then life goes on.
+	local quietSince, beganAt = nil, nil
+	local done = false
+	E.shareBusy = function()
+		if not GS.shareItems or not E.inLobby() or locked() or done then return nil end
+		if busyWith then return "trading with " .. busyWith end
+		local mates = E.matesHere()
+		if #mates == 0 then
+			-- they may still be on their way out of the dungeon
+			if os.clock() - E.startedAt < 12 and #E.bags() > 0 then for _, d in ipairs(E.party.linked()) do if d.age > 4 and d.age < 40 then return "waiting for the others, to share items" end end end
+			return nil
+		end
+		beganAt = beganAt or os.clock()
+		if os.clock() - beganAt > 90 then done = true return nil end
+		for _, o in ipairs(mates) do if type(o.ask) == "table" then for _, w in ipairs(o.ask) do if w.to == LocalPlayer.UserId and (failed[w.u] or 0) < os.clock() then return "sharing items" end end end end
+		if #ask > 0 then return "asked for " .. ask[1].name end
+		if os.clock() - beganAt < 9 then return "seeing what the others have" end
+		return nil
+	end
+	local function step()
+		if not E.inLobby() or not GS.shareItems then
+			if not written or os.time() - written.t > 45 then publish() end
+			return
+		end
+		if busyWith then return end
+		if locked() then GF.shareText = "the game has trading switched off" return end
+		-- somebody at the door?
+		if knocked then
+			local k = knocked
+			knocked = nil
+			if os.clock() - k.at < 12 and not trade() then receive(k.p) return end
+		end
+		local mates = E.matesHere()
+		local want = #mates > 0 and not done and wishes() or {}
+		local sig = {}
+		for i, w in ipairs(want) do sig[i] = w.u end
+		local old = {}
+		for i, w in ipairs(ask) do old[i] = w.u end
+		if table.concat(sig) ~= table.concat(old) or not written or os.time() - written.t > 20 then ask = want publish() end
+		if #mates == 0 then if GF.shareText == "-" then GF.shareText = "none of your other accounts is here" end return end
+		if not free() then return end
+		-- who asks for something of mine: each item goes to whom it helps most
+		local asked = false
+		for _, o in ipairs(mates) do for _, w in ipairs(type(o.ask) == "table" and o.ask or {}) do if w.to == LocalPlayer.UserId then asked = true end end end
+		local b = E.bag(asked)
+		local has = {}
+		for _, k in ipairs(KINDS) do for key, it in pairs(b and b[k[1]] or {}) do if it.UniqueItemID and E.spare(k[1], key, it) then has[it.UniqueItemID] = { k = k[1], n = tonumber(string.match(key, "(%d+)$")), u = it.UniqueItemID, name = it.name } end end end
+		local to = {}
+		for _, o in ipairs(mates) do
+			for _, w in ipairs(type(o.ask) == "table" and o.ask or {}) do
+				if w.to == LocalPlayer.UserId and has[w.u] and (failed[w.u] or 0) < os.clock() then
+					local c = to[w.u]
+					if not c or (w.gain or 0) > c.gain then to[w.u] = { o = o, gain = tonumber(w.gain) or 0 } end
+				end
+			end
+		end
+		local who, sum = nil, {}
+		for _, c in pairs(to) do sum[c.o.id] = (sum[c.o.id] or 0) + c.gain if not who or sum[c.o.id] > sum[who.id] or sum[c.o.id] == sum[who.id] and c.o.id < who.id then who = c.o end end
+		if not who then if GF.shareText == "-" and beganAt and os.clock() - beganAt > 9 then GF.shareText = "nobody needs anything of the others'" end return end
+		if type(who.give) == "table" then return end              -- they're busy handing something over themselves
+		-- both want something of each other: the one with the lower number goes first, so they don't knock at the same moment
+		if who.id < LocalPlayer.UserId and beganAt and os.clock() - beganAt < 45 then for _, w in ipairs(ask) do if w.to == who.id and (failed[w.u] or 0) < os.clock() then return end end end
+		local items = {}
+		for u, c in pairs(to) do if c.o.id == who.id and #items < 8 then items[#items + 1] = has[u] end end
+		table.sort(items, function(a, b_) return a.u < b_.u end)
+		local p = here(who.id)
+		if p then handOver(who, p, items) end
+	end
+	E.shareStep = step
+	task.spawn(function()
+		local why
+		task.wait(4)
+		while E.alive() do
+			local ok, err = pcall(step)
+			if not ok then busyWith, give = nil, nil if err ~= why then why = err; elog("sharing failed: " .. tostring(err)) end end
+			task.wait(E.inLobby() and 1 or 10)
+		end
+	end)
+	GF.shareLine = function() return GS.shareItems and GF.shareText or "off" end
+	GF.bagsLine = function()
+		local t = {}
+		for _, o in ipairs(E.bags()) do t[#t + 1] = ("%s (%s %d%s)"):format(o.name, o.class, o.level or 0, here(o.id) and ", here" or "") end
+		return #t == 0 and "no other account yet" or table.concat(t, ", ")
+	end
+end
+
 
 ------------------------------------------------------------------------------------------------ what you see
 -- The way it's walking, as neon purple parts on the floor; enemy attacks, as boxes over exactly the shape that hits.
@@ -5619,8 +6355,8 @@ do
 		if by and needs > level then return "keep", ("Waits for level %d, %s better"):format(needs, by) end
 		if by then return "keep", by .. " better, waiting to be put on" end
 		if E.willSell(box, it) then return "sell", ("Sold on the next lobby visit, %s gold"):format(E.short(tonumber(it.sellPrice) or 0)) end
-		if not GS.autoSell then return "keep", "Not better; selling is off, worth " .. E.short(tonumber(it.sellPrice) or 0) end
-		return "keep", (RANK[string.lower(tostring(it.rarity))] or 9) > (RANK[GS.sellUpTo] or 1) and "Not better, but rarer than you sell" or "Not better"
+		if not GS.sellAuto then return "keep", "Not better; selling is off, worth " .. E.short(tonumber(it.sellPrice) or 0) end
+		return "keep", (RANK[string.lower(tostring(it.rarity))] or 9) > (RANK[GS.sellMost] or 1) and "Not better, but rarer than you sell" or E.wantedBy and E.wantedBy(box, it) and "For " .. E.wantedBy(box, it).name .. ", who can use it" or "Good to have later"
 	end
 	local function drops(had)
 		local out, seen = {}, {}
@@ -6932,21 +7668,22 @@ local function buildSkills(cols)
 	TextBlock(b, 1, 0.5, GF.skillLine(2))
 	local n = Card(cols[1], "Right Now", 3)
 	StatusRow(n, 1, true, "Last Choice", 0.2, function() return GF.nextText end)
-	SubLabel(n, 2, "Every time something is ready, Kenan works out for each skill who it would hit from where you stand, and uses the one that does the most.")
+	SubLabel(n, 2, "Every time something is ready, Kenan works out what each skill would really do to who's there, also how much they can still take, and how long its slot is gone afterwards. So quick ones go at few or weak enemies, big ones at groups and bosses, and a boost right before a big one.")
 
 	local u = Card(cols[2], "Use", 1)
 	Flag(u, 1, true, "Q", "Your Q skill", "useQ")
 	Flag(u, 2, false, "E", "Your E skill", "useE")
 	Flag(u, 3, false, "Weapon", "Warriors swing when something is close. Mages only without an attack skill", "swing")
-	Flag(u, 4, false, "Both Skill Sets", "Stays on the set that hits hardest and leaves it only for a heal you need or a buff that pays off, then swaps straight back", "useSets")
+	Flag(u, 4, false, "Both Skill Sets", "Fights with the stronger set and goes to the other for a heal, a boost that pays off, or a skill that does more to who's there right now", "useSets")
 
 	local g = Card(cols[2], "Better Skills", 2)
-	Flag(g, 1, true, "Auto Pick", "In the lobby: puts in a damage skill of your class that does clearly more. Keeps one heal, but always at least one attack. Needs Auto Equip", "autoAbil")
+	Flag(g, 1, true, "Auto Pick", "Plays whole fights through with everything you own and puts in what goes together best: alone one way, in a group another. Needs Auto Equip", "autoAbil")
 	StatusRow(g, 2, false, "Last", 0.5, function() return GF.abilText end)
-	ButtonRow(g, 3, { { "Pick Now", "check", false, E.pickSkills } })
+	TextBlock(g, 3, 1, function() return GF.loadoutText end)
+	ButtonRow(g, 4, { { "Pick Now", "check", false, E.pickSkills } })
 
 	local r = Card(cols[2], "Learned", 3)
-	SubLabel(r, 1, "Kenan knows the shape and rough reach of all the game's skills, and corrects the distance from what your own casts hit while you're alone.")
+	SubLabel(r, 1, "Kenan knows the shape and rough reach of all the game's skills, and corrects the distance, and how often each one really hits, from your own casts. All your accounts on this PC learn together.")
 	ButtonRow(r, 2, { { "Forget It", "rotate-ccw", false, E.forgetReach } })
 end
 
@@ -6973,9 +7710,7 @@ local function buildParty(cols)
 	StatusRow(l, 4, false, "Waits For", 1, GF.membersLine)
 	Num(l, 5, false, { "Longest Wait (seconds)", 10, 180, GS.partyWait, "", 0 }, "partyWait")
 	StatusRow(l, 6, false, "Now", 0.5, function() return E.inLobby() and GF.queueText or "in a dungeon" end)
-	Flag(l, 6, false, "Emptiest Lobby", "After a dungeon the one who leads looks up the lobby with the fewest players, and everyone goes there", "quiet")
-	StatusRow(l, 6, false, "Lobby", 1, function() return E.inLobby() and GF.lobbyText or "after this dungeon" end)
-	ButtonRow(l, 7, { { "Look Again", "rotate-ccw", false, GF.lobbyAgain }, { "Clear List", "undo-2", false, E.party.clear } })
+	ButtonRow(l, 7, { { "Clear List", "undo-2", false, E.party.clear } })
 	SubLabel(l, 8, "Automatic: of your accounts on this PC, the highest level one with Auto Open on, or with a dungeon you opened by hand, leads, and the others join it. The leader picks a dungeon everybody can enter, lets them in and starts once they're there. With friends on other PCs, they pick you under Who Leads and you add them here.")
 
 	local c = Card(cols[2], "How They Stay in Touch", 2)
@@ -7003,13 +7738,19 @@ local function buildGear(cols)
 	SubLabel(k, 6, "Auto follows what you've already put your points into. Taking points back costs you in the game.")
 
 	local s = Card(cols[2], "Selling", 1)
-	Flag(s, 1, true, "Auto Sell", "Every time you're in the lobby", "autoSell")
-	Pick(s, 2, false, "Sell Up To", GF.RARITIES, "sellUpTo", 150)
-	Flag(s, 3, false, "Abilities Too", "Also sell abilities that aren't in a slot", "sellAbilities")
+	Flag(s, 1, true, "Auto Sell", "In the lobby: sells what you can do without, going by what an item is without its upgrades", "sellAuto")
+	Pick(s, 2, false, "Sell Up To", GF.RARITIES, "sellMost", 150)
+	Flag(s, 3, false, "Abilities Too", "Keeps what you'd use alone or in a group, the best of every kind and your next best attacks", "sellSkills")
 	StatusRow(s, 4, false, "Would Sell", 0.5, function() return GF.junkText end)
 	ButtonRow(s, 5, { { "Look First", "scan", false, GF.lookJunk }, { "Sell Now", "tag", true, E.sellJunk, true } })
 	StatusRow(s, 6, false, "Last", 0.5, function() return GF.sellText end)
-	SubLabel(s, 7, "Never sells what you're wearing, anything stronger for the way you play, or anything rarer than you picked. Sold items are gone for good.")
+	SubLabel(s, 7, "Goes by what an item is without its upgrades, against what you can wear at your level. Kept: what you wear, anything better in itself or once fully upgraded, also for a higher level, and what one of your other accounts could use. Sold items are gone for good.")
+
+	local sh = Card(cols[2], "Between Your Accounts", 3)
+	Flag(sh, 1, true, "Share Items", "In the lobby: accounts on this PC ask each other for what makes them stronger and hand it over in a trade", "shareItems")
+	StatusRow(sh, 2, false, "Right Now", 1, GF.shareLine)
+	StatusRow(sh, 3, false, "Knows", 3, GF.bagsLine)
+	SubLabel(sh, 4, "Only between your own accounts on this PC, standing in the same lobby. Only gifts, never gold, never something that's worn, and the one who gets it accepts nothing but exactly what was agreed. Anyone else's trade request is left alone.")
 
 	local u = Card(cols[2], "Upgrading", 2)
 	Flag(u, 1, true, "Auto Upgrade", "Puts your gold into what you wear, in the power your class uses, also in dungeons. Auto Equip then picks by what a piece will be once upgraded", "upgradeGear")
