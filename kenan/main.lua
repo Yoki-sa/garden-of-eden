@@ -4088,6 +4088,114 @@ do
 			end
 		end
 	end
+	-- Your own private server: where the lobby between two dungeons should be. The link is kept once for all accounts on this PC,
+	-- so they all end up in the same one. The game can only send you to a public lobby; from there it's one more hop. Ordinary
+	-- teleports aren't let into private servers, so the client is asked to open the link, the way Roblox itself does it. If it
+	-- won't, the server's number from the last visit is tried, and after that Kenan stays where it is and carries on.
+	GS.usePrivate = true
+	GF.privateText = "-"
+	local SHARED, MINE = CACHE .. "/kenan/private.json", CACHE .. "/kenan/private_" .. tostring(LocalPlayer.UserId) .. ".json"
+	local function load(f) local ok, d = pcall(function() return isfile(f) and HttpService:JSONDecode(readfile(f)) end) return ok and type(d) == "table" and d or {} end
+	local function store(f, d) pcall(writefile, f, HttpService:JSONEncode(d)) end
+	local mem = load(MINE)                                   -- this account: when it set off, from where, how often it failed
+	local tries, triedAt, cantOpen, cantHop = 0, -100, false, false
+	local function shared() return load(SHARED) end
+	-- what people paste: the long link from the browser, or only its code. Gives place and code, or nil and what's wrong
+	E.readPrivate = function(s)
+		s = string.gsub(tostring(s), "%s", "")
+		local low = string.lower(s)
+		if string.find(low, "/share", 1, true) or string.find(low, "type=server", 1, true) then
+			return nil, "That's the short link. Open it in your browser, then copy the long address with privateServerLinkCode in it."
+		end
+		local at = string.find(low, "privateserverlinkcode=", 1, true)
+		local code = at and string.match(string.sub(s, at + 22), "^[%w_%-]+") or string.match(s, "^[%w_%-]+$")
+		if not code or #code < 10 or #code > 128 then return nil, "That isn't a private server link." end
+		if at and not (string.match(low, "^https?://[%w%.]*roblox%.com/") or string.match(low, "^roblox://")) then return nil, "That isn't a link to roblox.com." end
+		local place = tonumber(string.match(low, "/games/(%d+)") or string.match(low, "placeid=(%d+)") or LOBBY)
+		if place ~= LOBBY then return nil, "That link belongs to another game." end
+		return place, code
+	end
+	E.privateCode = function() return shared().code or "" end
+	E.setPrivate = function(s)
+		local place, code = E.readPrivate(s)
+		if not place then return false, code end
+		store(SHARED, { place = place, code = code })
+		tries, mem.fails, cantOpen, cantHop = 0, 0, false, false
+		store(MINE, mem)
+		GF.privateText = "saved"
+		return true
+	end
+	E.forgetPrivate = function() store(SHARED, {}); GF.privateText = "no link saved" end
+	E.inPrivate = function()
+		if not E.inLobby() then return false end
+		local ok, yes = pcall(function() return game.PrivateServerId ~= "" and game.PrivateServerOwnerId ~= 0 end)
+		return ok and yes == true or shared().home == game.JobId
+	end
+	GF.privateHere = function()                              -- you're standing in it: remembered as the one
+		if not E.inLobby() then notify("Private Server", "Press this in the lobby of your private server.") return false end
+		local s = shared()
+		s.home, s.homeAt = game.JobId, os.time()
+		store(SHARED, s)
+		GF.privateText = "this one"
+		return true
+	end
+	-- arrived after setting off: this is it
+	if E.inLobby() and mem.went then
+		if os.time() - mem.went < 240 and mem.from ~= game.JobId then GF.privateHere(); mem.fails = 0
+		else mem.fails, mem.failAt = (mem.fails or 0) + 1, os.time() end          -- back where it set off: that's a miss, not a reason to go round in circles
+		mem.went = nil
+		store(MINE, mem)
+	end
+	E.job(20, function() if not E.inLobby() then mem.dungeon = os.time() store(MINE, mem) end end)
+	local function giveUp(why)
+		mem.went, mem.fails, mem.failAt = nil, (mem.fails or 0) + 1, os.time()
+		store(MINE, mem)
+		tries = 2
+		GF.privateText = why
+		elog("private server: " .. why)
+	end
+	local function openLink(s)
+		if cantOpen or not s.code then return false end
+		local ok, err = pcall(function() return game:GetService("ExperienceService"):LaunchExperience({ placeId = s.place or LOBBY, linkCode = s.code }) end)
+		if not ok then cantOpen = true; elog("private server: the link can't be opened from here (" .. (string.gsub(tostring(err), s.code, "***", 1)) .. ")") end
+		return ok
+	end
+	local function hopHome(s)
+		if cantHop or type(s.home) ~= "string" or s.home == game.JobId then return false end
+		return (pcall(function() TeleportService:TeleportToPlaceInstance(LOBBY, s.home, LocalPlayer) end))
+	end
+	local failedHop = TeleportService.TeleportInitFailed
+	if failedHop then root:add(failedHop:Connect(function(p) if p == LocalPlayer and mem.went then cantHop = true; triedAt = -100 end end)) end
+	-- true while it's on the way there, so nothing else is started meanwhile
+	E.goPrivate = function(now)
+		local s = shared()
+		if not (s.code or s.home) then GF.privateText = "no link saved" return false end
+		if not now and not GS.usePrivate then GF.privateText = "switched off" return false end
+		if E.inPrivate() then GF.privateText = "you're in it" return false end
+		if not E.inLobby() then GF.privateText = "after this dungeon" return false end
+		if now then tries, triedAt, mem.fails, cantOpen, cantHop = 0, -100, 0, false, false end
+		if not now and E.myRoom() then return false end          -- already sitting in a party
+		if (mem.fails or 0) >= 2 and os.time() - (mem.failAt or 0) < 900 then GF.privateText = "couldn't get there, trying again later" return false end
+		if os.clock() - triedAt < 35 then return true end
+		if tries >= 2 then if mem.went then giveUp("couldn't get there") end return false end
+		if not now and os.clock() - E.startedAt < 6 then GF.privateText = "about to go there" return true end
+		tries += 1
+		triedAt = os.clock()
+		mem.went, mem.from = os.time(), game.JobId
+		store(MINE, mem)
+		if GF.saveConfig then pcall(GF.saveConfig) end
+		if openLink(s) then GF.privateText = "opening your link" return true end
+		if hopHome(s) then GF.privateText = "going to the server from last time" return true end
+		giveUp(cantOpen and "your executor isn't allowed to open the link" or "couldn't get there")
+		return false
+	end
+	GF.privateNow = function() return E.goPrivate(true) end
+	GF.privateLine = function()
+		local s = shared()
+		if not (s.code or s.home) then return "no link saved" end
+		if E.inPrivate() then return "you're in it" end
+		return E.inLobby() and GF.privateText ~= "-" and GF.privateText or GS.usePrivate and "after this dungeon" or "switched off"
+	end
 	E.makeDungeon = function()
 		if not E.inLobby() then GF.queueText = "only in the lobby" return false end
 		local c = E.choice()
@@ -4107,8 +4215,11 @@ do
 	E.job(1, function()
 		if not E.inLobby() then return end
 		local lead = E.party.lead()
-		if not lead and not GS.autoQueue then GF.queueText = "off" return end
 		if E.value("teleporting", false) then GF.queueText = "teleporting" return end
+		-- first to your private server, if you have one; not when you follow somebody who isn't on this PC
+		local back = os.time() - (mem.dungeon or 0) < 240
+		if (GS.autoQueue or lead or back) and not (lead and not lead.note) and E.goPrivate() then GF.queueText = "going to your private server" return end
+		if not lead and not GS.autoQueue then GF.queueText = "off" return end
 		local busy = E.lobbyBusy and E.lobbyBusy()
 		if busy then GF.queueText = busy return end
 		if lead then follow(lead) return end
@@ -6672,7 +6783,8 @@ local function Pick(card, order, first, label, options, key, width)
 end
 
 -- a row to paste a secret address into: only its end is shown
-local function SecretRow(card, order, first, label, desc, key, good)
+local function SecretRow(card, order, first, label, desc, key, good, own)
+	-- `own`: kept somewhere else than in the settings: { get, set -> ok, why, said }
 	local r = NamedRow(card, order, first, label, desc, 210)
 	local box = new("TextBox", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(196, 34), BackgroundColor3 = C.field,
 		ClearTextOnFocus = true, Text = "", PlaceholderText = "paste it here", PlaceholderColor3 = C.g2, TextColor3 = C.ink, TextSize = 13, FontFace = F(), ClipsDescendants = true, Parent = r })
@@ -6680,7 +6792,7 @@ local function SecretRow(card, order, first, label, desc, key, good)
 	new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = box })
 	local edge = stroke(box, C.line2)
 	local function show()
-		local v = GS[key]
+		local v = own and own.get() or not own and GS[key] or ""
 		box.Text = v == "" and "" or "saved, ends in " .. string.sub(v, -6)
 		edge.Color = C.line2
 	end
@@ -6690,13 +6802,15 @@ local function SecretRow(card, order, first, label, desc, key, good)
 		task.defer(function() KEYCAP.active = false end)
 		local v = string.gsub(box.Text, "%s", "")
 		if v == "" then show() return end                      -- nothing typed: what was there stays
-		if good(v) then
-			GS[key] = v
+		local fine, why = false, nil
+		if own then fine, why = own.set(v) else fine = good(v) end
+		if fine then
+			if not own then GS[key] = v end
 			if GF.markDirty then GF.markDirty() end
-			notify(label, "Saved. Press Send a Test to try it.")
+			notify(label, own and own.said or "Saved. Press Send a Test to try it.")
 			show()
 		else
-			notify(label, "That isn't a Discord webhook address.")
+			notify(label, why or "That isn't a Discord webhook address.")
 			show()
 			tween(edge, 0.2, { Color = Color3.fromRGB(200, 70, 70) })
 		end
@@ -6726,6 +6840,13 @@ local function buildFarm(cols)
 	Flag(r, 4, false, "Auto Ready", "Readies up before a boss", "autoReady")
 	Pick(r, 5, false, "Vote for the Bonus Boss", GF.VOTES, "bonusBoss", 170)
 	ButtonRow(r, 6, { { "Start", "play", true, GF.startNow }, { "Replay", "rotate-ccw", false, GF.replayNow, true }, { "To Lobby", "log-out", false, GF.toLobby, true } })
+
+	local ps = Card(cols[1], "Private Server", 4)
+	SecretRow(ps, 1, true, "Link", "The lobby to go to, for all accounts on this PC", nil, nil, { get = E.privateCode, set = E.setPrivate, said = "Saved. It goes there after every dungeon." })
+	Flag(ps, 2, false, "Go There After Dungeons", "From the public lobby straight on to yours, then carries on there", "usePrivate")
+	StatusRow(ps, 3, false, "Right Now", 1, GF.privateLine)
+	ButtonRow(ps, 4, { { "Go There Now", "play", true, GF.privateNow }, { "This Is It", "check", false, GF.privateHere }, { "Forget", "undo-2", false, E.forgetPrivate, true } })
+	SubLabel(ps, 5, "Paste the long link, the one with privateServerLinkCode in it. From a short share link you get it by opening it in your browser and copying the address. If it can't get there, it carries on in the public lobby and tries again later. This Is It remembers the server you're standing in.")
 
 	local s = Card(cols[2], "This Session", 1)
 	StatusRow(s, 1, true, "Level", 1, GF.lifeLine)
