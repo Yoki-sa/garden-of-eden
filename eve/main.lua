@@ -753,6 +753,7 @@ local function Dropdown(parent, options, idx, onChange, maid, width)
 	local function close()
 		if not menu then return end
 		local m = menu; menu = nil; items = {}; list = nil
+		overMenu = false                                      -- its MouseLeave never comes once it's gone
 		if openMenu == self then openMenu = nil end
 		css(chev, 0.35, { Rotation = 0 }, curve.spring); css(chev, 0.2, { ImageColor3 = C.g2 }); line()
 		css(m.stroke, 0.16, { Transparency = 1 }); css(m.group, 0.16, { GroupTransparency = 1 })
@@ -3597,7 +3598,7 @@ do
 	-- what scrolls up dissolves before it reaches the title bar
 	local top = new("Frame", { Position = UDim2.fromOffset(290, 0), Size = UDim2.new(1, -290, 0, 96), BackgroundColor3 = C.night, ZIndex = 3, Parent = panel })
 	corner(top, 14)
-	new("UIGradient", { Rotation = 90, Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.25), NumberSequenceKeypoint.new(0.42, 0.25), NumberSequenceKeypoint.new(1, 1) }), Parent = top })
+	new("UIGradient", { Rotation = 90, Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.6, 0.02), NumberSequenceKeypoint.new(1, 1) }), Parent = top })
 	local turn = 0
 	function pages.fade(to, sec, delay)
 		turn += 1
@@ -3679,6 +3680,16 @@ for i, t in ipairs(TABS) do
 	btn.MouseLeave:Connect(function() tb.over = false pages.paint(tb) end)
 	btn.MouseButton1Click:Connect(function() pages.go(t.id) end)
 end
+-- Roblox doesn't say the mouse left when a tab moves out from under it, so a lit one is checked against where the mouse is
+onClock(0.25, function()
+	for _, tb in pairs(tabs) do
+		if tb.over then
+			local m = UIS:GetMouseLocation() - game:GetService("GuiService"):GetGuiInset()
+			local p, s = tb.btn.AbsolutePosition, tb.btn.AbsoluteSize
+			if m.X < p.X - 2 or m.Y < p.Y - 2 or m.X > p.X + s.X + 2 or m.Y > p.Y + s.Y + 2 then tb.over = false pages.paint(tb) end
+		end
+	end
+end, root)
 function pages.paint(tb)
 	local on = tb.id == pages.current
 	css(tb.label, 0.25, { TextColor3 = (on or tb.over) and C.ink or C.g2 })

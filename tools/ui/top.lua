@@ -572,6 +572,7 @@ local function Dropdown(parent, options, idx, onChange, maid, width)
 	local function close()
 		if not menu then return end
 		local m = menu; menu = nil; items = {}; list = nil
+		overMenu = false                                      -- its MouseLeave never comes once it's gone
 		if openMenu == self then openMenu = nil end
 		css(chev, 0.35, { Rotation = 0 }, curve.spring); css(chev, 0.2, { ImageColor3 = C.g2 }); line()
 		css(m.stroke, 0.16, { Transparency = 1 }); css(m.group, 0.16, { GroupTransparency = 1 })
