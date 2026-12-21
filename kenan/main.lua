@@ -5806,6 +5806,12 @@ do
 				local best = type(o.best) == "table" and o.best[kind]
 				if f > 0 and (type(best) ~= "table" or f > (best[2] or 0) * 1.05 and b >= (best[1] or 0) * 0.9) then return o end
 			end
+			-- a skill of its class it has none of, while it isn't in this lobby: it couldn't ask yet, so nothing is sold until
+			-- it has stood here with you once (accounts not seen for a day don't count)
+			if kind == "abilities" and lv <= (o.level or 0) and os.time() - (tonumber(o.t) or 0) < 86400 and not (type(o.skills) == "table" and o.skills[it.name]) then
+				local i = E.skill(it.name)
+				if (i.side == nil or i.side == o.side) and not here(o.id) then return o end
+			end
 		end
 		return nil
 	end
