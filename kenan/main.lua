@@ -1688,7 +1688,8 @@ do
 	local function shapeOf(m, b, part)
 		local cf, size = m:GetBoundingBox()
 		b.box = { cf = cf, size = size }
-		b.big = math.max(size.X, size.Y, size.Z) >= 16 and (size.Magnitude > part.Size.Magnitude * 2.5)
+		-- (Azrallik's root is itself a 35 x 174 x 46 box: anything this size counts, whatever its root looks like)
+		b.big = math.max(size.X, size.Y, size.Z) >= 14
 		if not b.big then b.parts = nil return end
 		local parts = {}
 		for _, p in ipairs(m:GetDescendants()) do
