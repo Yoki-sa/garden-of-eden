@@ -168,7 +168,7 @@ local KEYCAP = { active = false }
 	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 26), SortOrder = Enum.SortOrder.LayoutOrder, Parent = fr })
 --[[ end ]]
 
---[[ enos swap ]]
+--[[ babel swap ]]
 	local box = new("ScrollingFrame", { Size = UDim2.new(1, 0, 0, 252), BackgroundColor3 = C.field, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = C.g1,
 		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, LayoutOrder = 3, Parent = w })
 	corner(box, 9) stroke(box, C.line2)
@@ -178,7 +178,7 @@ local KEYCAP = { active = false }
 	corner(box, 16) stroke(box, C.ink, 1, 0.78)
 --[[ end ]]
 
---[[ enos swap ]]
+--[[ babel swap ]]
 				r.btn = new("TextButton", { Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = C.ink, BackgroundTransparency = 1, Text = "", Parent = box })
 				corner(r.btn, 7)
 				r.n = text({ TextSize = 12, FontFace = F(Enum.FontWeight.SemiBold), TextColor3 = C.ink, Size = UDim2.new(0, 24, 1, 0), TextXAlignment = Enum.TextXAlignment.Center, Parent = r.btn })
@@ -192,7 +192,7 @@ local KEYCAP = { active = false }
 				r.have = text({ TextSize = 13, TextColor3 = C.g2, AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 0), Size = UDim2.new(0, 72, 1, 0), TextXAlignment = Enum.TextXAlignment.Right, Parent = r.btn })
 --[[ end ]]
 
---[[ kenan rows ]]
+--[[ wrath rows ]]
 -- a row to paste a secret address into: only its end is shown
 local function SecretRow(card, order, first, label, desc, key, good)
 	local r = NamedRow(card, order, first, label, desc, 230)

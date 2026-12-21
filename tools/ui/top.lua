@@ -144,7 +144,7 @@ local function hidden(class, props)
 	return o
 end
 local GENV = (getgenv and getgenv()) or {}
-if type(GENV.__@name@_unload) == "function" then pcall(GENV.__@name@_unload) end
+for _, n in ipairs({ "__@name@_unload", "__@old@_unload" }) do if type(GENV[n]) == "function" then pcall(GENV[n]) end end
 do
 	local function unload() root:clean() end
 	GENV.__@name@_unload = unload

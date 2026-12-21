@@ -16,38 +16,20 @@ local PROJECTS = {
 		gameIds = { 1119466531 },
 		placeIds = { 3101667897, 3276265788, 3232996272 },   -- main city, desert, space
 	},
-	eve = {
-		path = "eve/main.lua",
+	nightwatch = {
+		path = "nightwatch/main.lua",
 		game = "Deadline",
 		gameIds = { 4283416256 },
 		placeIds = { 12144402492, 80025211518856, 119426593006199, 109603888803276 },   -- lobby, match, half-capacity match, mobile
 	},
-	abel = {
-		path = "abel/main.lua",
-		game = "driving game (Racer)",
-		gameIds = { 10768476566 },
-		placeIds = { 120511086614436 },
-	},
-	cain = {
-		path = "cain/main.lua",
-		game = "NATO vs PACT shooter",
-		gameIds = { 4750561026 },
-		placeIds = { 13687899540, 92518636938049 },
-	},
-	seth = {
-		path = "seth/main.lua",
-		game = "Ghost Driver",
-		gameIds = { 10173311467 },
-		placeIds = { 137228775845999 },
-	},
-	enos = {
-		path = "enos/main.lua",
+	babel = {
+		path = "babel/main.lua",
 		game = "ore tycoon",
 		gameIds = { 7959906233 },
 		placeIds = { 126642046443487 },
 	},
-	kenan = {
-		path = "kenan/main.lua",
+	wrath = {
+		path = "wrath/main.lua",
 		game = "Dungeon Quest",
 		gameIds = { 9931749389 },
 		placeIds = { 77649408247578, 85776757589518, 115445507767090 },   -- lobby, dungeon, dungeon (level 100+)
@@ -61,7 +43,9 @@ local function forThisGame()
 end
 
 local requested = ...
+local RENAMED = { eve = "nightwatch", enos = "babel", kenan = "wrath" }        -- what they were called before
 local name = requested and string.lower(tostring(requested)) or forThisGame()
+name = RENAMED[name] or name
 local project = name and PROJECTS[name]
 if not project then
 	local list = {}

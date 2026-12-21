@@ -1,11 +1,11 @@
 --!optimize 2
--- Garden of Eden / Kenan (Dungeon Quest, GameId 9931749389: lobby 77649408247578, dungeons 85776757589518)
+-- Garden of Eden / Wrath (Dungeon Quest, GameId 9931749389: lobby 77649408247578, dungeons 85776757589518)
 -- loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))()
 
 local REPO  = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/"
 local CACHE = "GardenOfEden"      -- executor workspace folder; mirrors the repo's paths
 
--- Kenan's own log. Nothing goes to the console: game scripts can read console output (LogService), so every
+-- Wrath's own log. Nothing goes to the console: game scripts can read console output (LogService), so every
 -- message goes to GardenOfEden/kenan/session.log in the executor workspace instead, with UTC times that line
 -- up with Roblox's own log files (%LOCALAPPDATA%/Roblox/logs) when tracking down a kick.
 local LOG_FILE = CACHE .. "/kenan/session.log"
@@ -21,13 +21,13 @@ local function elog(...)
 		if appendfile and isfile and isfile(LOG_FILE) then appendfile(LOG_FILE, line) else writefile(LOG_FILE, line) end
 	end)
 end
-elog("---- Kenan started, place " .. tostring(game.PlaceId) .. ", server " .. tostring(game.JobId))
+elog("---- Wrath started, place " .. tostring(game.PlaceId) .. ", server " .. tostring(game.JobId))
 
 -- every image this project uses: IMG key -> path in the repo
 local ASSETS = {
 	glow = "shared/assets/glow.png",
-	painting = "kenan/assets/painting.jpg",
-	painting_dim = "kenan/assets/painting-dim.jpg",
+	painting = "wrath/assets/painting.jpg",
+	painting_dim = "wrath/assets/painting-dim.jpg",
 	vignette = "shared/assets/ui/vignette.png",
 	vignette_dim = "shared/assets/ui/vignette-dim.png",
 	grain = "shared/assets/ui/grain.png",
@@ -96,7 +96,7 @@ local IMG, F, SCRIPT, HEAD, TABFONT = {}, nil, nil, nil, nil
 do
 local FONTS = CACHE .. "/shared/fonts"
 local function need(fn, name)
-	if type(fn) ~= "function" then error("[Kenan] your executor is missing " .. name, 0) end
+	if type(fn) ~= "function" then error("[Wrath] your executor is missing " .. name, 0) end
 	return fn
 end
 need(getcustomasset, "getcustomasset"); need(writefile, "writefile")
@@ -306,7 +306,7 @@ local W, H, BAR = 1440, 810, 72
 local root = Maid()
 root:add(RunService.RenderStepped:Connect(curve.frame))
 
--- low footprint: nothing Kenan makes is placed where the game's own scripts can look.
+-- low footprint: nothing Wrath makes is placed where the game's own scripts can look.
 --  * every GUI, highlight, tag, ring and marker goes in CoreGui, which game scripts aren't allowed to read.
 --  * containers get random names, so there's no fixed name to search for.
 --  * a re-run finds the previous copy through the executor's own globals (getgenv), never game globals,
@@ -326,11 +326,11 @@ local function hidden(class, props)
 	return o
 end
 local GENV = (getgenv and getgenv()) or {}
-if type(GENV.__kenan_unload) == "function" then pcall(GENV.__kenan_unload) end
+for _, n in ipairs({ "__wrath_unload", "__kenan_unload" }) do if type(GENV[n]) == "function" then pcall(GENV[n]) end end
 do
 	local function unload() root:clean() end
-	GENV.__kenan_unload = unload
-	root:add(function() if GENV.__kenan_unload == unload then GENV.__kenan_unload = nil end end)
+	GENV.__wrath_unload = unload
+	root:add(function() if GENV.__wrath_unload == unload then GENV.__wrath_unload = nil end end)
 end
 local gui = new("ScreenGui", { ResetOnSpawn = false, IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999 })
 gui.Name = randomName()
@@ -369,7 +369,7 @@ end
 do
 	local stage = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.night, ZIndex = 1, Parent = win })
 	corner(stage, 14)
-	local AR = 2.1158
+	local AR = 1.8898
 	local aw = math.min(1498, 708 * AR)
 	local ah = aw / AR
 	local function picture(img, z)
@@ -415,7 +415,7 @@ end
 local bar = new("Frame", { Size = UDim2.new(1, 0, 0, BAR), BackgroundTransparency = 1, Active = true, ZIndex = 10, Parent = win })
 local overlay = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 50, Parent = win })
 do
-	local brand = new("TextButton", { Text = "Kenan.", FontFace = SCRIPT, TextSize = 40, BackgroundTransparency = 1, Position = UDim2.fromOffset(32, 17),
+	local brand = new("TextButton", { Text = "Wrath.", FontFace = SCRIPT, TextSize = 40, BackgroundTransparency = 1, Position = UDim2.fromOffset(32, 17),
 		Size = UDim2.fromOffset(200, 40), ZIndex = 11, Parent = bar })
 	brand.MouseButton1Click:Connect(function() if view.go then view.go("home") end end)
 	local function round(name, n)
@@ -912,12 +912,12 @@ local function Button(parent, def, order, size)
 end
 
 ------------------------------------------------------------------------------------------------ engine
--- Kenan: Dungeon Quest (lobby 77649408247578, dungeons 85776757589518), built from dumps of both places
+-- Wrath: Dungeon Quest (lobby 77649408247578, dungeons 85776757589518), built from dumps of both places
 -- (tools/dumper.lua) and checked against the running game. What the game does that matters here:
 --  * Hits are worked out by the server from where your character stands and looks: a weapon's swing event and an
 --    ability's event are sent without any arguments. So fighting well means standing in the right place.
 --  * The server also checks how far you move, over about three seconds: teleports and walking at 22 were undone, and
---    nothing you hit meanwhile counted; 16 is fine. Between 16 and 20 it depends, so Kenan turns itself down when undone.
+--    nothing you hit meanwhile counted; 16 is fine. Between 16 and 20 it depends, so Wrath turns itself down when undone.
 --  * Everyone is told about every ability anyone casts (remotes.abilityCast). That's how Kenans in a party keep track of
 --    each other's skills, without any messages.
 --  * An ability is a Tool in your Backpack: abilitySlot ("q" / "e"), cooldown, damage, healAmount, buffPower. Firing its
@@ -1168,6 +1168,29 @@ do
 		squares[key] = { g = g, y = y, till = now + 5 + key % 4 }
 		return g
 	end
+	-- How many of eight directions lead on from a place for fourteen studs. Five and more is open ground; two is a passage, one
+	-- a dead end. Whoever is chased into one of those gets caught there.
+	local ends, endN = {}, 0
+	E.exits = function(x, z, feet)
+		local key, now = keyOf(x, z), os.clock()
+		local e = ends[key]
+		if e and now < e.till and math.abs(e.y - feet) < 5 then return e.n end
+		local n = 0
+		for i = 0, 7 do
+			local a, y, free = i * math.pi / 4, feet, true
+			for s = 1, 4 do
+				y = E.cell(x + math.cos(a) * s * 3.5, z + math.sin(a) * s * 3.5, y)
+				if not y then free = false break end
+			end
+			if free then n += 1 end
+		end
+		if endN > 3000 then table.clear(ends) endN = 0 end
+		if not ends[key] then endN += 1 end
+		ends[key] = { n = n, y = feet, till = now + 6 + key % 3 }
+		return n
+	end
+	local TIGHT = { [0] = 26, 26, 18, 9, 3 }
+	E.tight = function(x, z, feet) return TIGHT[E.exits(x, z, feet)] or 0 end      -- what a place like that costs, in studs
 	-- what you pushed against without getting anywhere counts as wall for a while
 	E.shutCell = function(p)
 		for _, o in ipairs({ { 0, 0 }, { 1.5, 0 }, { -1.5, 0 }, { 0, 1.5 }, { 0, -1.5 } }) do
@@ -1176,7 +1199,7 @@ do
 			squares[key] = { y = p.Y - FEET, till = os.clock() + 25 }
 		end
 	end
-	-- Kenan's own way round things, for where the game's pathfinding finds none or leads into a slope nobody can climb: over
+	-- Wrath's own way round things, for where the game's pathfinding finds none or leads into a slope nobody can climb: over
 	-- those squares, always the most promising one first. If it can't get all the way, it goes as near as it can.
 	E.findWay = function(from, goal)
 		local sx, sz = math.floor(from.X / 3), math.floor(from.Z / 3)
@@ -1283,7 +1306,7 @@ do
 		if now - blinkAt < (goalAt and 1 or 4) then
 			E.badBlinks += 1
 			what = "after a blink"
-			if E.badBlinks >= 2 and not E.blinkOff then E.blinkOff = true; notify("Blink", "The server undoes blinks here, so Kenan stops using them in this dungeon.") end
+			if E.badBlinks >= 2 and not E.blinkOff then E.blinkOff = true; notify("Blink", "The server undoes blinks here, so Wrath stops using them in this dungeon.") end
 		elseif goalAt then
 			E.pace = math.max(E.pace - 1.5, 9)
 			what = ("floating, now at %.1f"):format(E.pace)
@@ -1544,14 +1567,41 @@ do
 		return #out > 0 and out or nil
 	end
 	local function turn(d, a) return Vector3.new(d.X * math.cos(a) - d.Z * math.sin(a), 0, d.X * math.sin(a) + d.Z * math.cos(a)) end
+	-- On the way to something that aims at you: not straight at it but at a slant, to one side as long as there's room, then to
+	-- the other. Costs a third more way and is out of nearly every line.
+	local slant, slantAt, slantOn = 1, -10, -10
+	local function weave(pos, dir, far)
+		local now = os.clock()
+		if not GS.dodge or far < 13 or not E.aimedAt(pos) then return nil end
+		-- a mage stops far off anyway: for it only when a boss is known for such lines
+		if E.isMage() then
+			local lines = false
+			for _, f in ipairs(E.foes(0.3)) do if E.aimsFar(f) then lines = true break end end
+			if not lines then return nil end
+		end
+		if now - slantOn > 2 then slantAt = now end                             -- a new way: whichever side has room
+		slantOn = now
+		local s = E.speed()
+		for try = 1, 2 do
+			local v = turn(dir, slant * (far > 30 and 1.05 or 0.85))
+			local n = pos + v * s * 0.55
+			if (try == 2 or now - slantAt < 2.6) and E.open(pos, n) and E.tight(n.X, n.Z, pos.Y - FEET) < 15 and not E.hot(n, 0.55) and not E.hot(pos + v * s * 0.25, 0.25) then E.slantedAt = now return v * s * 0.55 end
+			slant, slantAt = -slant, now
+		end
+		return nil
+	end
 	-- a step towards a point, round any attack that's in the way, or waiting in front of it until it's over
-	E.stepTo = function(to, quiet)
+	E.stepTo = function(to, quiet, slanted)
 		local _, hum, hrp = E.me()
 		if not hum then return end
 		goalAt = nil
 		local pos = hrp.Position
 		local dir = (to - pos) * flat
 		if not quiet then show({ to }) end
+		if slanted and dir.Magnitude > 2 then
+			local side = weave(pos, dir.Unit, dir.Magnitude)
+			if side then hum:MoveTo(pos + side) return end
+		end
 		if GS.dodge and dir.Magnitude > 2 and not E.hot(pos) then
 			dir = dir.Unit
 			local s = E.speed()
@@ -1615,7 +1665,7 @@ do
 		if stuck < 0.8 and now > pathOnly and free(pos, goal) then
 			path = nil
 			show({ goal })
-			E.stepTo(Vector3.new(goal.X, pos.Y, goal.Z), true)
+			E.stepTo(Vector3.new(goal.X, pos.Y, goal.Z), true, true)
 			return false
 		end
 		if not busy and (not path or (path.goal - goal).Magnitude > 7 or now - path.at > 6 or (path.pts and path.i > #path.pts)) then compute(pos, goal) end
@@ -1638,7 +1688,7 @@ do
 				local list = {}
 				for k = path.i, math.min(#pts, path.i + 40) do list[#list + 1] = pts[k].Position end
 				show(list)
-				E.stepTo(w.Position, true)
+				E.stepTo(w.Position, true, true)
 			end
 		elseif path then
 			-- no way found: try the straight line; the next plan may find one once a barrier opens
@@ -1887,6 +1937,7 @@ do
 		pcall(names, ReplicatedStorage:FindFirstChild("enemyAssets"), enemyMade)
 	end)
 	local marks, zones = {}, {}                             -- part -> when it came; places the game calls safe
+	local things = {}                                       -- models without any hit part, see watchThing
 	local WARNING = 1.1                                     -- about how long a mark is shown before it hits
 	-- When each attack strikes, in seconds after it appears. Most stay in the world long after (one boss's lines lie across the
 	-- whole room for fifteen seconds and strike once, at 0.83), some strike again further out without showing it. `r`: such a
@@ -1894,9 +1945,11 @@ do
 	-- The ones below are measured in The Underworld, from 124 hits.
 	local STRIKES = CACHE .. "/kenan/strikes.json"
 	local strikes = { fingerBlastHit = { { t = 0.93, n = 9 }, { t = 1.87, r = 22, n = 9 } }, azrallikPunchSpread = { { t = 0.83, n = 9 } },
-		horizontalBeam = { { t = 1.35, n = 9 } }, npcMageSpikes = { { t = 1.2, n = 9 } }, overgrowthSpikes = { { t = 0.12, n = 9 } }, spikePrecast = { { t = 0.74, n = 9 } } }
+		horizontalBeam = { { t = 1.35, n = 9 } }, npcMageSpikes = { { t = 1.2, n = 9 } }, overgrowthSpikes = { { t = 0.12, n = 9 } }, spikePrecast = { { t = 0.74, n = 9 } },
+		["aims:Demonic Overgrowth"] = { { t = 0, n = 1 } }, ["shoots:Dark Mage"] = { { t = 0, n = 3 } }, ["swing:Demon Warrior"] = { { t = 0.4, r = 8.2, n = 1 } } }
 	local TELLS = { "precast", "indicator", "telegraph", "warning", "castmark" }      -- models that only announce something
-	local samples, savedAt = {}, 0
+	local samples, savedAt, felt = {}, 0, {}
+	local function save() if os.clock() - savedAt > 5 then savedAt = os.clock() pcall(writefile, STRIKES, HttpService:JSONEncode(strikes)) end end
 	local function addStrike(name, t, r, n)
 		local l = strikes[name]
 		if not l then l = {} strikes[name] = l end
@@ -1919,7 +1972,7 @@ do
 		for _, x in ipairs(l) do if math.abs(x[1] - age) < 0.12 then n += 1; sum += x[1]; far = math.max(far, x[2]) end end
 		if n < (dist and 4 or 2) then return end
 		addStrike(name, math.floor(sum / n * 100 + 0.5) / 100, dist and math.min(math.ceil(far), 40) or nil, n)
-		if os.clock() - savedAt > 5 then savedAt = os.clock() pcall(writefile, STRIKES, HttpService:JSONEncode(strikes)) end
+		save()
 	end
 	E.strikesOf = function(name) return strikes[name] end
 	-- the next strike of a mark at that age: when, or nil when it isn't known; and whether they're all over
@@ -1935,10 +1988,25 @@ do
 		end
 		return soon, known and not soon
 	end
+	local inside
 	local function size2(o)
 		local s = { o.Size.X, o.Size.Y, o.Size.Z }
 		table.sort(s)
 		return s[2], s[3]
+	end
+	-- The rhythm of an attack: some come in bursts with seconds of quiet between them. `gap` is the shortest quiet seen.
+	local rhythm = {}
+	local function beatOf(name, now)
+		local r = rhythm[name]
+		if not r then rhythm[name] = { last = now } return end
+		local d = now - r.last
+		if d > 3.5 and d < 25 then r.gap = r.gap and math.min(r.gap, d) or d end
+		r.last = now
+	end
+	local function quiet(now)                                -- in the middle of such a quiet
+		local last, gap = nil, nil
+		for _, r in pairs(rhythm) do if not last or r.last > last then last, gap = r.last, r.gap end end
+		return gap ~= nil and now - last > 0.8 and now - last < gap - 1.3
 	end
 	local function watch(o)
 		if not o:IsA("BasePart") or not o.Parent then return end
@@ -1956,11 +2024,25 @@ do
 			marks[o] = { name = hn ~= "" and hn or "a marked area", at = os.clock(), exact = exact, pos = o.Position, seen = os.clock(), v = Vector3.zero,
 				round = shape == "Cylinder" and "X" or shape == "Ball" and "all" or nil }
 		end
-		local hit = n == "hitbox"
-		if hit or n == "precast" then
+		-- the game's own names for them: hitBox, precast, and in some dungeons innerHitbox, leftPrecast, damageArea (and the
+		-- one that marks the good side)
+		local good = string.find(n, "good", 1, true) or string.find(n, "safe", 1, true)
+		local hit = not good and (string.find(n, "hitbox", 1, true) or string.find(n, "damagearea", 1, true)) ~= nil
+		if hit or not good and string.find(n, "precast", 1, true) then
 			-- players' skills have such parts too; the game keeps those apart by name
 			if mine[hn] and not enemyMade[hn] then return end
 			add(hit)
+			if hit then
+				beatOf(hn, os.clock())
+				-- a long line that starts at a boss: that boss aims at people far off. Good to know before the next one, too
+				if math.max(o.Size.X, o.Size.Z) >= 60 then
+					for _, f in ipairs(E.foes(0.5)) do
+						if (f.boss or f.big) and not strikes["aims:" .. f.m.Name] and inside(o, { exact = true }, f.root or f.pos) then addStrike("aims:" .. f.m.Name, 0, nil, 1) save() end
+					end
+				end
+			end
+			local m = o:FindFirstAncestorOfClass("Model")
+			while m do things[m] = nil m = m:FindFirstAncestorOfClass("Model") end
 		elseif holder ~= Workspace and enemyMade[hn] and not mine[hn] and n ~= "primarypart" and o.Transparency < 1 and not o.CanCollide and math.max(o.Size.X, o.Size.Z) >= 5 then
 			-- an enemy's model that's there to announce an attack, whatever its parts are called
 			local low = string.lower(hn)
@@ -1970,9 +2052,29 @@ do
 			if a >= (holder == Workspace and 6 or 2) and b <= 160 then add(false) end
 		end
 	end
+	-- Everything else an enemy makes: rockets, rifle shots, thrown pumpkins, orbs, crescents. About a third of the game's enemy
+	-- models have no part that says where they hit. Such a thing counts while it flies; one that lies still only once it has
+	-- hurt somebody.
+	local function watchThing(o)
+		if not (o:IsA("Model") or o:IsA("BasePart")) or o.Parent ~= Workspace or mine[o.Name] or things[o] then return end
+		if Players:GetPlayerFromCharacter(o) or o:FindFirstChildOfClass("Humanoid") then return end
+		local low = string.lower(o.Name)
+		if string.find(low, "overhead", 1, true) or string.find(low, "safe", 1, true) or string.find(low, "onfire", 1, true) then return end
+		if o:IsA("BasePart") then if marks[o] then return end
+		else
+			for _, x in ipairs(o:GetDescendants()) do
+				local n = string.lower(x.Name)
+				if x:IsA("BasePart") and (string.find(n, "hitbox", 1, true) or string.find(n, "precast", 1, true) or string.find(n, "damagearea", 1, true)) then return end
+			end
+		end
+		local n = 0
+		for _ in pairs(things) do n += 1 end
+		if n < 80 then things[o] = { name = o.Name, at = os.clock(), known = enemyMade[o.Name] == true } end
+	end
+	root:add(Workspace.ChildAdded:Connect(function(o) task.defer(function() pcall(watchThing, o) end) end))
 	root:add(Workspace.DescendantAdded:Connect(function(o) if o:IsA("BasePart") then task.defer(function() pcall(watch, o) end) end end))
 	-- how far in you are along each side of a shape, or nil when you're outside it
-	local function inside(p, k, pos)
+	function inside(p, k, pos)
 		local l, s = p.CFrame:PointToObjectSpace(pos), p.Size
 		local axes = { { l.X, s.X / 2, p.CFrame.RightVector }, { l.Y, s.Y / 2, p.CFrame.UpVector }, { l.Z, s.Z / 2, p.CFrame.LookVector * -1 } }
 		for _, a in ipairs(axes) do
@@ -1986,8 +2088,9 @@ do
 		return axes
 	end
 	-- swings: enemy -> when it began
-	local swings = {}
+	local swings, swung = {}, {}
 	local FAST = { attack = true, swing = true, slash = true, smash = true, slam = true }
+	local CALM = { "idle", "walk", "run", "jump", "fall", "land", "climb", "sit", "swim", "death", "die", "spawn", "hurt", "stun", "emote", "dance", "wave", "cheer", "point", "laugh", "tool" }
 	local function watchSwings(m, b)
 		pcall(function()
 			local own = m:FindFirstChild("attack")
@@ -1997,12 +2100,45 @@ do
 			b.watched = true
 			b.conn = animator.AnimationPlayed:Connect(function(track)
 				local a = track.Animation
-				local yes = a and ((own and a.AnimationId == own) or FAST[string.lower(a.Name)])
-				if yes then swings[m] = os.clock() end
+				local name = a and string.lower(a.Name) or ""
+				local yes = a and ((own and a.AnimationId == own) or FAST[name])
+				-- most enemies have attacks under other names as well; anything that isn't standing or walking and doesn't repeat
+				if a and not yes and not b.boss and not track.Looped then
+					yes = true
+					for _, w in ipairs(CALM) do if string.find(name, w, 1, true) then yes = false break end end
+				end
+				if yes then swings[m] = os.clock() swung[m.Name] = true end
 			end)
 		end)
 	end
 	E.watchSwings = watchSwings
+	-- how fast something goes, from two looks at it. Past 150 studs a second it takes two in a row that agree: a model is often
+	-- made somewhere else and then put in its place
+	local function speedOf(k, p, now)
+		local v = (p - k.pos) / (now - k.seen)
+		local m, was = v.Magnitude, k.raw
+		k.raw, k.pos, k.seen = v, p, now
+		if m > 1500 then return Vector3.zero end
+		if m > 150 and not (was and was.Magnitude > 100 and was.Unit:Dot(v.Unit) > 0.95) then return Vector3.zero end
+		return v
+	end
+	-- How far an enemy's swing reaches, in every direction. The game says how near it wants to be; how far it then really hits
+	-- is learned from being hit (a Demon Warrior gets you seven studs up).
+	local function swingReach(m, part)
+		local d = m:FindFirstChild("meleeDistance")
+		local _, wide = size2(part)
+		local r = (d and tonumber(d.Value) or 3) + math.clamp(wide / 2, 1, 12) + 3.5
+		for _, s in ipairs(strikes["swing:" .. m.Name] or {}) do if s.r then r = math.max(r, s.r) end end
+		return r
+	end
+	-- Does it hit from afar? The game says so of most; of the rest it's learned from being hit with nobody near.
+	-- (`only`: what the game says and nothing else. One that was only learned about may hit up close as well: it's kept clear of)
+	E.shoots = function(m, only)
+		local style = m:FindFirstChild("enemyStyle")
+		return style ~= nil and style.Value == "ranged" or not only and strikes["shoots:" .. m.Name] ~= nil
+	end
+	E.swingReach = function(f) return swingReach(f.m, f.part) end
+	E.swinging = function(m) local at = swings[m] return at ~= nil and os.clock() - at < 0.6 end
 	local act, actAt = {}, -1                               -- what's live right now, gathered once per step
 	local done = {}                                          -- marks still there that have already struck
 	local function scan()
@@ -2022,9 +2158,7 @@ do
 				k.gone, k.last = nil, { CFrame = p.CFrame, Size = p.Size }
 				if not k.noted or now - k.noted > 0.2 then k.noted = now; E.rememberAttack(p, k) end
 				if now - k.seen > 0.05 then
-					k.v = (p.Position - k.pos) / (now - k.seen)
-					if k.v.Magnitude > 150 then k.v = Vector3.zero end
-					k.pos, k.seen = p.Position, now
+					k.v = speedOf(k, p.Position, now)
 				end
 				local a = { p = p, k = k, c = p.Position, rad = p.Size.Magnitude / 2 + 14 }
 				local age = now - k.at
@@ -2037,10 +2171,39 @@ do
 				end end
 			end
 		end
+		for o, k in pairs(things) do
+			if not o.Parent or now - k.at > 14 then things[o] = nil
+			else
+				local p = o
+				if o:IsA("Model") then
+					p = k.part
+					if not p or not p.Parent then
+						-- its middle: what the game moves it by, else its biggest part; its size: the biggest one that shows
+						p = o.PrimaryPart
+						local big = 0
+						for _, x in ipairs(o:GetDescendants()) do
+							if x:IsA("BasePart") then
+								local s = math.max(x.Size.X, x.Size.Z)
+								if s > big and s < 60 then big = s; if not o.PrimaryPart then p = x end end
+							end
+						end
+						k.part, k.wide = p, math.clamp(big / 2, 1, 14) + 2.2
+					end
+				else k.wide = math.clamp(math.max(p.Size.X, p.Size.Z) / 2, 1, 14) + 2.2 end
+				if p then
+					local at = p.Position
+					if not k.pos then k.pos, k.seen, k.v = at, now, Vector3.zero
+					elseif now - k.seen > 0.05 then k.v = speedOf(k, at, now) end
+					local hurts = strikes["thing:" .. k.name] ~= nil
+					local fast = (k.v * flat).Magnitude > 9
+					if hurts or k.known and fast then act[#act + 1] = { thing = o, k = k, c = at, rad = k.wide + 6, r = k.wide } end
+				end
+			end
+		end
 		if GS.dodgeSwings then
 			for m, at in pairs(swings) do
 				local part = m.Parent and (m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart)
-				if not part or now - at > 0.75 then swings[m] = nil
+				if not part or now - at > 0.65 then swings[m] = nil
 				else
 					local d = m:FindFirstChild("meleeDistance")
 					local b = E.bodyOf(m)
@@ -2050,8 +2213,7 @@ do
 						local r = (d and tonumber(d.Value) or 3) + 4
 						act[#act + 1] = { swing = m, k = k, parts = b.parts, c = b.box.cf.Position, rad = b.box.size.Magnitude / 2 + r + 8, r = r }
 					else
-						local _, wide = size2(part)
-						local r = (d and tonumber(d.Value) or 3) + math.max(wide / 2, 1) + 2
+						local r = swingReach(m, part)
 						act[#act + 1] = { swing = m, k = k, c = part.Position, rad = r + 8, r = r }
 					end
 				end
@@ -2060,6 +2222,32 @@ do
 		return act
 	end
 	E.attacks = scan
+	-- Is something here aiming at you from afar? Lines, spikes and shots go to where you were a good half second ago (measured:
+	-- 0.65 s for one boss's lines), so whoever keeps going sideways isn't there any more; whoever runs straight at it is.
+	local aimedAt, met = -100, {}                            -- boss -> when you first came near it
+	-- one that's been seen to aim, and any boss at first, until it's known what it does
+	local function aims(f, now)
+		if strikes["aims:" .. f.m.Name] then return true end
+		met[f.m.Name] = met[f.m.Name] or now
+		return now - met[f.m.Name] < 25
+	end
+	-- a boss known for lines that go to where you were, and not in one of its pauses
+	E.aimsFar = function(f) return (f.boss or f.big) and strikes["aims:" .. f.m.Name] ~= nil and not quiet(os.clock()) end
+	E.aimedAt = function(pos)
+		local now = os.clock()
+		local calm = quiet(now)
+		if now - aimedAt < 0.3 and not calm then return true end
+		for _, a in ipairs(scan()) do
+			if not calm and not a.k.swing and not a.ring and now - a.k.at < 3 and (a.c - pos).Magnitude < a.rad + 60 then aimedAt = now + 6 return true end
+		end
+		for _, f in ipairs(E.foes(0.3)) do
+			local d = ((f.pos - pos) * flat).Magnitude
+			if d < 130 then
+				if not calm and (f.boss or f.big) and d < 185 and aims(f, now) or d < 65 and E.shoots(f.m) then aimedAt = now + 0.5 return true end
+			end
+		end
+		return false
+	end
 	-- an attack that covered this place within the last second, also one that's already over: for naming what hurt
 	local over = {}
 	E.lately = function(pos)
@@ -2093,8 +2281,48 @@ do
 			return { { d.X, a.r, X }, { d.Y, a.r + 3, Y, true }, { d.Z, a.r, Z } }
 		end
 		local d = pos - a.c
-		if (d * flat).Magnitude > a.r or math.abs(d.Y) > 5 then return nil end
-		return { { d.X, a.r, X }, { d.Y, 5, Y, true }, { d.Z, a.r, Z } }
+		local f = (d * flat).Magnitude
+		if a.thing then
+			if f > a.r or math.abs(d.Y) > a.r + 3 then return nil end
+			return { { d.X, a.r, X }, { d.Z, a.r, Z } }
+		end
+		-- a swing reaches as far up as it does to the side
+		if d.Magnitude > a.r then return nil end
+		local side, up = math.sqrt(math.max(a.r * a.r - d.Y * d.Y, 0)), math.sqrt(math.max(a.r * a.r - f * f, 0))
+		local to = f > 0.1 and (d * flat).Unit or X
+		return { { f, side, to }, { d.Y, up, Y, true }, { 0, side, Vector3.new(-to.Z, 0, to.X) } }
+	end
+	-- Something that flies: does it pass through a place between two moments from now? Its whole way counts, not a few points
+	-- of it: at 70 studs a second it's ten studs further with every seventh of a second. Gives the time, and the way out to
+	-- its sides.
+	local function passes(a, pos, t0, t1)
+		local v = a.k.v
+		local speed = v.Magnitude
+		if (a.c - pos).Magnitude > a.rad + speed * t1 then return nil end
+		local lo, hi = t0, t1
+		local function slab(x, u, h)                         -- |x - u t| <= h
+			if math.abs(u) < 0.01 then if math.abs(x) > h then lo = math.huge end return end
+			local p, q = (x - h) / u, (x + h) / u
+			if p > q then p, q = q, p end
+			lo, hi = math.max(lo, p), math.min(hi, q)
+		end
+		local across = Vector3.new(-v.Z, 0, v.X)
+		across = across.Magnitude > 0.5 and across.Unit or X
+		local half
+		if a.p then
+			local cf, s = a.p.CFrame, a.p.Size
+			local l = cf:PointToObjectSpace(pos)
+			local u = l - cf:PointToObjectSpace(pos - v)
+			local up = a.k.exact and 3.5 or 6
+			slab(l.X, u.X, s.X / 2 + 2.2) slab(l.Y, u.Y, s.Y / 2 + (math.abs(cf.UpVector.Y) > 0.7 and up or 2.2)) slab(l.Z, u.Z, s.Z / 2 + 2.2)
+			half = math.abs(cf.RightVector:Dot(across)) * s.X / 2 + math.abs(cf.UpVector:Dot(across)) * s.Y / 2 + math.abs(cf.LookVector:Dot(across)) * s.Z / 2 + 2.2
+		else
+			local d = pos - a.c
+			slab(d.X, v.X, a.r) slab(d.Y, v.Y, a.r + 3) slab(d.Z, v.Z, a.r)
+			half = a.r
+		end
+		if lo > hi then return nil end
+		return { { (pos - a.c):Dot(across), half, across } }, lo
 	end
 	-- is a point inside an attack `t` seconds from now? Without `t`: now or within the next half second
 	E.hot = function(pos, t)
@@ -2104,13 +2332,12 @@ do
 				local axes = within(a, pos)
 				if axes and not (t and a.strike and a.strike >= 0.3 and a.strike - (os.clock() - a.k.at) < t - 0.25) then return axes, a.k, a end
 			elseif t then
-				local axes = within(a, pos - v * t)
-				if axes then return axes, a.k end
+				local axes, at = passes(a, pos, math.max(t - 0.02, 0), t + 0.02)
+				if axes then return within(a, pos - v * at) or axes, a.k, a end
 			else
-				for _, s in ipairs({ 0, 0.25, 0.5 }) do
-					local axes = within(a, pos - v * s)
-					if axes then return axes, a.k end
-				end
+				-- half a second ahead and no more: who dodges earlier is dodging all the time and lets the shooters walk up
+				local axes, at = passes(a, pos, 0, 0.55)
+				if axes then return within(a, pos - v * at) or axes, a.k, a end
 			end
 		end
 		return nil
@@ -2120,7 +2347,7 @@ do
 		local n, now = 0, os.clock()
 		for _, a in ipairs(scan()) do
 			local v = a.k.v
-			if v.Magnitude > 2 then if within(a, pos - v * (t or 0)) then n += 1 end
+			if v.Magnitude > 2 then if passes(a, pos, t or 0, (t or 0) + 1.2) then n += 1 end
 			elseif within(a, pos) and not (t and a.strike and a.strike >= 0.3 and a.strike - (now - a.k.at) < t - 0.2) then n += 1 end
 		end
 		return n
@@ -2136,7 +2363,12 @@ do
 			for _, a in ipairs(list) do
 				local age = now - a.k.at
 				if within(a, pos) then
-					if a.k.swing or a.k.v.Magnitude > 2 then return a.k end
+					if a.k.swing and learn and a.swing and not a.parts and (pos - a.c).Magnitude > a.r - 1.5 then
+						-- caught at the very edge: it reaches a bit further than thought
+						addStrike("swing:" .. a.swing.Name, 0.4, math.min(math.floor(((pos - a.c).Magnitude + 1.3) * 10) / 10, 16), 1)
+						save()
+					end
+					if a.k.swing or a.thing or a.k.v.Magnitude > 2 then return a.k end
 					for _, s in ipairs(strikes[a.k.name] or {}) do if (s.r ~= nil) == (a.ring == true) and math.abs(s.t - age) < 0.2 then return a.k end end
 					if not a.ring and not seen[a.k.name] then seen[a.k.name] = true; names += 1; cover = a.k end
 				end
@@ -2146,11 +2378,67 @@ do
 				end
 			end
 		end
+		if learn and names == 0 then
+			-- something without a hit part right here: that's what it was. Twice, and it's kept clear of from then on
+			for _, k in pairs(things) do
+				if k.pos and k.part and (k.pos - pos).Magnitude < (k.wide or 3) + 4 then
+					local key = "thing:" .. k.name
+					felt[key] = (felt[key] or 0) + 1
+					if felt[key] >= 2 then addStrike(key, 0, nil, felt[key]) save() end
+					return k
+				end
+			end
+			-- an enemy that swung a moment ago and wasn't thought to reach this far: it does
+			local m, md
+			for e, at in pairs(swings) do
+				local part = now - at > 0.12 and e.Parent and (e:FindFirstChild("HumanoidRootPart") or e.PrimaryPart)
+				local d = part and (part.Position - pos).Magnitude
+				if d and d < 15 and (not md or d < md) then m, md = e, d end
+			end
+			if m then
+				-- a little further than thought: believed at once; a lot further may have been something else, so only the second time
+				local key = "swing:" .. m.Name
+				felt[key] = (felt[key] or 0) + 1
+				local part = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+				if md < swingReach(m, part) + 2.5 or felt[key] >= 3 then
+					felt[key] = 0
+					addStrike(key, 0.4, math.min(math.floor((md + 1.3) * 10) / 10, 16), 1)
+					save()
+				end
+				return { name = m.Name .. "'s swing", at = swings[m], swing = true, v = Vector3.zero }
+			end
+		end
+		if learn and names == 0 then
+			-- nobody near and nothing to see: whoever's the nearest further off and can see you. Three times, and it's one that shoots
+			local m, md, close = nil, 70, false
+			for _, f in ipairs(E.foes(0.3)) do
+				local d = (f.pos - pos).Magnitude
+				if d < 15 then close = true elseif d < md and not f.boss and not swung[f.m.Name] and E.sees(f.pos, pos) then m, md = f.m, d end
+			end
+			if m and not close and not E.shoots(m) then
+				local key = "shoots:" .. m.Name
+				felt[key] = (felt[key] or 0) + 1
+				if felt[key] >= 3 then addStrike(key, 0, nil, 3) save() end
+			end
+		end
 		if learn then
 			if names == 1 then E.noteHit(cover.name, now - cover.at)
 			elseif names == 0 and young then E.noteHit(young.name, now - young.at, yd) end
 		end
 		return cover
+	end
+	-- Too late to get out of it: a line that strikes a tenth of a second after it shows. Turning round for it only puts you in
+	-- the way of the next one, so whoever is going sideways keeps going.
+	E.tooLate = function(pos, to)
+		local far, sure = ((to - pos) * flat).Magnitude / E.speed(), false
+		for _, a in ipairs(scan()) do
+			if a.k.v.Magnitude <= 2 and within(a, pos) then
+				if a.k.swing or not a.strike then return false end
+				if a.strike - (os.clock() - a.k.at) > far - 0.05 then return false end
+				sure = true
+			elseif a.k.v.Magnitude > 2 and passes(a, pos, 0, 0.8) then return false end
+		end
+		return sure
 	end
 	-- the shortest way out of an attack you're standing in, or nil. `air`: upwards counts too
 	E.wayOut = function(pos, air)
@@ -2204,6 +2492,7 @@ do
 			cost += n * 90
 			for _, x in ipairs({ 0.35, 0.7 }) do if E.hot(pos + d * x, far * x / speed) then cost += 4 end end
 			for _, p in ipairs(near) do local x = ((p - to) * flat).Magnitude if x < 11 then cost += (11 - x) * 2 end end
+			if #near > 0 then cost += E.tight(to.X, to.Z, pos.Y - 3) * 0.7 end
 			c[#c + 1] = { to = to, cost = cost, n = n }
 		end
 		local short = E.wayOut(pos)
@@ -2537,17 +2826,17 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		hunt = "Finds enemies within %d studs by itself.",
 	}
 	local DOES = {
-		line = "Kenan turns until the line goes through as many enemies as it can.",
-		spot = "Kenan stands exactly that far away from the middle of the group.",
-		around = "Kenan uses it once enough of them are close.",
-		hunt = "Kenan uses it as soon as enemies are in range.",
+		line = "Wrath turns until the line goes through as many enemies as it can.",
+		spot = "Wrath stands exactly that far away from the middle of the group.",
+		around = "Wrath uses it once enough of them are close.",
+		hunt = "Wrath uses it as soon as enemies are in range.",
 	}
 	local KINDS = {
-		buff = "Makes your next hits stronger. Kenan casts it right before a hard-hitting skill, when that will hit a group or something tough.",
-		heal = "Heals. Attacks come first: Kenan only uses it below the health you set, while no attack is ready, or at once when you're about to die.",
-		shield = "Protects. Kenan casts it when a boss or several enemies are on you and you've lost health; a guardian already when the group arrives.",
-		taunt = "Makes enemies go for you. Kenan uses it when you're the one in front: to pull in those that haven't come yet, and to get them off the others.",
-		help = "Kenan casts it when enemies are close.",
+		buff = "Makes your next hits stronger. Wrath casts it right before a hard-hitting skill, when that will hit a group or something tough.",
+		heal = "Heals. Attacks come first: Wrath only uses it below the health you set, while no attack is ready, or at once when you're about to die.",
+		shield = "Protects. Wrath casts it when a boss or several enemies are on you and you've lost health; a guardian already when the group arrives.",
+		taunt = "Makes enemies go for you. Wrath uses it when you're the one in front: to pull in those that haven't come yet, and to get them off the others.",
+		help = "Wrath casts it when enemies are close.",
 	}
 	E.explain = function(name, tool)
 		local i = E.skill(name, tool)
@@ -2555,10 +2844,10 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		if i.kind == "spell" then
 			s = (SAYS[i.shape]):format(E.reachOf(i)) .. " " .. DOES[i.shape]
 			if i.taunt then s = s .. " It also draws enemies to you." end
-			if not i.known then s = s .. " (New to Kenan: it finds out how far it hits from your casts.)" end
-		elseif i.kind == "heal" then s = (i.heal.says or "Heals.") .. " Attacks come first: Kenan uses it on you, or someone in its reach, below the health you set, " .. (i.lasts > 1.5 and "and only when somebody is about to die, because it keeps you from hitting." or "while no attack is ready, or at once when somebody is about to die.")
+			if not i.known then s = s .. " (New to Wrath: it finds out how far it hits from your casts.)" end
+		elseif i.kind == "heal" then s = (i.heal.says or "Heals.") .. " Attacks come first: Wrath uses it on you, or someone in its reach, below the health you set, " .. (i.lasts > 1.5 and "and only when somebody is about to die, because it keeps you from hitting." or "while no attack is ready, or at once when somebody is about to die.")
 		else s = KINDS[i.kind] end
-		if i.lasts > 1 then s = s .. (" You're busy with it for %s s; Kenan keeps it on the target."):format((string.format("%.1f", i.lasts):gsub("%.0$", ""))) end
+		if i.lasts > 1 then s = s .. (" You're busy with it for %s s; Wrath keeps it on the target."):format((string.format("%.1f", i.lasts):gsub("%.0$", ""))) end
 		if i.side and i.kind == "spell" then s = s .. (" It goes by %s power."):format(i.side == "Mage" and "spell" or "physical") .. (i.side ~= E.side() and " That's not your class, so it's weak for you." or "") end
 		return s, i
 	end
@@ -2575,7 +2864,7 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 end
 ------------------------------------------------------------------------------------------------ which skills go together
 -- A skill's number says little on its own: some hit once, some ten times, some make the next hits stronger, some keep you busy
--- for seconds. And the two skills in one slot share its cooldown. So Kenan plays it through: a whole fight with every pair
+-- for seconds. And the two skills in one slot share its cooldown. So Wrath plays it through: a whole fight with every pair
 -- you own, against one tough enemy, a small group and a crowd, and takes what does most. Alone that also has to keep you
 -- alive; in a group it's what the others don't bring that counts.
 do
@@ -2682,7 +2971,7 @@ Rending Slice;Runic Strike;Solar Beam;Spear Strike;Sugarstorm;Taunt;Triple Blade
 	end
 
 	-- A fight with these two in Q and E: what's ready and does most for the time goes next, a boost only right before something,
-	-- nothing big on what's nearly dead while the quick one is about to be ready. The same way Kenan fights, so what wins here
+	-- nothing big on what's nearly dead while the quick one is about to be ready. The same way Wrath fights, so what wins here
 	-- wins there. One tough enemy (`h` nil): forty seconds of damage. A group: five of them one after the other with a short
 	-- walk in between, and what counts is how soon they're dead, so overkill and waiting for a cooldown both cost.
 	E.playThrough = function(a, b, n, h)
@@ -2928,7 +3217,7 @@ end
 
 
 ------------------------------------------------------------------------------------------------ party
--- Everyone's Kenan sees the same dungeon and follows the same rules, so they end up with one plan without talking: who's in
+-- Everyone's Wrath sees the same dungeon and follows the same rules, so they end up with one plan without talking: who's in
 -- front, who takes which enemy, where everybody stands, who heals. What can't be seen comes from the game itself, which tells
 -- everyone about every skill anyone casts. Clients on one PC also leave each other a small note in the workspace folder.
 do
@@ -2939,7 +3228,7 @@ do
 	local P = { list = {}, n = 1, me = nil }
 	E.party = P
 	local casts = setmetatable({}, { __mode = "k" })         -- player -> skill -> when they last cast it
-	local notes = {}                                         -- user id -> what their Kenan on this PC wrote
+	local notes = {}                                         -- user id -> what their Wrath on this PC wrote
 	local function told(player, name)
 		if typeof(player) ~= "Instance" or type(name) ~= "string" then return end
 		local all = ReplicatedStorage:FindFirstChild("abilities")
@@ -3113,7 +3402,7 @@ do
 		local ok, d = pcall(function() return HttpService:JSONDecode(readfile(noteFile(id))) end)
 		return ok and type(d) == "table" and math.abs(os.time() - (tonumber(d.t) or 0)) <= (oldest or 4) and d or nil
 	end
-	-- Every Kenan on this PC, in any server. While one changes servers its note stands still, so it counts for two minutes.
+	-- Every Wrath on this PC, in any server. While one changes servers its note stands still, so it counts for two minutes.
 	local AWAY = 120
 	local linked, linkedAt = {}, -10
 	P.linked = function()
@@ -3864,9 +4153,9 @@ do
 				for k = 0, 5 do local a = k * math.pi / 3 if Workspace:Raycast(p, Vector3.new(math.cos(a) * 13, 0, math.sin(a) * 13), E.ray) then n += 1 end end
 				return n * 5
 			end
-			for i = 1, math.min(#c, 14) do c[i].c += walls(c[i].p) end
-			for i = 15, #c do c[i].c += 8 end
-			stay += walls(pos)
+			for i = 1, math.min(#c, 14) do c[i].c += walls(c[i].p) + E.tight(c[i].p.X, c[i].p.Z, pos.Y - 3) * 0.8 end
+			for i = 15, #c do c[i].c += 14 end
+			stay += walls(pos) + E.tight(pos.X, pos.Z, pos.Y - 3) * 0.8
 			table.sort(c, function(a, b) return a.c < b.c end)
 		end
 		local found
@@ -3898,6 +4187,7 @@ do
 		if reach.m ~= t.m or now - reach.last > 1.5 then reach.m, reach.best, reach.at = t.m, t.d, now end
 		reach.last = now
 		if t.d < reach.best - 2 then reach.best, reach.at = t.d, now end
+		if now - (E.slantedAt or -1) < 0.3 then reach.at = math.max(reach.at, now - 3) end        -- going there at a slant takes longer
 		if now - reach.at > 6 or (now - reach.at > 4 and E.noWay() >= 2) then
 			reach.cant[t.m] = now + 15
 			reach.m = nil
@@ -3919,13 +4209,13 @@ do
 			end
 			return false
 		end
-		GF.farmText = "dodging"
-		moving = true
 		if level(to - pos) / E.speed() > left then
 			-- as far as the shortest way out is, it may be a different one from where you'd run
 			local short = E.wayOut(pos)
-			if short and level(short - pos) <= GS.blink and not E.hot(short) then E.blink(short) end
+			if not (short and level(short - pos) <= GS.blink and not E.hot(short) and E.blink(short)) and E.aimedAt(pos) and E.tooLate(pos, short or to) then return false end
 		end
+		GF.farmText = "dodging"
+		moving = true
 		E.stepTo(to)
 		return true
 	end
@@ -3966,6 +4256,9 @@ do
 			local group = 0
 			for j = 1, math.min(#list, 24) do if level(list[j].pos - f.pos) < 9 then group += 1 end end
 			local s = f.d + (f.seen and 0 or 25) - math.min(group, 6) * 2 - (f.m == focus.m and 5 or 0) + (reach.out(f) and 60 or 0)
+			-- One that shoots hits from far off, with nothing to see and nothing to dodge (a Dark Mage every 1.5 s, up to 48 studs).
+			-- The only thing against it is that it's dead.
+			if f.awake and f.d < 62 and E.shoots(f.m) then s -= E.isMage() and 14 or 26 end
 			if not score or s < score then best, score = f, s end
 		end
 		return best
@@ -3993,10 +4286,10 @@ do
 	local function foeInfo(f)
 		local k = about[f.m]
 		if not k then
-			local style, near = f.m:FindFirstChild("enemyStyle"), f.m:FindFirstChild("meleeDistance")
+			local near = f.m:FindFirstChild("meleeDistance")
 			local size = 4
 			pcall(function() size = math.max(f.part.Size.X, f.part.Size.Z) end)
-			k = { ranged = style ~= nil and style.Value == "ranged", reach = (near and tonumber(near.Value) or 4) + math.clamp(size / 2, 1, 12) + 2.5 }
+			k = { ranged = E.shoots(f.m, true), reach = (near and tonumber(near.Value) or 4) + math.clamp(size / 2, 1, 12) + 2.5 }
 			about[f.m] = k
 		end
 		return k
@@ -4074,10 +4367,10 @@ do
 				local d = math.sqrt((x - p.X) ^ 2 + (z - p.Z) ^ 2)
 				if d < 56 then s -= 12 + (56 - d) * 1.5 break end
 			end
-			return s, ax, az, worst
+			return s, ax, az, worst, x, z
 		end
 		local ways = {}
-		local function way(s, ax, az, curve)
+		local function way(s, ax, az, curve, ex_, ez_)
 			local to = Vector3.new(ax, pos.Y, az)
 			local d = (to - pos) * flat
 			if d.Magnitude < 2 then return end
@@ -4085,7 +4378,7 @@ do
 			-- no dithering: what it's doing already has to be clearly beaten
 			if ranDir then s += ranDir:Dot(d) * 14 + (curve == ranCurve and ranDir:Dot(d) > 0.8 and 14 or 0) end
 			if E.hot(to) or E.hot(pos + d * 4, 0.2) then s -= 120 end
-			ways[#ways + 1] = { s = s, d = d, to = to, curve = curve }
+			ways[#ways + 1] = { s = s, d = d, to = to, curve = curve, x = ex_, z = ez_ }
 		end
 		local go = me * STEP
 		local looked = E.looked
@@ -4093,7 +4386,7 @@ do
 			for _, curve in ipairs(E.looked - looked > 500 and { 0 } or { 0, 0.11, -0.11, 0.24, -0.24 }) do
 				local a = i * math.pi / 8 + (ranDir and ranAngle or 0)
 				local feet = pos.Y - 3
-				local s, ax, az = play(function(x, z, n)
+				local s, ax, az, _, fx, fz = play(function(x, z, n)
 					if n > 1 then a += curve end
 					-- a wall: along it, to the side it's curving to first
 					for k = 0, 4 do
@@ -4106,7 +4399,7 @@ do
 					end
 					return nil
 				end)
-				way(s, ax, az, curve)
+				way(s, ax, az, curve, fx, fz)
 			end
 		end
 		-- back the way you came: open, and nothing left alive there
@@ -4141,6 +4434,13 @@ do
 			way(s + (sleeping > 0 and 4 or 24), ax, az, "back")
 		end
 		table.sort(ways, function(a, b) return a.s > b.s end)
+		-- where it ends up in five seconds: not in a corner. Looked up for the best few only
+		-- (not while gathering: there the way leads past them, not away)
+		if sleeping == 0 then
+			for i = 1, math.min(#ways, 10) do local w = ways[i] if w.x then w.s -= E.tight(w.x, w.z, pos.Y - 3) * 1.6 end end
+			for i = 11, #ways do ways[i].s -= 12 end
+			table.sort(ways, function(a, b) return a.s > b.s end)
+		end
 		kiteTo = nil
 		for i = 1, math.min(#ways, 8) do if E.open(pos, ways[i].to) then pickWay(ways[i]) break end end
 		if not kiteTo and ways[1] then pickWay(ways[1]) end
@@ -4213,7 +4513,7 @@ do
 		local most = math.max(math.min(GS.trainMost, train.limit), 2) * (guard and P.active() and 1.5 or guard and 1 or E.isMage() and 1 or 0.6)
 		local enough = frac < (guard and 0.4 or E.isMage() and 0.55 or 0.65)
 		-- shooters don't come along, they stand back and fire: up close, two of them are reason enough to start fighting
-		if shoot >= 2 and not E.isMage() and not guard then enough = true end
+		if shoot >= (E.isMage() and 2 or 1) and not guard then enough = true end
 		local on = GS.train and mine and not boss and not retreating and not enough and #train.asleep > 0 and n < most and now > train.rest
 		if not on or n == 0 then train.since = nil else train.since = train.since or now end
 		if on and n > 0 and (now - math.max(train.grewAt, train.since) > 12 or now - train.since > 40) then
@@ -4235,6 +4535,30 @@ do
 		if #up > 0 then waitFrom = nil return up end
 		waitFrom = waitFrom or os.clock()
 		if os.clock() - waitFrom > 15 then train.theirs, onMyOwn = false, os.clock() + 60 return list end      -- nothing's coming of it
+		return nil
+	end
+
+	-- Round an enemy that aims at you, at the distance you want, always the same way until something's in the way there.
+	local circle = { side = 1, at = -10 }
+	circle.go = function(pos, t, keep, list)
+		if not GS.dodge or not E.aimsFar(t) then return nil end
+		local from = (pos - (t.big and t.root or t.pos)) * flat
+		local d = from.Magnitude
+		if d < 2 then return nil end
+		if t.big and t.root then keep += level(t.root - t.pos) end
+		from = from.Unit
+		local now, s = os.clock(), E.speed() * 0.55
+		for _ = 1, 2 do
+			local along = Vector3.new(-from.Z, 0, from.X) * circle.side
+			for _, lean in ipairs({ math.clamp((keep - d) / 12, -0.5, 0.5), 0.5, -0.5 }) do
+				local to = pos + (along + from * lean).Unit * s
+				local clear = true
+				for _, f in ipairs(list) do if f.d > 24 then break end if level(f.pos - to) < E.swingReach(f) + 2 then clear = false break end end
+				if clear and not E.hot(to, 0.55) and E.open(pos, to) and E.tight(to.X, to.Z, pos.Y - 3) < 15 and E.sees(to, t.pos) then return to end
+			end
+			if now - circle.at < 0.8 then return nil end
+			circle.side, circle.at = -circle.side, now
+		end
 		return nil
 	end
 
@@ -4274,7 +4598,8 @@ do
 		if from then
 			GF.farmText = train.on and ("gathering them: %d with you, %d to fetch"):format(train.n, #train.asleep)
 				or ("%s %s (%d left)"):format(retreating and "hurt, running from" or "keeping away from", from.m.Name, #list)
-			local to = kite(pos, list, t, keep)
+			-- a boss that aims: round it while there's room between you, straight back only once it's really close
+			local to = from.boss and from.d > E.swingReach(from) + 5 and circle.go(pos, from, keep, list) or kite(pos, list, t, keep)
 			if to then
 				moving = true
 				if from.d < foeInfo(from).reach and level(to - pos) > 3 then E.blink(to) end
@@ -4306,16 +4631,78 @@ do
 		end
 		local safe = retreating and math.min(34, keep * 0.9) or close and bare and 0 or math.max(math.min(GS.keepAway, keep * 0.8), keep * 0.6)
 		-- hurt: as far off as its skills still reach, never further: it keeps shooting
-		local to = bestSpot(pos, t, retreating and not a and 26 or keep, list, safe, exact and not retreating)
+		local to = not exact and circle.go(pos, t, retreating and keep or math.min(keep, enough), list) or bestSpot(pos, t, retreating and not a and 26 or keep, list, safe, exact and not retreating)
 		if level(to - pos) > 1.2 then moving = true; E.stepTo(to) else stop() end
 	end
 
 	-- a warrior: walks up, rises just over the enemy's reach when it's close, and swings from there --------------------------
-	local tried, hurtThen = 0, 0                             -- swings from up there since one last hurt something
+	-- On the ground a warrior fights at sword's length: near enough to hit, a step outside of where they hit, moving round to
+	-- where the fewest reach. Standing still in the middle of them is what got it killed.
+	local blade = { at = -10, to = nil, side = 1, sideAt = 0, vain = 0, vainAt = 0, healsAt = -100, tried = 0, hurtThen = 0 }      -- (healsAt: when health last went up)
+	blade.arm = function() return E.arm or 8 end
+	blade.off = function(t) return math.clamp(E.swingReach(t) + 1, 3.5, math.max(blade.arm(), 3.5)) end
+	blade.duel = function(pos, t, list)
+		local now = os.clock()
+		if blade.to and now - blade.at < 0.12 then return blade.to end
+		blade.at = now
+		local want, speed, aimed = blade.off(t), E.speed(), E.aimedAt(pos)
+		-- round a giant means round all of it: the nearest point of its body goes wherever you go
+		local mid = t.pos
+		if t.big and t.root then mid = Vector3.new(t.root.X, t.pos.Y, t.root.Z) want += level(mid - t.pos) end
+		if now - blade.sideAt > 5 then blade.sideAt = now end
+		local near = {}
+		for _, f in ipairs(list) do
+			if f.d > 20 or #near >= 12 then break end
+			near[#near + 1] = { p = f.pos + (f.vel or Vector3.zero) * 0.2, r = E.swingReach(f) + 0.8, s = E.swinging(f.m) }
+		end
+		local from = (pos - mid) * flat
+		local c = {}
+		local function add(p)
+			local far = level(p - pos)
+			if far > 15 then return end
+			local x = far * 0.3 + math.abs(level(p - mid) - want) * 2.5
+			for _, n in ipairs(near) do local d = level(n.p - p) if d < n.r then x += (n.r - d) * (n.s and 6 or 2.5) end end
+			if E.hot(p, far / speed) then x += 60 end
+			if aimed and from.Magnitude > 1 then
+				-- round it, always the same way: what's aimed at you goes to where you were
+				local to = (p - mid) * flat
+				local a = math.atan2(from.X * to.Z - from.Z * to.X, from:Dot(to)) * blade.side
+				x -= a > 0 and math.min(a * math.min(from.Magnitude, 12) / 8, 1.5) * 11 or 0
+			end
+			for _, m in ipairs(E.party.list) do if m.alive and m.p ~= LocalPlayer then local d = level(m.pos - p) if d < 5 then x += (5 - d) * 1.5 end end end
+			c[#c + 1] = { p = p, c = x }
+		end
+		for i = 0, 15 do
+			local a = i * math.pi / 8
+			local d = Vector3.new(math.cos(a), 0, math.sin(a))
+			add(Vector3.new(mid.X, pos.Y, mid.Z) + d * want)
+			if i % 2 == 0 then add(pos + d * 4) add(pos + d * 8) if t.big then add(pos + d * 12) end end
+		end
+		add(pos)
+		table.sort(c, function(a, b) return a.c < b.c end)
+		for i = 1, math.min(#c, 6) do c[i].c += E.tight(c[i].p.X, c[i].p.Z, pos.Y - 3) * 0.5 end
+		table.sort(c, function(a, b) return a.c < b.c end)
+		blade.to = nil
+		for i = 1, math.min(#c, 6) do if E.open(pos, c[i].p) then blade.to = c[i].p break end end
+		-- nothing that way round: the other way
+		if aimed and now - blade.sideAt > 1 and (not blade.to or level(blade.to - pos) < 2) then blade.side, blade.sideAt = -blade.side, now end
+		blade.to = blade.to or pos
+		return blade.to
+	end
+	-- the one who can heal you, if there is one: the only reason for a warrior to back off, health doesn't come back by itself
+	blade.healer = function(pos)
+		local best, d
+		for _, m in ipairs(E.party.list) do
+			if m.alive and m.p ~= LocalPlayer and m.heals and m.pos then local x = level(m.pos - pos) if x < 160 and (not d or x < d) then best, d = m, x end end
+		end
+		return best, d
+	end
 	local function warriorStep(ch, hum, hrp, abil, list, t, frac)
 		local now, pos = os.clock(), hrp.Position
 		local name = t.m.Name
-		local over = math.min(GS.floatHeight + (E.lift or 0), E.headroom(t.pos + UP, 14))
+		-- high enough that its swing doesn't get there, as long as your own still gets down (`lift` finds that out)
+		local clear = math.min(math.sqrt(math.max((E.swingReach(t) + 0.5) ^ 2 - 6.25, 0)), 9)
+		local over = math.min(math.max(GS.floatHeight, clear) + (E.lift or 0), E.headroom(t.pos + UP, 14))
 		-- not over a giant (its body is the ledge you'd float off), and over bosses only when that's on
 		local air = GS.float and (GS.floatBoss or not t.boss) and not t.big and not E.grounded and over >= 2.5
 		local near = list[1]
@@ -4333,12 +4720,17 @@ do
 		if air and t.seen and t.d < ((E.flying() or train.n >= 4) and 20 or 12) then
 			local angle = E.party.angle(t.pos)
 			local back = (pos - t.pos) * flat
-			angle = angle or (back.Magnitude > 0.5 and math.atan2(back.Z, back.X) or 0)
+			local now_ = back.Magnitude > 0.5 and math.atan2(back.Z, back.X) or 0
+			angle = angle or now_
+			local wide = 2.5
+			-- something aims at you: round and round over it. A line that starts at the enemy goes to where you were
+			local round = E.aimedAt(pos)
+			if round then angle, wide = now_ + (t.d > 9 and 0.7 or 1.25), math.max(t.d - 4, 4.5) end
 			local h = over
 			-- a skill with a flat box goes over their heads from up there: down for it as soon as it's nearly ready
 			if not retreating then for _, a in ipairs(abil) do if a.kind == "spell" and a.i.low and a.left < 0.7 then h = math.max(math.min(h, 2.5 - a.i.low - 0.8), 1.5) end end end
 			if retreating then h = math.min(over + 5, E.headroom(t.pos + UP, over + 6)) end
-			local goal = t.pos + Vector3.new(math.cos(angle) * 2.5, h, math.sin(angle) * 2.5)
+			local goal = t.pos + Vector3.new(math.cos(angle) * wide, h, math.sin(angle) * wide)
 			-- a whole bunch coming: up first, then over them, not through them
 			if train.n >= 3 and pos.Y < t.pos.Y + h - 2 then goal = Vector3.new(pos.X, t.pos.Y + h, pos.Z) end
 			-- a small hop up clears a swing; anything bigger is left sideways, not by going up and up
@@ -4346,7 +4738,14 @@ do
 			if out and out.Y - pos.Y > 4 then
 				local to = E.escape(pos)
 				out = to and Vector3.new(to.X, pos.Y, to.Z) or out
-			elseif not out and GS.dodge and E.hot(goal) then out = pos end
+			elseif not out and GS.dodge and E.hot(goal) then
+				-- it's swinging down there: stay over its reach, and keep going round
+				goal = Vector3.new(goal.X, t.pos.Y + math.min(math.sqrt(math.max((E.swingReach(t) + 0.7) ^ 2 - wide * wide, 0)), E.headroom(t.pos + UP, 14)), goal.Z)
+				if E.hot(goal) then out = pos end
+			end
+			if out and round and E.tooLate(pos, out) then out = nil end
+			-- up out of a swing, but still going round
+			if out and round and level(out - pos) < 1 and out.Y > pos.Y then out = Vector3.new(goal.X, math.max(out.Y, goal.Y), goal.Z) end
 			moving = true
 			if out then GF.farmText = "dodging"; E.fly(out, t.pos)
 			else
@@ -4355,10 +4754,10 @@ do
 			end
 			attack(ch, hrp, abil, list, t, frac, false)
 			local dist = (t.pos - pos).Magnitude
-			if not busyCasting(ch) and swing(t, false, dist - 1.5) and not out and not retreating and dist < over + 4 then tried += 1 end
+			if not busyCasting(ch) and swing(t, false, dist - 1.5) and not out and not retreating and dist < over + 4 then blade.tried += 1 end
 			-- nothing arrives from up here: a little lower. Found out again in every dungeon
-			if math.max(t.hurtAt, E.goneAt or -1) > hurtThen then hurtThen, tried = math.max(t.hurtAt, E.goneAt or -1), 0 end
-			if tried >= 9 and over > 2.5 then tried = 0; E.lift = (E.lift or 0) - 1.5 end
+			if math.max(t.hurtAt, E.goneAt or -1) > blade.hurtThen then blade.hurtThen, blade.tried = math.max(t.hurtAt, E.goneAt or -1), 0 end
+			if blade.tried >= 9 and over > 2.5 then blade.tried = 0; E.lift = (E.lift or 0) - 1.5 end
 			return
 		end
 		if E.flying() then E.land() end
@@ -4366,11 +4765,21 @@ do
 		if not attack(ch, hrp, abil, list, t, frac, false) then
 			if near.d < 9 and not busyCasting(ch) then
 				if not hold and not cue then E.look(near.pos, 0.3) end
-				swing(near, false, near.d)
+				if swing(near, false, near.d) then blade.vain += 1 end
 			end
 		end
+		-- nothing arrives from this far off: a step nearer from now on
+		if math.max(t.hurtAt, E.goneAt or -1) > blade.vainAt then blade.vainAt, blade.vain = math.max(t.hurtAt, E.goneAt or -1), 0 end
+		if blade.vain >= 7 then blade.vain = 0 E.arm = math.max(blade.arm() - 1.2, 3.5) end
 		if dodging then return end
 		if retreating then
+			local m, md = blade.healer(pos)
+			if m and md > 14 then
+				GF.farmText = "hurt, going to " .. m.name .. " for a heal"
+				moving = true
+				E.walk(m.pos, 12)
+				return
+			end
 			GF.farmText = "hurt, backing off from " .. near.m.Name
 			local to = bestSpot(pos, t, 26, list, 24, false)
 			moving = true
@@ -4378,10 +4787,15 @@ do
 			return
 		end
 		GF.farmText = ("%s %s (%d left)"):format(t.d > 9 and "walking up to" or "fighting", name, #list)
-		if (t.d > 4 or not t.seen) and reach.out(t) then
+		if (t.d > blade.arm() + 3 or not t.seen) and reach.out(t) then
 			GF.farmText = ("%s can't be reached, fighting it from here"):format(name)
 			stop()
-		elseif t.d > 4 or not t.seen then reach.walk(t, t.seen and 3 or 2) else stop() end
+		elseif not t.seen or t.d > blade.off(t) + 7 then reach.walk(t, t.seen and blade.off(t) or 2)
+		else
+			local to = blade.duel(pos, t, list)
+			reach.m = nil
+			if level(to - pos) > 0.8 then moving = true E.stepTo(to) pushing(pos, to) else stop() end
+		end
 	end
 
 	-- one step, thirty times a second --------------------------------------------------------------------------------------
@@ -4411,6 +4825,7 @@ do
 		E.party.update()
 		local list = table.clone(E.foes())
 		judge(list)
+		if hum.Health > (lastHp or hum.Health) + 0.5 then blade.healsAt = now end
 		if hum.Health < (lastHp or 0) - 0.5 then GF.hurtCount += 1 if E.onHurt then E.onHurt(lastHp - hum.Health, pos) end end
 		lastHp = hum.Health
 		-- leave out for a while what nothing hurts
@@ -4483,7 +4898,16 @@ do
 			end
 		end
 		-- backing off is a breather, not the plan: seven seconds at most, then it fights on for twelve
-		if frac * 100 < GS.backOff and now > fightOn then
+		-- (a warrior only when that brings something: health that comes back, a heal of its own, or somebody to heal it)
+		local use = E.isMage() or now - blade.healsAt < 12 or blade.healer(pos) ~= nil
+		-- and never from those that shoot, when nobody else is near: they'd only go on shooting
+		if use then
+			local run_ = false
+			for _, f in ipairs(list) do if f.d > 45 then break end if not E.shoots(f.m) then run_ = true break end end
+			if not run_ and not (blade.healer(pos) and not E.isMage()) then use = false retreating = false end
+		end
+		if not use then for _, a in ipairs(homeKit) do if a.kind == "heal" and not E.isMage() then use = true end end end
+		if frac * 100 < GS.backOff and now > fightOn and use then
 			if not retreating then retreating, backedAt = true, now end
 			if now - backedAt > 7 then retreating, fightOn = false, now + 12 end
 		elseif frac > math.min(0.9, GS.backOff / 100 + 0.2) then retreating = false end
@@ -4673,7 +5097,7 @@ do
 		table.sort(all, function(a, b) if a.req ~= b.req then return a.req < b.req end return a.n < b.n end)
 		GF.whyText = low and ("for %s, level %d"):format(low, level) or "your own choice"
 		if not auto then
-			-- after losing the same choice twice Kenan goes one step easier, and tries the harder one again after ten wins (three if they were easy)
+			-- after losing the same choice twice Wrath goes one step easier, and tries the harder one again after ten wins (three if they were easy)
 			local c = all[math.max(1, #all - (GS.difficulty == BEST and GS.stepDown or 0))]
 			c.mod = modFor(c.name, c.diff)
 			return c
@@ -4945,7 +5369,7 @@ do
 end
 
 ------------------------------------------------------------------------------------------------ session figures
--- They carry over from place to place: every dungeon is a new server, and Kenan starts again in each.
+-- They carry over from place to place: every dungeon is a new server, and Wrath starts again in each.
 do
 	local FILE = CACHE .. "/kenan/session_" .. tostring(LocalPlayer.UserId) .. ".json"
 	local s = { at = os.time(), last = os.time(), runs = 0, lost = 0, xp = 0, gold = 0, kills = 0, runTime = 0, best = 0, sinceLobby = 0 }
@@ -6005,7 +6429,7 @@ do
 			if E.isLegend(it) and type(o.legend) == "table" and not o.legend[it.name] then return o end
 			-- (also what they'll only grow into: a weapon five levels up can be their next one)
 			-- Only what they'd really put on, now or within two levels: clearly better than the best they have, plain and
-			-- fully upgraded. Skills only once they've asked for one (their own Kenan plays it through with what it has).
+			-- fully upgraded. Skills only once they've asked for one (their own Wrath plays it through with what it has).
 			if kind ~= "abilities" and lv <= (o.level or 0) + 2 then
 				local b, f = worthTo(it, kind, o)
 				local best = type(o.best) == "table" and o.best[kind]
@@ -7106,7 +7530,7 @@ do
 		end
 		if #R.hurt < 60 then R.hurt[#R.hurt + 1] = { x = math.floor(pos.X), z = math.floor(pos.Z), loss = math.floor(loss + 0.5), by = by or "something unseen", t = r1(os.clock() - R.clock) } end
 	end
-	-- whose kill: the one who hit it last. Each Kenan notes when its own skills and swings went to an enemy; the report
+	-- whose kill: the one who hit it last. Each Wrath notes when its own skills and swings went to an enemy; the report
 	-- settles kills that two of them noted
 	local touched = setmetatable({}, { __mode = "k" })
 	local aimed = {}                                         -- where your last attacks went: what stood right beside it got hit too
@@ -7271,7 +7695,7 @@ do
 	GF.reportText, GF.pathText = "-", "-"
 	local D = E.draw
 	local DIR = CACHE .. "/kenan/runs"
-	local FONT = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/kenan/font.bin"
+	local FONT = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/wrath/font.bin"
 	local ask = request or http_request or (syn and syn.request)
 	E.canReport = ask ~= nil
 	local function folder(d) pcall(function() if not isfolder(d) then makefolder(d) end end) end
@@ -7348,8 +7772,8 @@ do
 		if im then D.image(cv, im, 0, 0, W, H, { fill = true, dark = 0.1 }) else D.box(cv, 0, 0, W, H, 0x2A1238, 1, 0, BG) end
 		for y = 0, H - 1 do D.box(cv, 0, y, W, 1, BG, math.clamp((y / H) ^ 1.5 * 1.05 + 0.1, 0, 1)) end
 		D.box(cv, 0, 0, W, 4, DIFF[r.diff] or PURPLE)
-		D.text(cv, "KENAN", 36, 26, 3, INK)
-		D.text(cv, kicker, 36 + D.width("KENAN", 3) + 12, 31, 1, INK, nil, 0.7)
+		D.text(cv, "WRATH", 36, 26, 3, INK)
+		D.text(cv, kicker, 36 + D.width("WRATH", 3) + 12, 31, 1, INK, nil, 0.7)
 		D.text(cv, r.dungeon, 34, H - 106, 5, INK)
 		local x = chip(cv, 36, H - 44, upper(r.diff), DIFF[r.diff] or PURPLE)
 		if r.mod and r.mod ~= "None" then x = chip(cv, x, H - 44, upper(r.mod), 0x4660FF) end
@@ -7682,7 +8106,7 @@ do
 		local b = "kenan" .. string.gsub(HttpService:GenerateGUID(false), "%-", "")
 		-- no embed: the message is the picture and nothing else
 		local payload = { embeds = embed and { embed } or method == "PATCH" and {} or nil, attachments = { { id = 0, filename = "report.png" } }, allowed_mentions = { parse = {} } }
-		if method == "POST" then payload.username = "Kenan" end
+		if method == "POST" then payload.username = "Wrath" end
 		local body = table.concat({ "--", b, "\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n", HttpService:JSONEncode(payload), "\r\n--", b,
 			"\r\nContent-Disposition: form-data; name=\"files[0]\"; filename=\"report.png\"\r\nContent-Type: image/png\r\n\r\n", file, "\r\n--", b, "--\r\n" })
 		return call({ Url = url, Method = method, Headers = { ["Content-Type"] = "multipart/form-data; boundary=" .. b }, Body = body })
@@ -7693,7 +8117,7 @@ do
 		for _, p in ipairs(parts) do for _, k in ipairs(p.stuck) do lost += k.sec; n += 1 end end
 		return { title = ("%s · %s%s%s"):format(r.dungeon, r.diff, r.mod and r.mod ~= "None" and " · " .. r.mod or "", r.won and " · cleared in " .. clock(r.sec) or " · failed"),
 			description = n == 0 and "Kept moving the whole way." or ("Got stuck in %d place%s, %s in all."):format(n, n == 1 and "" or "s", clock(lost)), color = n == 0 and GREEN or GOLD,
-			image = { url = "attachment://report.png" }, footer = { text = "Kenan · path report" }, timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ", r.time) }
+			image = { url = "attachment://report.png" }, footer = { text = "Wrath · path report" }, timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ", r.time) }
 	end
 	local function union(a, b)
 		local have = {}
@@ -7702,7 +8126,7 @@ do
 		table.sort(a, function(p, q) return p.uid < q.uid end)
 		return a
 	end
-	-- One message per run. `apart`: someone in the party isn't on this PC, so another Kenan may be reporting it too. The
+	-- One message per run. `apart`: someone in the party isn't on this PC, so another Wrath may be reporting it too. The
 	-- webhook's own name is where they find each other: it carries the run and the message that's already there. The parts
 	-- travel inside the picture file itself.
 	local function deliver(kind, hook, parts, plan, apart, turnNo)
@@ -7724,7 +8148,7 @@ do
 		end
 		local function theirs()
 			local w = call({ Url = hook, Method = "GET" })
-			local rid, msg = string.match(w and tostring(w.name) or "", "Kenan (%w+) (%d+)$")
+			local rid, msg = string.match(w and tostring(w.name) or "", "Wrath (%w+) (%d+)$")
 			return rid == id and msg or nil
 		end
 		if apart then
@@ -7735,7 +8159,7 @@ do
 		local file, embed = make()
 		if apart then local msg = theirs() if msg then return merge(msg) end end          -- it may have come while this was drawn
 		local m, err = post("POST", hook .. "?wait=true", file, embed)
-		if m and apart and m.id then call({ Url = hook, Method = "PATCH", Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode({ name = "Kenan " .. id .. " " .. tostring(m.id) }) }) end
+		if m and apart and m.id then call({ Url = hook, Method = "PATCH", Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode({ name = "Wrath " .. id .. " " .. tostring(m.id) }) }) end
 		return m, err
 	end
 	E.deliver = deliver
@@ -7927,7 +8351,7 @@ end
 
 ------------------------------------------------------------------------------------------------ camera
 -- Field of view and hold-to-zoom. The game's cameras set camera.FieldOfView themselves (often every frame),
--- so Kenan listens for the FOV changing and puts its value on top straight away, and a render step animates
+-- so Wrath listens for the FOV changing and puts its value on top straight away, and a render step animates
 -- the zoom. With both off, the camera is left alone.
 do
 	GS.fovOn, GS.fov, GS.zoom, GS.zoomAmount, GS.zoomKey = false, 90, false, 3, "CapsLock"
@@ -8026,7 +8450,7 @@ do
 	end))
 	-- dungeons are private servers nobody can rejoin by id, so every way back goes through the lobby
 	GF.rejoin = function() TeleportService:Teleport(LOBBY, LocalPlayer) end
-	-- dropped from the server: rejoin. Moved or rejoined for any reason: load Kenan again on the other side.
+	-- dropped from the server: rejoin. Moved or rejoined for any reason: load Wrath again on the other side.
 	local queueTeleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
 	GF.canReload = queueTeleport ~= nil
 	-- Every dungeon and lobby is a new server. What runs there is handed over right away, so it doesn't matter how the move
@@ -8044,11 +8468,11 @@ pcall(function() off = game:GetService("HttpService"):JSONDecode(readfile("Garde
 if off then return end
 local COPY = "GardenOfEden/kenan/last.lua"
 for try = 1, 8 do
-	local ok, src = pcall(function() return game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/kenan/main.lua") end)
-	local fn = ok and type(src) == "string" and #src > 50000 and loadstring(src, "@GardenOfEden/kenan/main.lua")
+	local ok, src = pcall(function() return game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/wrath/main.lua") end)
+	local fn = ok and type(src) == "string" and #src > 50000 and loadstring(src, "@GardenOfEden/wrath/main.lua")
 	if fn then pcall(writefile, COPY, src) fn() return end
 	if try == 4 and isfile and isfile(COPY) then
-		fn = loadstring(readfile(COPY), "@GardenOfEden/kenan/main.lua")
+		fn = loadstring(readfile(COPY), "@GardenOfEden/wrath/main.lua")
 		if fn then fn() return end
 	end
 	task.wait(try * 2)
@@ -8495,7 +8919,7 @@ local function buildCombat(cols)
 	Num(v, 1, true, { "Walk Speed", 16, 20, GS.walkSpeed, "", 1 }, "walkSpeed")
 	Num(v, 2, false, { "Blink (studs, 0 = never)", 0, 8, GS.blink, "", 0 }, "blink")
 	StatusRow(v, 3, false, "Server", 1, GF.serverLine)
-	SubLabel(v, 4, "16 is the game's own speed. Faster may be undone by the server; Kenan notices and goes slower by itself. A blink is a very short teleport, only for an attack it can't outrun.")
+	SubLabel(v, 4, "16 is the game's own speed. Faster may be undone by the server; Wrath notices and goes slower by itself. A blink is a very short teleport, only for an attack it can't outrun.")
 
 	local d = Card(cols[2], "Dodging", 2)
 	Flag(d, 1, true, "Dodge Attacks", "Walks out of every marked area and out of the way of what flies, and into spots the game marks as safe", "dodge")
@@ -8517,7 +8941,7 @@ local function buildSkills(cols)
 	TextBlock(b, 1, 0.5, GF.skillLine(2))
 	local n = Card(cols[1], "Right Now", 3)
 	StatusRow(n, 1, true, "Last Choice", 0.2, function() return GF.nextText end)
-	SubLabel(n, 2, "Every time something is ready, Kenan works out what each skill would really do to who's there, also how much they can still take, and how long its slot is gone afterwards. So quick ones go at few or weak enemies, big ones at groups and bosses, and a boost right before a big one.")
+	SubLabel(n, 2, "Every time something is ready, Wrath works out what each skill would really do to who's there, also how much they can still take, and how long its slot is gone afterwards. So quick ones go at few or weak enemies, big ones at groups and bosses, and a boost right before a big one.")
 
 	local u = Card(cols[2], "Use", 1)
 	Flag(u, 1, true, "Q", "Your Q skill", "useQ")
@@ -8532,7 +8956,7 @@ local function buildSkills(cols)
 	ButtonRow(g, 4, { { "Pick Now", "check", false, E.pickSkills } })
 
 	local r = Card(cols[2], "Learned", 3)
-	SubLabel(r, 1, "Kenan knows the shape and rough reach of all the game's skills, and corrects the distance, and how often each one really hits, from your own casts. All your accounts on this PC learn together.")
+	SubLabel(r, 1, "Wrath knows the shape and rough reach of all the game's skills, and corrects the distance, and how often each one really hits, from your own casts. All your accounts on this PC learn together.")
 	ButtonRow(r, 2, { { "Forget It", "rotate-ccw", false, E.forgetReach } })
 end
 
@@ -8542,7 +8966,7 @@ local function buildParty(cols)
 	TextBlock(p, 1, 0.5, GF.partyText)
 
 	local t = Card(cols[1], "Working Together", 2)
-	Flag(t, 1, true, "Play as a Team", "Every Kenan in the group follows the same plan", "teamwork")
+	Flag(t, 1, true, "Play as a Team", "Every Wrath in the group follows the same plan", "teamwork")
 	Pick(t, 2, false, "Enemies", GF.SPLITS, "split", 170)
 	Flag(t, 3, false, "Stay Together", "Waits for the others before the next room, and lets the warrior in front go first", "regroup")
 	Flag(t, 4, false, "Heal Each Other", "Healers take turns, so two heals don't land at once", "partyHeal")
@@ -8564,7 +8988,7 @@ local function buildParty(cols)
 
 	local c = Card(cols[2], "How They Stay in Touch", 2)
 	StatusRow(c, 1, true, "Linked Clients", 1, GF.linkLine)
-	SubLabel(c, 2, "The game tells everyone which skills are cast, so each Kenan knows the others' heals and cooldowns on any PC. Clients on the same PC also share a small file.")
+	SubLabel(c, 2, "The game tells everyone which skills are cast, so each Wrath knows the others' heals and cooldowns on any PC. Clients on the same PC also share a small file.")
 end
 
 -- Gear: wearing, selling, upgrading, skill points
@@ -8625,7 +9049,7 @@ local function buildRewards(cols)
 	Flag(c, 1, true, "Auto Claim", "Today's free gift, in the lobby", "autoCalendar")
 	ButtonRow(c, 2, { { "Claim Today's", "check", false, E.claimToday } })
 	StatusRow(c, 3, false, "Last", 0.5, function() return GF.calendarText end)
-	SubLabel(c, 4, "Missed days cost candy, so Kenan never opens those.")
+	SubLabel(c, 4, "Missed days cost candy, so Wrath never opens those.")
 
 	local p = Card(cols[2], "What It Can Drop", 1)
 	TextBlock(p, 1, 2, function() return GF.dropsText end)
@@ -8634,7 +9058,7 @@ end
 
 -- Display: what's drawn in the world, light, field of view, zoom
 local function buildView(cols)
-	local s = Card(cols[1], "Kenan's Plan", 0)
+	local s = Card(cols[1], "Wrath's Plan", 0)
 	Flag(s, 1, true, "Show the Way", "A purple neon line along the path it's walking", "showPath")
 	Flag(s, 2, false, "Show Enemy Attacks", "The exact area of every attack: amber when it's announced, red when it hits", "showHits")
 
@@ -8670,11 +9094,11 @@ local function buildMisc(cols)
 	local af = Card(cols[1], "Away From Keyboard", 2)
 	Flag(af, 1, true, "Anti-AFK", "Stops the 20 minute idle kick", "antiAfk")
 	Flag(af, 2, false, "Auto Rejoin", "Goes back to the lobby when you're disconnected", "autoRejoin")
-	Flag(af, 3, false, "Reload Kenan", GF.canReload and "Comes back by itself in every dungeon and lobby, with your settings" or "Your executor can't run scripts after a teleport", "reload")
-	SubLabel(af, 4, "Every dungeon is a new server: without Reload Kenan the farm ends after one. It tries again when the download fails, and keeps a copy for when the site is down.")
+	Flag(af, 3, false, "Reload Wrath", GF.canReload and "Comes back by itself in every dungeon and lobby, with your settings" or "Your executor can't run scripts after a teleport", "reload")
+	SubLabel(af, 4, "Every dungeon is a new server: without Reload Wrath the farm ends after one. It tries again when the download fails, and keeps a copy for when the site is down.")
 
 	local se = Card(cols[2], "Session", 1)
-	ToggleRow(se, 1, true, "Hide Game HUD", "Hide the game's screens (Kenan stays)", GS.hideHud, function(v) GS.hideHud = v; GF.applyMisc() end)
+	ToggleRow(se, 1, true, "Hide Game HUD", "Hide the game's screens (Wrath stays)", GS.hideHud, function(v) GS.hideHud = v; GF.applyMisc() end)
 	ToggleRow(se, 2, false, "Frame Rate Cap", setfpscap and "Cap (or raise) your frame rate to the value below" or "Your executor has no setfpscap", GS.fpsCapOn, function(v) GS.fpsCapOn = v; GF.applyMisc() end)
 	SliderRow(se, 3, false, { "Frame Rate (FPS)", 30, 360, GS.fpsCap, "", 0 }, GS.fpsCap, function(v) GS.fpsCap = v; GF.applyMisc() end)
 	StatusRow(se, 4, false, "Ping", 0.5, function() return math.floor(LocalPlayer:GetNetworkPing() * 1000) .. " ms" end)
@@ -8704,7 +9128,7 @@ local function buildReports(cols)
 	SubLabel(p, 6, "Places it gets stuck in are remembered for all your accounts, and walked round from the third time on.")
 
 	local m = Card(cols[1], "One Message per Run", 2)
-	Flag(m, 1, true, "Merge With Other PCs", "When someone in your party plays on another PC: their Kenan adds its part to the same message", "mergePCs")
+	Flag(m, 1, true, "Merge With Other PCs", "When someone in your party plays on another PC: their Wrath adds its part to the same message", "mergePCs")
 	SubLabel(m, 2, "Accounts on this PC always share one report; the address only has to be on one of them. For other PCs, use the same webhook on all of them; the webhook's name in Discord changes by itself, that's how they find the message.")
 end
 
@@ -8712,7 +9136,7 @@ local TABS = {
 	{ id = "home", icon = "house", name = "Home" },
 	{ id = "farm", icon = "activity", name = "Farm", desc = "Open, clear and replay dungeons, and see what it earns you.", build = buildFarm },
 	{ id = "combat", icon = "shield", name = "Combat", desc = "Your class, how it moves, dodges and stays alive.", build = buildCombat },
-	{ id = "skills", icon = "gauge", name = "Skills", desc = "What your skills do, and how Kenan uses them.", build = buildSkills },
+	{ id = "skills", icon = "gauge", name = "Skills", desc = "What your skills do, and how Wrath uses them.", build = buildSkills },
 	{ id = "party", icon = "user", name = "Party", desc = "Who's in the group, who does what, and opening dungeons together.", build = buildParty },
 	{ id = "gear", icon = "sliders-horizontal", name = "Gear", desc = "Best gear, skill points, selling and upgrading.", build = buildGear },
 	{ id = "rewards", icon = "check", name = "Rewards", desc = "Daily reward, Christmas calendar and drop chances.", build = buildRewards },
@@ -8921,19 +9345,9 @@ do
 	end
 	local now = block(2, "Now playing", 2)
 	now[1].Text = tostring(GAME_TITLE)
-	-- three little bars, up and down
-	local eq = {}
-	for i = 1, 3 do eq[i] = new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(1, 2 + i * 4, 0.5, 4), Size = UDim2.fromOffset(2, 9), BackgroundColor3 = C.ink, Parent = now[0] }) end
 	local more = {}
 	if GF.moneyLine then more[1] = { block(3, "Gold", 1)[1], GF.moneyLine } end
 	if GF.lifeLine then more[2] = { block(4, "Level", 1)[1], GF.lifeLine } end
-	root:add(RunService.RenderStepped:Connect(function()
-		if pages.mode ~= "home" or not holder.Visible then return end
-		for i, b in ipairs(eq) do
-			local t = (os.clock() + (i == 2 and 0.4 or i == 3 and 0.7 or 0)) % 1
-			b.Size = UDim2.fromOffset(2, 9 * (0.3 + 0.7 * curve.inout(t < 0.5 and t * 2 or 2 - t * 2)))
-		end
-	end))
 	-- the same line, small, in the title bar of the pages
 	local small = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -140, 0, 37), Size = UDim2.fromOffset(520, 20), BackgroundTransparency = 1, Visible = false, ZIndex = 11, Parent = bar })
 	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right, VerticalAlignment = Enum.VerticalAlignment.Center,
@@ -8943,7 +9357,7 @@ do
 	local line = text({ Text = "", TextSize = 13, FontFace = F(SEMI), TextColor3 = C.g2, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 20), LayoutOrder = 2, ZIndex = 11, Parent = small })
 	local function short(s, n) return utf8.len(s) and utf8.len(s) > n and string.sub(s, 1, utf8.offset(s, n - 1) - 1) .. "…" or s end
 	onClock(1, function()
-		local doing = GF.doingLine and tostring(GF.doingLine() or "-") or "Kenan is running"
+		local doing = GF.doingLine and tostring(GF.doingLine() or "-") or "Wrath is running"
 		local d = short(doing, 52)
 		if now[2].Text ~= d then now[2].Text = d end
 		for _, m in pairs(more) do local v = short(tostring(m[2]() or "-"), 44) if m[1].Text ~= v then m[1].Text = v end end

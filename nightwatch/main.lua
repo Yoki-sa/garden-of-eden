@@ -1,10 +1,10 @@
--- Garden of Eden / Eve (Deadline)
+-- Garden of Eden / Nightwatch (Deadline)
 -- loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))()
 
 local REPO  = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/"
 local CACHE = "GardenOfEden"      -- executor workspace folder; mirrors the repo's paths
 
--- Eve's own log. Nothing goes to the console: game scripts can read console output (LogService), so every
+-- Nightwatch's own log. Nothing goes to the console: game scripts can read console output (LogService), so every
 -- message goes to GardenOfEden/eve/session.log in the executor workspace instead, with UTC times that line
 -- up with Roblox's own log files (%LOCALAPPDATA%/Roblox/logs) when tracking down a kick.
 local LOG_FILE = CACHE .. "/eve/session.log"
@@ -20,13 +20,13 @@ local function elog(...)
 		if appendfile and isfile and isfile(LOG_FILE) then appendfile(LOG_FILE, line) else writefile(LOG_FILE, line) end
 	end)
 end
-elog("---- Eve started, place " .. tostring(game.PlaceId) .. ", server " .. tostring(game.JobId))
+elog("---- Nightwatch started, place " .. tostring(game.PlaceId) .. ", server " .. tostring(game.JobId))
 
 -- every image this project uses: IMG key -> path in the repo
 local ASSETS = {
 	glow = "shared/assets/glow.png",
-	painting = "eve/assets/painting.jpg",
-	painting_dim = "eve/assets/painting-dim.jpg",
+	painting = "nightwatch/assets/painting.jpg",
+	painting_dim = "nightwatch/assets/painting-dim.jpg",
 	vignette = "shared/assets/ui/vignette.png",
 	vignette_dim = "shared/assets/ui/vignette-dim.png",
 	grain = "shared/assets/ui/grain.png",
@@ -95,7 +95,7 @@ local IMG, F, SCRIPT, HEAD, TABFONT = {}, nil, nil, nil, nil
 do
 local FONTS = CACHE .. "/shared/fonts"
 local function need(fn, name)
-	if type(fn) ~= "function" then error("[Eve] your executor is missing " .. name, 0) end
+	if type(fn) ~= "function" then error("[Nightwatch] your executor is missing " .. name, 0) end
 	return fn
 end
 need(getcustomasset, "getcustomasset"); need(writefile, "writefile")
@@ -305,7 +305,7 @@ local W, H, BAR = 1440, 810, 72
 local root = Maid()
 root:add(RunService.RenderStepped:Connect(curve.frame))
 
--- low footprint: nothing Eve makes is placed where the game's own scripts can look.
+-- low footprint: nothing Nightwatch makes is placed where the game's own scripts can look.
 --  * every GUI, highlight, tag, ring and marker goes in CoreGui, which game scripts aren't allowed to read.
 --  * containers get random names, so there's no fixed name to search for.
 --  * a re-run finds the previous copy through the executor's own globals (getgenv), never game globals,
@@ -325,11 +325,11 @@ local function hidden(class, props)
 	return o
 end
 local GENV = (getgenv and getgenv()) or {}
-if type(GENV.__eve_unload) == "function" then pcall(GENV.__eve_unload) end
+for _, n in ipairs({ "__nightwatch_unload", "__eve_unload" }) do if type(GENV[n]) == "function" then pcall(GENV[n]) end end
 do
 	local function unload() root:clean() end
-	GENV.__eve_unload = unload
-	root:add(function() if GENV.__eve_unload == unload then GENV.__eve_unload = nil end end)
+	GENV.__nightwatch_unload = unload
+	root:add(function() if GENV.__nightwatch_unload == unload then GENV.__nightwatch_unload = nil end end)
 end
 local gui = new("ScreenGui", { ResetOnSpawn = false, IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999 })
 gui.Name = randomName()
@@ -368,7 +368,7 @@ end
 do
 	local stage = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.night, ZIndex = 1, Parent = win })
 	corner(stage, 14)
-	local AR = 2.2831
+	local AR = 1.9819
 	local aw = math.min(1498, 708 * AR)
 	local ah = aw / AR
 	local function picture(img, z)
@@ -414,7 +414,7 @@ end
 local bar = new("Frame", { Size = UDim2.new(1, 0, 0, BAR), BackgroundTransparency = 1, Active = true, ZIndex = 10, Parent = win })
 local overlay = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 50, Parent = win })
 do
-	local brand = new("TextButton", { Text = "Eve.", FontFace = SCRIPT, TextSize = 40, BackgroundTransparency = 1, Position = UDim2.fromOffset(32, 17),
+	local brand = new("TextButton", { Text = "Nightwatch.", FontFace = SCRIPT, TextSize = 40, BackgroundTransparency = 1, Position = UDim2.fromOffset(32, 17),
 		Size = UDim2.fromOffset(200, 40), ZIndex = 11, Parent = bar })
 	brand.MouseButton1Click:Connect(function() if view.go then view.go("home") end end)
 	local function round(name, n)
@@ -1005,7 +1005,7 @@ CFG = {
 	},
 }
 
-local hlContainer = hidden("Folder")       -- its parent says whether Eve is still running
+local hlContainer = hidden("Folder")       -- its parent says whether Nightwatch is still running
 root:add(hlContainer)
 local vizFolder = hidden("Folder")         -- sound rings: adornments drawn in the world from the hidden container
 root:add(vizFolder)
@@ -2526,7 +2526,7 @@ end
 --   mouse_delta = GetMouseDelta() * get_sensitivity() * 0.0075      (radians)
 --   rot_x -= mouse_delta.X  (yaw: moving right turns right),  rot_y -= mouse_delta.Y  (moving up looks up)
 -- get_sensitivity() is your look / aim / scope sensitivity setting, scaled by zoom, in the air (x0.7) and
--- while inspecting (x0.1). Eve reads that value from your controller (read only), works out the angle to
+-- while inspecting (x0.1). Nightwatch reads that value from your controller (read only), works out the angle to
 -- the target and sends exactly the mouse movement that turns that far, times Strength. A turn it already
 -- sent but the camera hasn't applied yet is remembered, so a frame of delay never makes it double up.
 local fpCtl, fpSearchAt = nil, -10
@@ -2776,7 +2776,7 @@ GF.resetStats = function() GF.stats.hits, GF.stats.heads, GF.stats.kills = 0, 0,
 -- zoom ------------------------------------------------------------------------------------------------------
 -- Hold the zoom key to narrow the camera's field of view. In a match the game's first-person controller
 -- sets camera.FieldOfView every frame from its own RenderStepped connection (FirstPersonController
--- .render_stepped -> get_fov), after anything bound with BindToRenderStep. So Eve listens for the FOV
+-- .render_stepped -> get_fov), after anything bound with BindToRenderStep. So Nightwatch listens for the FOV
 -- changing: whenever the game writes its value, the zoom is applied on top of it straight away, before the
 -- frame is drawn. A render step only animates the zoom in and out (and applies it where nothing else sets
 -- the FOV, e.g. the menu). Nothing is changed once the key is let go.
@@ -2898,7 +2898,7 @@ GF.setArrows = function(on) GS.arrows = on end
 -- Every optic draws its reticle as an image inside the sight model: glass.display.reticle_frame.reticle
 -- (an ImageLabel, sometimes with ImageLabels inside it). On your own viewmodel (workspace.ignore, named
 -- viewmodel_<id>_<gun> by the game's BaseItem; only your own exists on your side),
--- Eve swaps that image and/or its colour; only your screen changes. The presets are every reticle the
+-- Nightwatch swaps that image and/or its colour; only your screen changes. The presets are every reticle the
 -- game's optics offer (from their attributes modules); "Custom" takes any image id.
 GS.reticleOn, GS.reticlePreset, GS.reticleCustom, GS.reticleColor = false, "Original", "", "Original"
 GF.RETICLES = { { "Original", "" } }
@@ -3019,14 +3019,14 @@ task.spawn(function()
 	end
 end)
 
--- when Roblox shows a disconnect/kick, write what Eve had on at that moment to the session log
+-- when Roblox shows a disconnect/kick, write what Nightwatch had on at that moment to the session log
 do
 	local GuiService = ref(game:GetService("GuiService"))
 	local c = GuiService.ErrorMessageChanged:Connect(function(msg)
 		local on = {}
 		for k, v in pairs(GS) do if v == true then on[#on + 1] = k end end
 		table.sort(on)
-		elog("ROBLOX ERROR:", msg, "| Eve features on:", table.concat(on, ", "), "| ping", GF.ping and math.floor(GF.ping() * 1000) .. "ms" or "?")
+		elog("ROBLOX ERROR:", msg, "| Nightwatch features on:", table.concat(on, ", "), "| ping", GF.ping and math.floor(GF.ping() * 1000) .. "ms" or "?")
 	end)
 	root:add(c)
 end
@@ -3058,7 +3058,7 @@ GF.serverHop = function()
 	TeleportService:TeleportToPlaceInstance(game.PlaceId, options[math.random(#options)], LocalPlayer)
 end
 
--- config: Eve's settings in the executor workspace, loaded on start --------------------------------------
+-- config: Nightwatch's settings in the executor workspace, loaded on start --------------------------------------
 local CONFIG_FILE = CACHE .. "/eve/config.json"
 local SETTERS = {
 	recoil = GF.setRecoil, spread = GF.setSpread, noSuppression = GF.setNoSuppression, infStamina = GF.setInfStamina,
@@ -3551,7 +3551,7 @@ local function buildMisc(cols)
 	local cf = Card(cols[2], "Settings", 2)
 	ButtonRow(cf, 1, { { "Save", "save", true, GF.saveConfig }, { "Load", "undo-2", false, function() GF.loadConfig(false) end } })
 	ToggleRow(cf, 2, false, "Auto-save", "Save every change automatically", GS.autoSave, function(v) GS.autoSave = v end)
-	SubLabel(cf, 3, "Saved settings load automatically every time Eve starts.")
+	SubLabel(cf, 3, "Saved settings load automatically every time Nightwatch starts.")
 
 	local tl = Card(cols[2], "Troubleshooting", 3)
 	ButtonRow(tl, 1, { { "Rescan Players", "scan", false, E.rescan } })
@@ -3773,19 +3773,9 @@ do
 	end
 	local now = block(2, "Now playing", 2)
 	now[1].Text = tostring(GAME_TITLE)
-	-- three little bars, up and down
-	local eq = {}
-	for i = 1, 3 do eq[i] = new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(1, 2 + i * 4, 0.5, 4), Size = UDim2.fromOffset(2, 9), BackgroundColor3 = C.ink, Parent = now[0] }) end
 	local more = {}
 	if GF.moneyLine then more[1] = { block(3, "Money", 1)[1], GF.moneyLine } end
 	if GF.lifeLine then more[2] = { block(4, "Level", 1)[1], GF.lifeLine } end
-	root:add(RunService.RenderStepped:Connect(function()
-		if pages.mode ~= "home" or not holder.Visible then return end
-		for i, b in ipairs(eq) do
-			local t = (os.clock() + (i == 2 and 0.4 or i == 3 and 0.7 or 0)) % 1
-			b.Size = UDim2.fromOffset(2, 9 * (0.3 + 0.7 * curve.inout(t < 0.5 and t * 2 or 2 - t * 2)))
-		end
-	end))
 	-- the same line, small, in the title bar of the pages
 	local small = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -140, 0, 37), Size = UDim2.fromOffset(520, 20), BackgroundTransparency = 1, Visible = false, ZIndex = 11, Parent = bar })
 	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right, VerticalAlignment = Enum.VerticalAlignment.Center,
@@ -3795,7 +3785,7 @@ do
 	local line = text({ Text = "", TextSize = 13, FontFace = F(SEMI), TextColor3 = C.g2, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 20), LayoutOrder = 2, ZIndex = 11, Parent = small })
 	local function short(s, n) return utf8.len(s) and utf8.len(s) > n and string.sub(s, 1, utf8.offset(s, n - 1) - 1) .. "…" or s end
 	onClock(1, function()
-		local doing = GF.doingLine and tostring(GF.doingLine() or "-") or "Eve is running"
+		local doing = GF.doingLine and tostring(GF.doingLine() or "-") or "Nightwatch is running"
 		local d = short(doing, 52)
 		if now[2].Text ~= d then now[2].Text = d end
 		for _, m in pairs(more) do local v = short(tostring(m[2]() or "-"), 44) if m[1].Text ~= v then m[1].Text = v end end

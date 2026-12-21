@@ -197,19 +197,9 @@ do
 	end
 	local now = block(2, "Now playing", 2)
 	now[1].Text = tostring(GAME_TITLE)
-	-- three little bars, up and down
-	local eq = {}
-	for i = 1, 3 do eq[i] = new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(1, 2 + i * 4, 0.5, 4), Size = UDim2.fromOffset(2, 9), BackgroundColor3 = C.ink, Parent = now[0] }) end
 	local more = {}
 	if GF.moneyLine then more[1] = { block(3, "@MONEY@", 1)[1], GF.moneyLine } end
 	if GF.lifeLine then more[2] = { block(4, "@LIFE@", 1)[1], GF.lifeLine } end
-	root:add(RunService.RenderStepped:Connect(function()
-		if pages.mode ~= "home" or not holder.Visible then return end
-		for i, b in ipairs(eq) do
-			local t = (os.clock() + (i == 2 and 0.4 or i == 3 and 0.7 or 0)) % 1
-			b.Size = UDim2.fromOffset(2, 9 * (0.3 + 0.7 * curve.inout(t < 0.5 and t * 2 or 2 - t * 2)))
-		end
-	end))
 	-- the same line, small, in the title bar of the pages
 	local small = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -140, 0, 37), Size = UDim2.fromOffset(520, 20), BackgroundTransparency = 1, Visible = false, ZIndex = 11, Parent = bar })
 	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right, VerticalAlignment = Enum.VerticalAlignment.Center,

@@ -5,14 +5,13 @@ HERE = os.path.dirname(os.path.abspath(__file__)); R = os.path.dirname(os.path.d
 rd = lambda n: open(os.path.join(HERE, n), encoding="utf8").read().replace("\r\n", "\n")
 TOP, PANEL, TAIL, OWN = rd("top.lua"), rd("panel.lua"), rd("tail.lua"), rd("own.lua")
 # the painting's shape, what the game is called until Roblox says, and the names of the two figures on the home page
+# what they were called before: a copy still running under the old name is shut down like one under the new name
+OLD = { "nightwatch": "eve", "babel": "enos", "wrath": "kenan" }
 P = {
     "adam": (2.2026, "Legends Of Speed", "Money", "Level", "true"),
-    "eve": (2.2831, "Deadline", "Money", "Level", "true"),
-    "abel": (2.0342, "Driving", "Money", "Level", "true"),
-    "cain": (1.7944, "NATO vs PACT", "Money", "Level", "true"),
-    "seth": (1.9785, "Ghost Driver", "Money", "Level", "true"),
-    "enos": (2.1158, "Ore Tycoon", "Money", "Progress", 'doing ~= "off" and doing ~= "starting in a moment"'),
-    "kenan": (2.1158, "Dungeon Quest", "Gold", "Level", 'doing ~= "off" and doing ~= "in the lobby"'),
+    "nightwatch": (1.9819, "Deadline", "Money", "Level", "true"),
+    "babel": (1.8991, "Ore Tycoon", "Money", "Progress", 'doing ~= "off" and doing ~= "starting in a moment"'),
+    "wrath": (1.8898, "Dungeon Quest", "Gold", "Level", 'doing ~= "off" and doing ~= "in the lobby"'),
 }
 def own(name):
     m = re.search(r"^--\[\[ %s \]\]\n(.*?)^--\[\[ end \]\]$" % re.escape(name), OWN, re.S | re.M)
@@ -65,7 +64,7 @@ def port(name):
     ar, title, money, life, busy = P[name]
     path = os.path.join(R, name, "main.lua")
     s = open(path, encoding="utf8", newline="").read().replace("\r\n", "\n")
-    fill = lambda t: (t.replace("@NAME@", name.capitalize()).replace("@name@", name).replace("@AR@", str(ar))
+    fill = lambda t: (t.replace("@NAME@", name.capitalize()).replace("@name@", name).replace("@old@", OLD.get(name, name)).replace("@AR@", str(ar))
                       .replace("@MONEY@", money).replace("@LIFE@", life).replace("@BUSY@", busy))
     # pictures
     s, n = re.subn(r"^local ASSETS = \{\n.*?^\}\n", lambda m: '''local ASSETS = {

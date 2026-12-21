@@ -1,11 +1,11 @@
 --!optimize 2
--- Garden of Eden / Enos (ore tycoon, PlaceId 126642046443487)
+-- Garden of Eden / Babel (ore tycoon, PlaceId 126642046443487)
 -- loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/loader.lua"))()
 
 local REPO  = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/"
 local CACHE = "GardenOfEden"      -- executor workspace folder; mirrors the repo's paths
 
--- Enos's own log. Nothing goes to the console: game scripts can read console output (LogService), so every
+-- Babel's own log. Nothing goes to the console: game scripts can read console output (LogService), so every
 -- message goes to GardenOfEden/enos/session.log in the executor workspace instead, with UTC times that line
 -- up with Roblox's own log files (%LOCALAPPDATA%/Roblox/logs) when tracking down a kick.
 local LOG_FILE = CACHE .. "/enos/session.log"
@@ -21,13 +21,13 @@ local function elog(...)
 		if appendfile and isfile and isfile(LOG_FILE) then appendfile(LOG_FILE, line) else writefile(LOG_FILE, line) end
 	end)
 end
-elog("---- Enos started, place " .. tostring(game.PlaceId) .. ", server " .. tostring(game.JobId))
+elog("---- Babel started, place " .. tostring(game.PlaceId) .. ", server " .. tostring(game.JobId))
 
 -- every image this project uses: IMG key -> path in the repo
 local ASSETS = {
 	glow = "shared/assets/glow.png",
-	painting = "enos/assets/painting.jpg",
-	painting_dim = "enos/assets/painting-dim.jpg",
+	painting = "babel/assets/painting.jpg",
+	painting_dim = "babel/assets/painting-dim.jpg",
 	vignette = "shared/assets/ui/vignette.png",
 	vignette_dim = "shared/assets/ui/vignette-dim.png",
 	grain = "shared/assets/ui/grain.png",
@@ -100,7 +100,7 @@ local IMG, F, SCRIPT, HEAD, TABFONT = {}, nil, nil, nil, nil
 do
 local FONTS = CACHE .. "/shared/fonts"
 local function need(fn, name)
-	if type(fn) ~= "function" then error("[Enos] your executor is missing " .. name, 0) end
+	if type(fn) ~= "function" then error("[Babel] your executor is missing " .. name, 0) end
 	return fn
 end
 need(getcustomasset, "getcustomasset"); need(writefile, "writefile")
@@ -310,7 +310,7 @@ local W, H, BAR = 1440, 810, 72
 local root = Maid()
 root:add(RunService.RenderStepped:Connect(curve.frame))
 
--- low footprint: nothing Enos makes is placed where the game's own scripts can look.
+-- low footprint: nothing Babel makes is placed where the game's own scripts can look.
 --  * every GUI, highlight, tag, ring and marker goes in CoreGui, which game scripts aren't allowed to read.
 --  * containers get random names, so there's no fixed name to search for.
 --  * a re-run finds the previous copy through the executor's own globals (getgenv), never game globals,
@@ -330,11 +330,11 @@ local function hidden(class, props)
 	return o
 end
 local GENV = (getgenv and getgenv()) or {}
-if type(GENV.__enos_unload) == "function" then pcall(GENV.__enos_unload) end
+for _, n in ipairs({ "__babel_unload", "__enos_unload" }) do if type(GENV[n]) == "function" then pcall(GENV[n]) end end
 do
 	local function unload() root:clean() end
-	GENV.__enos_unload = unload
-	root:add(function() if GENV.__enos_unload == unload then GENV.__enos_unload = nil end end)
+	GENV.__babel_unload = unload
+	root:add(function() if GENV.__babel_unload == unload then GENV.__babel_unload = nil end end)
 end
 local gui = new("ScreenGui", { ResetOnSpawn = false, IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999 })
 gui.Name = randomName()
@@ -373,7 +373,7 @@ end
 do
 	local stage = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.night, ZIndex = 1, Parent = win })
 	corner(stage, 14)
-	local AR = 2.1158
+	local AR = 1.8991
 	local aw = math.min(1498, 708 * AR)
 	local ah = aw / AR
 	local function picture(img, z)
@@ -419,7 +419,7 @@ end
 local bar = new("Frame", { Size = UDim2.new(1, 0, 0, BAR), BackgroundTransparency = 1, Active = true, ZIndex = 10, Parent = win })
 local overlay = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 50, Parent = win })
 do
-	local brand = new("TextButton", { Text = "Enos.", FontFace = SCRIPT, TextSize = 40, BackgroundTransparency = 1, Position = UDim2.fromOffset(32, 17),
+	local brand = new("TextButton", { Text = "Babel.", FontFace = SCRIPT, TextSize = 40, BackgroundTransparency = 1, Position = UDim2.fromOffset(32, 17),
 		Size = UDim2.fromOffset(200, 40), ZIndex = 11, Parent = bar })
 	brand.MouseButton1Click:Connect(function() if view.go then view.go("home") end end)
 	local function round(name, n)
@@ -916,11 +916,11 @@ local function Button(parent, def, order, size)
 end
 
 ------------------------------------------------------------------------------------------------ engine
--- Enos: an ore-factory tycoon (droppers, upgraders, furnaces; Reincarnate / Ascend), built from a dump of it
+-- Babel: an ore-factory tycoon (droppers, upgraders, furnaces; Reincarnate / Ascend), built from a dump of it
 -- (tools/dumper.lua). What the game does that matters here:
 --  * Everything the client asks the server goes by name ("Reincarnate", "LoadBlueprint"...) through one module,
 --    ReplicatedStorage.Libraries.Communicator, and carries the next number of a sequence the server checks. That
---    module breaks the sequence when an executor's thread calls it, so Enos never does: E.Net sends the same
+--    module breaks the sequence when an executor's thread calls it, so Babel never does: E.Net sends the same
 --    packets itself (see "requests").
 --  * Your data (money, life, ascension, boxes...) is the client Data library's copy (ReplicatedFirst...Data);
 --    prices come from the game's own Progression library. Money is a WingPoint: { Mantissa, Exponent }.
@@ -985,7 +985,7 @@ do
 	E.BaseSave = gameModule(function() return ReplicatedStorage.Libraries.BaseSave end)
 	E.Currencies = gameModule(function() return ReplicatedStorage.Libraries.Currencies end)
 	-- The game's own description of an item effect (what its item menu shows), from InspectLibrary.Tags. Effects the game adds
-	-- after this Enos was written are read from these, so new items can be used without a new Enos.
+	-- after this Babel was written are read from these, so new items can be used without a new Babel.
 	local Tags
 	E.effectLibrary = function()
 		if Tags == nil then Tags = gameModule(function() return RF.Client.Libraries.InspectLibrary.Tags end) or false end
@@ -1100,7 +1100,7 @@ do
 	-- the module again with the game's own require and looks at the calling function's source. From an executor thread
 	-- that check fails, and when it fails it skips a number of the request sequence the client shares with the server
 	-- and silently kills the call. From then on every request carries a wrong number, the game's own buttons
-	-- (Appraise...) included, and the server ignores them or moves you to another server. So Enos never calls the
+	-- (Appraise...) included, and the server ignores them or moves you to another server. So Babel never calls the
 	-- Communicator's functions. E.Net reads the pieces they use (the two request counters and the two remotes, as
 	-- captured values of its functions; nothing is called or changed) and sends the same packet they would: the
 	-- channel's SHA-256 id and the counter's next number, then the arguments.
@@ -2269,7 +2269,7 @@ do
 		local f = Workspace:FindFirstChild("GiftStorm")
 		return f and f:GetChildren() or {}
 	end
-	-- Storm gifts. The server announces each one ("Drop", id, where it lands). Enos first asks for it by id from where
+	-- Storm gifts. The server announces each one ("Drop", id, where it lands). Babel first asks for it by id from where
 	-- you are, once it has landed; if the server wants you closer, it visits the gifts instead (the game opens one by
 	-- itself within 7 studs), all in one trip, then puts you back.
 	local remote, firstSeen, visited = nil, setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
@@ -2391,7 +2391,7 @@ end
 --   the server sends WinterFishing "Bite"; WinterFish("Hook") within 3 s -> { Id, Seed, Start };
 --   IceFishing.Schedule(tier fight, Seed) gives every note's time after Start; WinterFishing:Send("Press", t) for
 --   each note (t = server time since Start); the server answers "Graded" per note and "Result" at the end.
--- Enos plays it: it presses each note at its real moment, never early and never with a made-up time.
+-- Babel plays it: it presses each note at its real moment, never early and never with a made-up time.
 -- The game's tackle shop asks WinterFish("Sell", "All"), ("Upgrade", id) and ("Rod", n) the same way.
 do
 	local CollectionService = ref(game:GetService("CollectionService"))
@@ -2401,9 +2401,9 @@ do
 	pcall(function() IceFishing = require(ReplicatedStorage.Libraries.IceFishing) end)
 	E.IceFishing = IceFishing
 
-	-- What the server says during a catch comes on the WinterFishing channel. Enos's handler joins the game's own
+	-- What the server says during a catch comes on the WinterFishing channel. Babel's handler joins the game's own
 	-- handlers for it (nothing of the game's is replaced). The channel exists once the game's fishing script has
-	-- started, in the fishing area, and the game re-making it drops Enos's handler, so it's re-added before every cast.
+	-- started, in the fishing area, and the game re-making it drops Babel's handler, so it's re-added before every cast.
 	local heard = { bite = false, result = nil, graded = 0 }
 	local function onFish(kind, a, b)
 		if kind == "Bite" then heard.bite = true
@@ -2449,7 +2449,7 @@ do
 		return nil
 	end
 	local function ask(kind, arg) return E.request("WinterFish", kind, arg) end
-	-- Auto Fish steps aside: while Santa's sack is full (so the appraisal, yours or Enos's, isn't made in the middle
+	-- Auto Fish steps aside: while Santa's sack is full (so the appraisal, yours or Babel's, isn't made in the middle
 	-- of a fishing session), and while you're walking around (it only takes you to the hole after 15 s standing still)
 	local lastMoved = -100
 	root:add(RunService.Heartbeat:Connect(function()
@@ -2987,7 +2987,7 @@ end
 --     squares, sells it and repeats, one answer at a time, and stops at the last step.
 --   * Gift items (SpecialTags.Gift) only open while placed: OpenPlacedGift(placed id). Each copy you own opens once.
 --   * Button items multiply ores by a charge that builds up while you stand on them and drains when you don't. The
---     client keeps that charge and tells the server (UpdateItemState), so Enos can keep every button charged,
+--     client keeps that charge and tells the server (UpdateItemState), so Babel can keep every button charged,
 --     at the same speed as standing on it.
 do
 	GS.placer, GS.placeBatch, GS.openGifts, GS.holdButtons = false, 20, false, false
@@ -3239,7 +3239,7 @@ end
 ------------------------------------------------------------------------------------------------ Christmas minigames
 -- The workshop's minigames (Snowball, Shuffle, Sorting) report a log of play when they end: picks, sorts, hits,
 -- each with its time. The server replays that log against the round's seed (Libraries.Minigames schedules) and
--- refuses runs it can't verify, so a made-up log doesn't work. Instead Enos plays: it finds the running game's own
+-- refuses runs it can't verify, so a made-up log doesn't work. Instead Babel plays: it finds the running game's own
 -- object in memory and calls the same functions its controls call, at times a person could. The log the game
 -- sends is then a real one.
 --   Shuffle   Pick(place) once the pick window opens: the gift ends at Schedule[Round].Ends
@@ -3369,8 +3369,8 @@ do
 		if not ok and not failed then failed = true; elog("minigame error: " .. tostring(err)); notify("Minigames", tostring(err)) end
 	end))
 	-- Starting a run. The game's own start code has to run on one of the game's threads (its module loading and request
-	-- check both refuse an executor's), so Enos presses the game's MinigamePreview event, which the game handles
-	-- itself. That event only asks for practice runs, so while Enos is the one starting, the start request
+	-- check both refuse an executor's), so Babel presses the game's MinigamePreview event, which the game handles
+	-- itself. That event only asks for practice runs, so while Babel is the one starting, the start request
 	-- (StartMinigame) is sent with "Ticketed" in its place. Runs you start yourself are left alone.
 	local ticketed, patched, why = false, false, nil
 	local function upsOf(f)
@@ -3421,7 +3421,7 @@ do
 			return
 		end
 		if reason ~= why then why = reason; elog("minigame start: " .. tostring(reason)) end
-		GF.miniText = "start the minigame yourself, Enos plays it (" .. tostring(reason) .. ")"
+		GF.miniText = "start the minigame yourself, Babel plays it (" .. tostring(reason) .. ")"
 	end
 	-- the results card waits for Play again or Leave: press Play again while that's switched on
 	local function pressAgain()
@@ -3468,7 +3468,7 @@ end
 --     makes it Perfect, which scores the most.
 --   * The Cheer shop sells Winter.Shop gifts (WinterBuyGift(index)).
 --   * The North Star (item 660, once): stand on the Ice Star, look at the North Star from first person within 9
---     degrees for 5 s, and the game's own NorthStar script claims it. Enos only sets up the standing and looking.
+--     degrees for 5 s, and the game's own NorthStar script claims it. Babel only sets up the standing and looking.
 --   * Wishes (24 for each Wishing Star found) are all spent in one WinterMakeWishes({ {Kind, Key, Count} }).
 do
 	GS.autoAppraise, GS.appraisePerfect, GS.appraiseWait = false, true, 10
@@ -3892,7 +3892,7 @@ E.effects = function(X)
 		"Tailwind", "Time Reaction", "Density Change", "Density Reaction", "Compression", "Random Base Upgrade", "Collection Reaction", "Transparency", "Rekindled",
 		"Life Link", "Marked for Death", "Clear Applications", "Soul Toll", "Anvils", "Unique Fish Scaling", "Vehicle", "Weaken", "Windless Boost", "Wish Scaling" }) do KNOWN[k] = true end
 
-	-- An effect this Enos has no rule for (the game added it later): the game's own description of it (InspectLibrary.Tags,
+	-- An effect this Babel has no rule for (the game added it later): the game's own description of it (InspectLibrary.Tags,
 	-- through X.describe) is read as the nearest rule there is. "x5 value" is Multiply; chances of x or / are their average;
 	-- "gains x8 over 7s, then destroyed" is Overload; "a 5% chance ... destroyed" is Destroy Chance; anything that destroys
 	-- ores some other way, or sells them for nothing, is left out; the rest doesn't change an ore's value and is ignored.
@@ -3937,10 +3937,10 @@ E.effects = function(X)
 				if lose then m *= math.max(1 - lose / 100, 0.01) end
 				return "Overload", { m, secs }
 			end
-			return nil, "destroys ores in a way Enos can't plan for"
+			return nil, "destroys ores in a way Babel can't plan for"
 		end
 		if chances > 0 then return "Multiply", { math.max(avg + math.max(1 - total, 0), 1e-9) } end
-		if scales then return "nothing" end                     -- grows with something Enos can't see: counted as nothing, never as a loss
+		if scales then return "nothing" end                     -- grows with something Babel can't see: counted as nothing, never as a loss
 		if #times == 1 and #over == 0 and times[1] and times[1] > 0 then return "Multiply", { times[1] } end
 		if #over == 1 and #times == 0 and over[1] and over[1] > 0 then return "Multiply", { 1 / over[1] } end
 		if lose and #times == 0 then return "Multiply", { math.max(1 - lose / 100, 0.01) } end
@@ -3954,7 +3954,7 @@ E.effects = function(X)
 		if lose then return "Multiply", { math.max(1 - lose / 100, 0.01) } end
 		return "nothing"
 	end
-	-- the effect as Enos will treat it: its own name if known, the nearest rule, false for "changes nothing", or a name that's
+	-- the effect as Babel will treat it: its own name if known, the nearest rule, false for "changes nothing", or a name that's
 	-- left out with the reason (in NEVER). Inside chances and multiple effects, one that can't be planned for counts as a death.
 	local settle
 	local function inner(name, a)
@@ -3988,7 +3988,7 @@ E.effects = function(X)
 		local ok, txt = pcall(function() if not X.describe then error("no descriptions", 0) end return X.describe(name, a) end)
 		if not ok then
 			local left = "?" .. name
-			NEVER[left] = "has an effect Enos doesn't know: " .. name
+			NEVER[left] = "has an effect Babel doesn't know: " .. name
 			return left, a
 		end
 		txt = type(txt) == "string" and txt or nil
@@ -3997,7 +3997,7 @@ E.effects = function(X)
 		if as == "nothing" then return false end
 		if as then return as, args end
 		local left = "?" .. name
-		NEVER[left] = (args or "has an effect Enos doesn't know") .. ": " .. name
+		NEVER[left] = (args or "has an effect Babel doesn't know") .. ": " .. name
 		return left, a
 	end
 	-- an item's effects for one of its upgrade zones: { name, values } with shiny bonuses worked in
@@ -4085,7 +4085,7 @@ E.effects = function(X)
 				if NEVER[name] then k.never = NEVER[name]
 				elseif string.sub(name, 1, 5) == "Candy" then k.never = "only for Halloween candy"
 				elseif NOTHING[name] or SETS[name] and not around(SETS[name]) then -- no difference
-				elseif not KNOWN[name] then k.never = "has an effect Enos doesn't know: " .. name
+				elseif not KNOWN[name] then k.never = "has an effect Babel doesn't know: " .. name
 				elseif name == "Scale" then k.scale = (k.scale or 1) * (tonumber(a[1]) or 1)
 				elseif name == "Duplicate Ore" then k.copies = (k.copies or 0) + (tonumber(a[5]) or 1)
 				else
@@ -9593,7 +9593,7 @@ do
 	end
 	local function rateLg(sec) local r = E.earned(sec or 30) return r and r > -math.huge and r or nil end
 
-	-- your own base (not one of Enos's designs) goes back, or `list` when a design has to make way for what it replaced
+	-- your own base (not one of Babel's designs) goes back, or `list` when a design has to make way for what it replaced
 	E.putBack = function(why, list)
 		local ours = list ~= nil and GS.baseWasOurs or false
 		list = list or loadOld()
@@ -9748,7 +9748,7 @@ do
 	local function auto() return GS.buildAuto or GS.buildTune end
 	local function running() return E.climbing == true or E.inRun ~= nil and E.inRun() end
 
-	-- Reincarnating and ascending: the farming part says when either happens, however it happened (Enos, the game's own
+	-- Reincarnating and ascending: the farming part says when either happens, however it happened (Babel, the game's own
 	-- menu, or by itself). Everything remembered about the old life goes, and a base for the new one is considered.
 	local newLife = { till = -1e4, at = 0 }
 	E.builderLeads = function() return auto() or running() or E.farming() end                -- true: the builder rebuilds, and the blueprint is only a spare
@@ -9772,7 +9772,7 @@ do
 		return eta ~= nil and eta > 0 and eta < 45
 	end
 
-	-- Real ores being destroyed by fire, poison or overload on one of Enos's designs: the sums were wrong about something.
+	-- Real ores being destroyed by fire, poison or overload on one of Babel's designs: the sums were wrong about something.
 	-- Every item there that gives that effect is out for good, and the base is designed again without them.
 	local function putRight()
 		local D = lastDesign
@@ -9783,7 +9783,7 @@ do
 		local X = E.builderInput()
 		if not X then return false end
 		local effects, list = E.planner(setmetatable({ judgeOnly = true }, { __index = X })).effects, E.readBase()
-		D = D or {}                                                 -- built before Enos was last started
+		D = D or {}                                                 -- built before Babel was last started
 		local givers, any = {}, false
 		for _, e in ipairs(list) do if X.map[e.id] and effects.gives(e.id)[why] then givers[e.id] = true any = true end end
 		if not any then return false end                           -- nothing here does that
@@ -9948,7 +9948,7 @@ do
 		tuneAt = os.clock() + 25
 	end
 
-	-- the price is still far off, and the base is one Enos built: every bit of money can make it a better one
+	-- the price is still far off, and the base is one Babel built: every bit of money can make it a better one
 	local function early()
 		if not (GS.baseIsOurs and GS.buildRebirth and E.eta and E.price) then return false end
 		local price, money = E.lg(E.price()), E.lg(E.money())
@@ -10051,7 +10051,7 @@ do
 	end
 	-- The Overlord challenge: from the starting money to 1e39 with shop items only, against the clock. Starting sends
 	-- SetChallenge("Overlord"), stopping SetChallenge(""); reincarnating at the price wins it. The game keeps your money
-	-- and items meanwhile. Enos plays it with its own pace: short looks, no measuring, all the money at work.
+	-- and items meanwhile. Babel plays it with its own pace: short looks, no measuring, all the money at work.
 	GS.runPlay, GS.runAgain = true, false
 	GF.runText, GF.runBest, GF.runBoard = "-", "-", "-"
 	local RUN_FILE = CACHE .. "/enos/runbase.json"
@@ -10249,7 +10249,7 @@ do
 			run.inIt = active
 			fresh()
 			if active then
-				GS.baseIsOurs = true                                     -- what's built from here on is Enos's; your own base is remembered above
+				GS.baseIsOurs = true                                     -- what's built from here on is Babel's; your own base is remembered above
 				run.from = now
 				run.stopped = false
 				elog("overlord: started")
@@ -10310,7 +10310,7 @@ do
 		-- The plate is used in two halves with a strip between them that either can grow into. A new base goes up on the empty one while the old one keeps earning; then only the
 		-- old droppers go, and what's still on the old line sells until the first ores get through the new one.
 		local pace, all = E.runPace, E.readBase()
-		if #all > 0 and not run.side then                           -- a base Enos didn't lay out: take it as it is
+		if #all > 0 and not run.side then                           -- a base Babel didn't lay out: take it as it is
 			local right = 0
 			for _, e in ipairs(all) do right += e.x > 0 and 1 or -1 end
 			run.side = right >= 0 and 1 or -1
@@ -11112,7 +11112,7 @@ do
 			else
 				local have = eta
 				if not have then
-					-- a base Enos didn't just put there: what does it make?
+					-- a base Babel didn't just put there: what does it make?
 					local ok, J = pcall(function()
 						local X = E.builderInput()
 						X.goal = nil
@@ -11311,7 +11311,7 @@ end
 
 ------------------------------------------------------------------------------------------------ click tracer
 -- For the first 40 clicks after loading, the session log gets what was under the mouse: the topmost objects in the
--- game's screens (PlayerGui) and in Enos's (CoreGui), whether the game said it had handled the click, and whether
+-- game's screens (PlayerGui) and in Babel's (CoreGui), whether the game said it had handled the click, and whether
 -- a text box had the keyboard. That shows what catches a click meant for one of the game's buttons.
 do
 	local GuiService = game:GetService("GuiService")
@@ -11347,7 +11347,7 @@ do
 end
 
 ------------------------------------------------------------------------------------------------ self-check
--- Everything Enos depends on, tested on load and with the Check Everything button. Each line goes to the session
+-- Everything Babel depends on, tested on load and with the Check Everything button. Each line goes to the session
 -- log too, so a feature that does nothing can be traced to the piece that's missing.
 do
 	GF.checks = {}
@@ -11370,7 +11370,7 @@ do
 			{ "getconnections", getconnections }, { "debug.setupvalue", debug.setupvalue } }) do
 			if not f[2] then lacks[#lacks + 1] = f[1] end
 		end
-		line("Executor", #lacks == 0, #lacks == 0 and "has everything Enos uses" or ("no " .. table.concat(lacks, ", ")))
+		line("Executor", #lacks == 0, #lacks == 0 and "has everything Babel uses" or ("no " .. table.concat(lacks, ", ")))
 		local net = E.fishNet and E.fishNet()
 		line("Fishing channel", net == true, net and "found" or (E.Net.ok and "appears once you're in the fishing area" or E.Net.why))
 		line("Fishing rod", E.rod and E.rod() ~= nil, E.rod and E.rod() and "in your backpack" or "none: the tackle shop by the ice hole gives one")
@@ -11398,7 +11398,7 @@ do
 	GF.checkName = function(i) local c = GF.checks[i]; return c and c.name or "-" end
 	GF.runCheck = function() GF.queue(E.selfCheck) end
 	-- Test Connection: one read-only request (GetStatValue, as the game's Stats library sends at load). Requests from
-	-- Enos and from the game share one numbering sequence, so if this one is answered the server is accepting
+	-- Babel and from the game share one numbering sequence, so if this one is answered the server is accepting
 	-- requests from this client, the game's own included; if it isn't, the connection itself is the problem.
 	GF.connText = "not tested"
 	GF.testConnection = function() GF.queue(function()
@@ -11419,7 +11419,7 @@ do
 end
 
 ------------------------------------------------------------------------------------------------ new in the game
--- Every effect on every item is looked up once, a few seconds after loading: one with no rule in Enos is read from the game's
+-- Every effect on every item is looked up once, a few seconds after loading: one with no rule in Babel is read from the game's
 -- own description (see ore effects). Items are compared with the ones seen last time (GardenOfEden/enos/seen.json), so the
 -- window can say what the game added. Nothing here changes anything in the game.
 do
@@ -11491,7 +11491,7 @@ do
 		local list = {}
 		for name, r in pairs(E.readEffects or {}) do list[#list + 1] = { name, r } end
 		table.sort(list, function(a, b) return a[1] < b[1] end)
-		if #list > 0 then lines[#lines + 1] = "<b>Effects new to Enos</b>" end
+		if #list > 0 then lines[#lines + 1] = "<b>Effects new to Babel</b>" end
 		for _, e in ipairs(list) do
 			local r = e[2]
 			lines[#lines + 1] = ("%s  ·  %s"):format(esc(e[1]), r.as == "nothing" and "doesn't change an ore's value" or r.as and ("used as " .. rule(r)) or ("left out: " .. esc(r.why or "can't be read")))
@@ -11503,7 +11503,7 @@ do
 			for i = 1, math.min(#newItems, 15) do lines[#lines + 1] = esc(newItems[i]) end
 			if #newItems > 15 then lines[#lines + 1] = ("and %d more"):format(#newItems - 15) end
 		end
-		if #lines == 0 then return "Nothing new since last time. Every effect in the game has a rule in Enos." end
+		if #lines == 0 then return "Nothing new since last time. Every effect in the game has a rule in Babel." end
 		return table.concat(lines, "\n")
 	end
 	task.spawn(function()
@@ -11517,7 +11517,7 @@ do
 end
 
 ------------------------------------------------------------------------------------------------ data log
--- Writes down everything Enos gets to see while you play, in GardenOfEden/enos/data, for later use:
+-- Writes down everything Babel gets to see while you play, in GardenOfEden/enos/data, for later use:
 --   ores/<tier>/<dropper>.json             one file per kind of ore: value, size, speed, effects, and what real ones did
 --   ores/<tier>/<dropper> journeys.jsonl   real ores followed from dropper to furnace, one per line
 --   components/<type>/<tier>/<item>.json   one file per item: multipliers, limits, effects, prices, and what it really gave
@@ -11769,7 +11769,7 @@ do
 				for _, e in ipairs(D.facts.effects or {}) do
 					local x = effects[e.name] or { name = e.name, items = {} }
 					effects[e.name] = x
-					x.rule = e.usedAs and "read from the game's description: " .. e.usedAs or "has its own rule in Enos"
+					x.rule = e.usedAs and "read from the game's description: " .. e.usedAs or "has its own rule in Babel"
 					table.insert(x.items, { item = it.Name, id = id, type = it.Type, part = e.part, values = e.values, says = e.says })
 				end
 				breathe()
@@ -11858,7 +11858,7 @@ do
 		count.bases += 1
 		local stood = round(os.clock() - b.at, 1)
 		job(function()
-			line("designs/bases/" .. day() .. ".jsonl", { t = now(), base = b.id, from = b.began, stood = stood, ended = why, by = known[b.id] or (b.ours and "Enos" or "you, or a blueprint"), life = b.life, ascension = b.asc, oreLimit = b.limit,
+			line("designs/bases/" .. day() .. ".jsonl", { t = now(), base = b.id, from = b.began, stood = stood, ended = why, by = known[b.id] or (b.ours and "Babel" or "you, or a blueprint"), life = b.life, ascension = b.asc, oreLimit = b.limit,
 				shouldEarn = lg(b.should), earned = lg(b.best), earnedLast = lg(b.last), lost = b.lost, lostTo = b.lostTo, tripSeconds = lg(b.trip), oresAtOnce = lg(b.ores), contents = contents(b.items), items = b.items })
 		end)
 	end
@@ -12152,7 +12152,7 @@ do
 			if old and old.v == 1 and type(old.files) == "table" then index.files, index.bytes = old.files, tonumber(old.bytes) or 0 end
 		end)
 		try("read me", function()
-			put("READ ME.txt", table.concat({ "Everything Enos has seen of the game while you played. It stays on this computer.", "",
+			put("READ ME.txt", table.concat({ "Everything Babel has seen of the game while you played. It stays on this computer.", "",
 				"ores          one file per kind of ore (dropper), by tier: value, size, speed, effects; \"seen\" is what real ones did",
 				"              \"... journeys.jsonl\" next to it: real ores followed to the furnace. values = [seconds, log10 of the value], items = [seconds, item, multiplier]",
 				"components    one file per item, by type and tier: multipliers, limits, effects, prices; \"seen\" is what it really did to ores",
@@ -12204,7 +12204,7 @@ do
 	end)
 	root:add(function()
 		if not alive then return end
-		closeBase("Enos was closed")
+		closeBase("Babel was closed")
 		alive, slice = false, math.huge                           -- what's still waiting is written without any pause
 		if E.oreWatch then E.oreWatch.tap = nil end
 		pcall(function()
@@ -12367,7 +12367,7 @@ end
 
 ------------------------------------------------------------------------------------------------ camera
 -- Field of view and hold-to-zoom. The game's cameras set camera.FieldOfView themselves (often every frame),
--- so Enos listens for the FOV changing and puts its value on top straight away, and a render step animates
+-- so Babel listens for the FOV changing and puts its value on top straight away, and a render step animates
 -- the zoom. With both off, the camera is left alone.
 do
 	GS.fovOn, GS.fov, GS.zoom, GS.zoomAmount, GS.zoomKey = false, 90, false, 3, "CapsLock"
@@ -12479,7 +12479,7 @@ do
 	end)
 	local TeleportService = ref(game:GetService("TeleportService"))
 	GF.rejoin = function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LocalPlayer) end
-	-- dropped from the server: rejoin. Moved or rejoined for any reason: load Enos again on the other side.
+	-- dropped from the server: rejoin. Moved or rejoined for any reason: load Babel again on the other side.
 	local queueTeleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
 	GF.canReload = queueTeleport ~= nil
 	local queued = false
@@ -12853,7 +12853,7 @@ local function buildFarm(cols)
 	StatusRow(b, 6, false, "Now", 0.5, function() return GF.buildText end)
 	ButtonRow(b, 7, { { "Build Now", "undo-2", true, GF.loadBlueprintNow }, { "Buy Missing", "tag", false, GF.buyBlueprintNow } })
 	ButtonRow(b, 8, { { "Withdraw Whole Base", "log-out", false, GF.withdrawBase } })
-	SubLabel(b, 9, "Save your layouts in the game's Blueprints menu first. Enos places what you can afford, then fills in the rest as money comes in. Withdraw puts every placed item back in your inventory.")
+	SubLabel(b, 9, "Save your layouts in the game's Blueprints menu first. Babel places what you can afford, then fills in the rest as money comes in. Withdraw puts every placed item back in your inventory.")
 
 	local a = Card(cols[2], "Ascend", 2)
 	Flag(a, 1, true, "Auto Ascend", "Ascend once you have enough lives", "autoAscend")
@@ -13060,7 +13060,7 @@ local function buildRewards(cols)
 	local c = Card(cols[2], "Crates", 1)
 	Flag(c, 1, true, "Auto Collect", "Every crate and lucky block that drops, wherever it lands", "crates")
 	StatusRow(c, 2, false, "Collected", 1, function() return tostring(GF.crateCount) end)
-	SubLabel(c, 3, "Crates fall on your side and are yours when you touch them; Enos brings each one to you.")
+	SubLabel(c, 3, "Crates fall on your side and are yours when you touch them; Babel brings each one to you.")
 
 	local k = Card(cols[2], "Codes", 2)
 	InputRow(k, 1, true, "Code", "Type a code from the game's socials", GS.code, "CODE", function(t) GS.code = t end)
@@ -13153,7 +13153,7 @@ local function buildEvent(cols)
 	InputRow(c, 5, false, "Item", "Only for An Item", GS.wishFor, "Item name", function(t) GS.wishFor = t end)
 	StatusRow(c, 6, false, "Wishes", 1, GF.wishLine)
 	ButtonRow(c, 7, { { "Make the Wishes", "check", true, GF.makeWishes } })
-	SubLabel(c, 8, "The North Star needs you in the Christmas world; Enos stands you on the Ice Star and looks up for you. Wishes are spent all at once, as the game's own menu does.")
+	SubLabel(c, 8, "The North Star needs you in the Christmas world; Babel stands you on the Ice Star and looks up for you. Wishes are spent all at once, as the game's own menu does.")
 end
 
 -- Builder: design and build the best base from what you own
@@ -13195,7 +13195,7 @@ local function buildBuilder(cols)
 	TextBlock(w, 1, 1, function() return GF.designText end)
 
 	local nw = Card(cols[2], "New in the Game", 3)
-	SubLabel(nw, 1, "What the game added that this Enos wasn't written for. New effects are read from the game's own descriptions so the builder can use them straight away; one it can't make sense of is left out, never guessed at.")
+	SubLabel(nw, 1, "What the game added that this Babel wasn't written for. New effects are read from the game's own descriptions so the builder can use them straight away; one it can't make sense of is left out, never guessed at.")
 	TextBlock(nw, 2, 2, GF.newsText)
 end
 
@@ -13217,7 +13217,7 @@ local function buildOverlord(cols)
 	local o = Card(cols[1], "Options", 2)
 	Flag(o, 1, true, "Play It for Me", "Builds, rebuilds and reincarnates by itself while the challenge is on, also when you started it in the game's menu", "runPlay")
 	Flag(o, 2, false, "Run Again After a Win", "Start the next run by itself, to beat your time", "runAgain")
-	SubLabel(o, 3, "During a run Enos leaves blueprints, boxes, crafting, salvage, the placer, money upgrades and ascending alone, and never places an item that would cancel it. The ore limit goes to the game's maximum for the run and back to yours afterwards.")
+	SubLabel(o, 3, "During a run Babel leaves blueprints, boxes, crafting, salvage, the placer, money upgrades and ascending alone, and never places an item that would cancel it. The ore limit goes to the game's maximum for the run and back to yours afterwards.")
 
 	local b = Card(cols[2], "Leaderboard", 1)
 	StatusRow(b, 1, true, "All Time", 1, function() return GF.runBoard end)
@@ -13235,7 +13235,7 @@ local function buildTravel(cols)
 	DropRow(t, 1, true, "Place", GF.PLACES, GS.place, function(v) GS.place = v end, 200)
 	ButtonRow(t, 2, { { "Go", "play", true, GF.goPlace } })
 	StatusRow(t, 3, false, "Last", 0.5, function() return GF.goText end)
-	SubLabel(t, 4, "Your base, other players' bases and every named spot on the map, as they were when Enos started.")
+	SubLabel(t, 4, "Your base, other players' bases and every named spot on the map, as they were when Babel started.")
 end
 
 -- You: moving and the camera
@@ -13280,14 +13280,14 @@ local function buildMisc(cols)
 		"Fishing channel", "Fishing rod", "Ice hole", "Minigames", "Christmas event", "Item effects", "Requests sent" } end
 	for i, name in ipairs(names) do StatusRow(ck, 2 + i, false, name, 1, GF.checkLine(i)) end
 	StatusRow(ck, 3 + #names, false, "Connection", 0.5, function() return GF.connText end)
-	SubLabel(ck, 4 + #names,"Check Everything runs by itself a few seconds after Enos loads. Test Connection sends one read-only request. Results also go to Enos's session log.")
+	SubLabel(ck, 4 + #names,"Check Everything runs by itself a few seconds after Babel loads. Test Connection sends one read-only request. Results also go to Babel's session log.")
 
 	local kb = Card(cols[1], "Keybinds (Click to Rebind)", 2)
 	KeyRow(kb, 1, true, "Markers Key", "Turns the markers on and off", function() return CFG.ToggleKey end, E.setToggleKey)
 	KeyRow(kb, 2, false, "Menu Key", "Hides and shows this window", function() return CFG.MenuKey end, E.setMenuKey)
 
 	local se = Card(cols[2], "Session", 1)
-	ToggleRow(se, 1, true, "Hide Game HUD", "Hide the game's screens (Enos stays)", GS.hideHud, function(v) GS.hideHud = v; GF.applyMisc() end)
+	ToggleRow(se, 1, true, "Hide Game HUD", "Hide the game's screens (Babel stays)", GS.hideHud, function(v) GS.hideHud = v; GF.applyMisc() end)
 	ToggleRow(se, 2, false, "Frame Rate Cap", setfpscap and "Cap (or raise) your frame rate to the value below" or "Your executor has no setfpscap", GS.fpsCapOn, function(v) GS.fpsCapOn = v; GF.applyMisc() end)
 	SliderRow(se, 3, false, { "Frame Rate (FPS)", 30, 360, GS.fpsCap, "", 0 }, GS.fpsCap, function(v) GS.fpsCap = v; GF.applyMisc() end)
 	StatusRow(se, 4, false, "Ping", 0.5, function() return math.floor(LocalPlayer:GetNetworkPing() * 1000) .. " ms" end)
@@ -13298,11 +13298,11 @@ local function buildMisc(cols)
 	local af = Card(cols[1], "Away From Keyboard", 3)
 	Flag(af, 1, true, "Anti-AFK", "Stops the idle kick and the game's own idle report", "antiAfk")
 	Flag(af, 2, false, "Auto Rejoin", "Rejoin when you're disconnected", "autoRejoin")
-	Flag(af, 3, false, "Reload Enos", GF.canReload and "Load Enos again after a rejoin or server move" or "Your executor can't run scripts after a teleport", "reload")
+	Flag(af, 3, false, "Reload Babel", GF.canReload and "Load Babel again after a rejoin or server move" or "Your executor can't run scripts after a teleport", "reload")
 	Num(af, 4, false, { "Automatic Requests a Minute", 20, 300, GS.reqLimit, "", 0 }, "reqLimit")
 
 	local dl = Card(cols[1], "Data Log", 4)
-	Flag(dl, 1, true, "Record Everything", "Writes down every ore, item, effect, design, base and life Enos sees, a little at a time, so it doesn't slow the game", "dataLog")
+	Flag(dl, 1, true, "Record Everything", "Writes down every ore, item, effect, design, base and life Babel sees, a little at a time, so it doesn't slow the game", "dataLog")
 	StatusRow(dl, 2, false, "On File", 1, GF.dataLine)
 	StatusRow(dl, 3, false, "This Session", 1, GF.dataSession)
 	SubLabel(dl, 4, "In your executor's workspace: GardenOfEden/enos/data, with folders for ores, components, effects, designs and more. READ ME.txt in it explains the files. It all stays on your computer.")
@@ -13310,7 +13310,7 @@ local function buildMisc(cols)
 	local cf = Card(cols[2], "Settings", 3)
 	ButtonRow(cf, 1, { { "Save", "save", true, GF.saveConfig }, { "Load", "undo-2", false, function() GF.loadConfig(false) end } })
 	Flag(cf, 2, false, "Auto-save", "Save every change automatically", "autoSave")
-	SubLabel(cf, 3, "Saved settings load automatically every time Enos starts.")
+	SubLabel(cf, 3, "Saved settings load automatically every time Babel starts.")
 end
 
 local TABS = {
@@ -13529,19 +13529,9 @@ do
 	end
 	local now = block(2, "Now playing", 2)
 	now[1].Text = tostring(GAME_TITLE)
-	-- three little bars, up and down
-	local eq = {}
-	for i = 1, 3 do eq[i] = new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(1, 2 + i * 4, 0.5, 4), Size = UDim2.fromOffset(2, 9), BackgroundColor3 = C.ink, Parent = now[0] }) end
 	local more = {}
 	if GF.moneyLine then more[1] = { block(3, "Money", 1)[1], GF.moneyLine } end
 	if GF.lifeLine then more[2] = { block(4, "Progress", 1)[1], GF.lifeLine } end
-	root:add(RunService.RenderStepped:Connect(function()
-		if pages.mode ~= "home" or not holder.Visible then return end
-		for i, b in ipairs(eq) do
-			local t = (os.clock() + (i == 2 and 0.4 or i == 3 and 0.7 or 0)) % 1
-			b.Size = UDim2.fromOffset(2, 9 * (0.3 + 0.7 * curve.inout(t < 0.5 and t * 2 or 2 - t * 2)))
-		end
-	end))
 	-- the same line, small, in the title bar of the pages
 	local small = new("Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -140, 0, 37), Size = UDim2.fromOffset(520, 20), BackgroundTransparency = 1, Visible = false, ZIndex = 11, Parent = bar })
 	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Right, VerticalAlignment = Enum.VerticalAlignment.Center,
@@ -13551,7 +13541,7 @@ do
 	local line = text({ Text = "", TextSize = 13, FontFace = F(SEMI), TextColor3 = C.g2, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 20), LayoutOrder = 2, ZIndex = 11, Parent = small })
 	local function short(s, n) return utf8.len(s) and utf8.len(s) > n and string.sub(s, 1, utf8.offset(s, n - 1) - 1) .. "…" or s end
 	onClock(1, function()
-		local doing = GF.doingLine and tostring(GF.doingLine() or "-") or "Enos is running"
+		local doing = GF.doingLine and tostring(GF.doingLine() or "-") or "Babel is running"
 		local d = short(doing, 52)
 		if now[2].Text ~= d then now[2].Text = d end
 		for _, m in pairs(more) do local v = short(tostring(m[2]() or "-"), 44) if m[1].Text ~= v then m[1].Text = v end end
