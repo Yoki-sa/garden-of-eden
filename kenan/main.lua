@@ -1683,6 +1683,36 @@ do
 		end
 	end)
 
+	-- Giants: a body much bigger than its root part (a boss standing in a pit, its arms and head up at the ledge). What
+	-- counts for reaching it, hitting it and its swings is the nearest part of the body, not the root down below.
+	local function shapeOf(m, b, part)
+		local cf, size = m:GetBoundingBox()
+		b.box = { cf = cf, size = size }
+		b.big = math.max(size.X, size.Y, size.Z) >= 16 and (size.Magnitude > part.Size.Magnitude * 2.5)
+		if not b.big then b.parts = nil return end
+		local parts = {}
+		for _, p in ipairs(m:GetDescendants()) do
+			if p:IsA("BasePart") and (p == part or p.Transparency < 0.95) and p.Size.Magnitude < 400 then parts[#parts + 1] = p end
+			if #parts >= 80 then break end
+		end
+		b.parts = parts
+	end
+	-- the point of an enemy's body nearest to `from`; for ordinary ones simply where it stands
+	E.bodyPoint = function(f, from)
+		if not f.big or not f.parts then return f.root or f.pos end
+		local best, bd
+		for _, p in ipairs(f.parts) do
+			if p.Parent then
+				local cf, hs = p.CFrame, p.Size / 2
+				local q = cf:PointToObjectSpace(from)
+				local c = cf:PointToWorldSpace(Vector3.new(math.clamp(q.X, -hs.X, hs.X), math.clamp(q.Y, -hs.Y, hs.Y), math.clamp(q.Z, -hs.Z, hs.Z)))
+				local d = (c - from).Magnitude
+				if not bd or d < bd then best, bd = c, d end
+			end
+		end
+		return best or f.root or f.pos
+	end
+	E.bodyOf = function(m) return bodies[m] end
 	root:add(function() for _, b in pairs(bodies) do if b.conn then b.conn:Disconnect() end end end)
 	local foes, foesAt, health = {}, -10, setmetatable({}, { __mode = "k" })
 	E.hurtAt, E.kills = -100, 0
@@ -1716,8 +1746,9 @@ do
 				end
 				health[m] = hum.Health
 				b.pos = part.Position
+				if not b.shapeAt or os.clock() - b.shapeAt > 4 then b.shapeAt = os.clock(); pcall(shapeOf, m, b, part) end
 				if hum.Health > 0 and m:IsDescendantOf(Workspace) and not m:FindFirstChildOfClass("ForceField") then
-					foes[#foes + 1] = { m = m, hum = hum, part = part, pos = part.Position, boss = b.boss, hurtAt = b.hurtAt or -100, lost = b.lost or 0, total = b.total or 0 }
+					foes[#foes + 1] = { m = m, hum = hum, part = part, pos = part.Position, boss = b.boss, big = b.big, parts = b.parts, box = b.box, hurtAt = b.hurtAt or -100, lost = b.lost or 0, total = b.total or 0 }
 				end
 			end
 		end
@@ -1835,6 +1866,28 @@ do
 	end)
 	local marks, zones = {}, {}                             -- part -> when it came; places the game calls safe
 	local WARNING = 1.1                                     -- about how long a mark is shown before it hits
+	-- Many attacks stay in the world long after they've struck (one boss's lines lie across the whole room for fifteen
+	-- seconds and hit after five). How old each one was whenever it hurt somebody is kept, in every dungeon and between
+	-- runs: once older than any hit it has ever made, plus a margin, it's walked through like open ground.
+	local HITS = CACHE .. "/kenan/attackhits.json"
+	-- measured in The Underworld: the finger blasts strike just under a second in, the punch lines four to six seconds in
+	local hitAge = { fingerBlastHit = { n = 2, first = 0.9, last = 0.95 }, azrallikPunchSpread = { n = 3, first = 4, last = 6.2 } }
+	pcall(function() local d = isfile(HITS) and HttpService:JSONDecode(readfile(HITS)) if type(d) == "table" then for k, v in pairs(d) do hitAge[k] = v end end end)
+	local hitsSaved = 0
+	E.noteHit = function(name, age)
+		if not name or age < 0 or age > 30 then return end
+		local h = hitAge[name] or { n = 0, last = 0, first = age }
+		h.n += 1
+		h.last = math.max(h.last, age)
+		h.first = math.min(h.first or age, age)
+		hitAge[name] = h
+		if os.clock() - hitsSaved > 5 then hitsSaved = os.clock() pcall(writefile, HITS, HttpService:JSONEncode(hitAge)) end
+	end
+	E.hitAge = function(name) return hitAge[name] end
+	local function spent(k, age)
+		local h = hitAge[k.name]
+		return h ~= nil and h.n >= 2 and age > h.last + 0.8
+	end
 	local function size2(o)
 		local s = { o.Size.X, o.Size.Y, o.Size.Z }
 		table.sort(s)
@@ -1900,11 +1953,13 @@ do
 	end
 	E.watchSwings = watchSwings
 	local act, actAt = {}, -1                               -- what's live right now, gathered once per step
+	local done = {}                                          -- marks still there that have already struck
 	local function scan()
 		local now = os.clock()
 		if now - actAt < 0.025 then return act end
 		actAt = now
 		table.clear(act)
+		table.clear(done)
 		for p, k in pairs(marks) do
 			if not p.Parent or not p:IsDescendantOf(Workspace) or now - k.at > 12 then
 				-- a warning that's just gone is when it hits: the place stays dangerous for a moment longer
@@ -1920,7 +1975,8 @@ do
 					if k.v.Magnitude > 150 then k.v = Vector3.zero end
 					k.pos, k.seen = p.Position, now
 				end
-				act[#act + 1] = { p = p, k = k, c = p.Position, rad = p.Size.Magnitude / 2 + 14 }
+				local a = { p = p, k = k, c = p.Position, rad = p.Size.Magnitude / 2 + 14 }
+				if spent(k, now - k.at) then done[#done + 1] = a else act[#act + 1] = a end
 			end
 		end
 		if GS.dodgeSwings then
@@ -1929,9 +1985,17 @@ do
 				if not part or now - at > 0.75 then swings[m] = nil
 				else
 					local d = m:FindFirstChild("meleeDistance")
-					local _, wide = size2(part)
-					local r = (d and tonumber(d.Value) or 3) + math.max(wide / 2, 1) + 2
-					act[#act + 1] = { swing = m, k = { name = m.Name .. "'s swing", at = at, exact = false, swing = true, v = Vector3.zero }, c = part.Position, rad = r + 8, r = r }
+					local b = E.bodyOf(m)
+					local k = { name = m.Name .. "'s swing", at = at, exact = false, swing = true, v = Vector3.zero }
+					if b and b.big and b.parts and b.box then
+						-- a giant swings with its whole body: measured from whichever part of it is nearest
+						local r = (d and tonumber(d.Value) or 3) + 4
+						act[#act + 1] = { swing = m, k = k, parts = b.parts, c = b.box.cf.Position, rad = b.box.size.Magnitude / 2 + r + 8, r = r }
+					else
+						local _, wide = size2(part)
+						local r = (d and tonumber(d.Value) or 3) + math.max(wide / 2, 1) + 2
+						act[#act + 1] = { swing = m, k = k, c = part.Position, rad = r + 8, r = r }
+					end
 				end
 			end
 		end
@@ -1959,6 +2023,11 @@ do
 		if (a.c - pos).Magnitude > a.rad then return nil end
 		if a.ghost then return inside(a.ghost, a.k, pos) end
 		if a.p then return a.p.Parent and inside(a.p, a.k, pos) or nil end
+		if a.parts then
+			local d = pos - E.bodyPoint({ big = true, parts = a.parts, pos = a.c }, pos)
+			if (d * flat).Magnitude > a.r or math.abs(d.Y) > a.r + 3 then return nil end
+			return { { d.X, a.r, X }, { d.Y, a.r + 3, Y, true }, { d.Z, a.r, Z } }
+		end
 		local d = pos - a.c
 		if (d * flat).Magnitude > a.r or math.abs(d.Y) > 5 then return nil end
 		return { { d.X, a.r, X }, { d.Y, 5, Y, true }, { d.Z, a.r, Z } }
@@ -1980,6 +2049,13 @@ do
 				end
 			end
 		end
+		return nil
+	end
+	-- which attack covers this place, also one that counts as over already: for learning when it really hits
+	E.struckBy = function(pos)
+		local axes, k = E.hot(pos)
+		if axes then return k end
+		for _, a in ipairs(done) do if within(a, pos) then return a.k end end
 		return nil
 	end
 	-- the shortest way out of an attack you're standing in, or nil. `air`: upwards counts too
@@ -2010,7 +2086,9 @@ do
 		local axes, k = E.hot(pos)
 		if not axes then esc = nil return nil end
 		local now, speed = os.clock(), E.speed()
-		local left = k.exact and 0.25 or k.swing and math.max(0.45 - (now - k.at), 0) or math.max(WARNING - (now - k.at), 0)
+		local h = hitAge[k.name]
+		local left = k.swing and math.max(0.45 - (now - k.at), 0) or h and h.n >= 2 and math.max(h.first - (now - k.at), 0)
+			or k.exact and 0.25 or math.max(WARNING - (now - k.at), 0)
 		if esc and now - esc.at < 0.6 and ((esc.to - pos) * flat).Magnitude > 1 and not E.hot(esc.to, 0.2) then return esc.to, left end
 		local near = {}
 		for _, f in ipairs(E.foes(0.2)) do if ((f.pos - pos) * flat).Magnitude < 45 then near[#near + 1] = f.pos end end
@@ -2859,7 +2937,8 @@ do
 	local needSince
 	P.needsHeal = function(pos, below, reach)
 		local low
-		for _, m in ipairs(P.list) do if m.alive and (m.pos - pos).Magnitude < (reach or 40) and m.hp * 100 < below then low = low or m end end
+		-- the one worst off, you included
+		for _, m in ipairs(P.list) do if m.alive and m.pos and (m.pos - pos).Magnitude < (reach or 40) and m.hp * 100 < below and (not low or m.hp < low.hp) then low = m end end
 		if not low then needSince = nil return nil end
 		needSince = needSince or os.clock()
 		if not P.active() then return low.p == LocalPlayer and low or nil end
@@ -2869,7 +2948,7 @@ do
 			if m.p == LocalPlayer then break end
 			if m.alive then local _, ready = has(m.p, "heal") if ready then before += 1 end end
 		end
-		return os.clock() - needSince >= before * 0.8 and low or nil
+		return os.clock() - needSince >= before * 0.5 and low or nil
 	end
 
 	-- notes between clients on one PC -----------------------------------------------------------------------------------
@@ -3105,6 +3184,7 @@ do
 	-- (healBelow used to be healAt, which started at 60 and healed far too readily)
 	GS.farm, GS.healBelow, GS.backOff, GS.yieldKeys, GS.keepAway, GS.float, GS.floatHeight, GS.partyHeal =
 		false, 40, 35, true, 13, true, 6, true
+	GS.floatBoss = true                                      -- warriors float over bosses too (off: on the ground against them)
 	GF.farmText, GF.nextText, GF.hurtCount = "off", "-", 0
 	local flat, UP = Vector3.new(1, 0, 1), Vector3.new(0, 1, 0)
 	local function busyCasting(ch) local b = ch:FindFirstChild("busyCasting") return b ~= nil and b.Value == true end
@@ -3601,6 +3681,25 @@ do
 	E.inDungeon = function() return not E.inLobby() and E.world("start", false) == true end
 	local moving = false
 	local function stop() if moving then moving = false; E.halt() end end
+	-- Enemies walking doesn't bring nearer (down in a pit, up on a cliff, behind something): after six seconds without
+	-- getting two studs closer, or four with no way found, they're fought from where you are for fifteen seconds, and
+	-- anything else that can be reached goes first.
+	local reach = { cant = setmetatable({}, { __mode = "k" }), m = nil, best = 0, at = 0, last = 0 }
+	reach.out = function(f) return (reach.cant[f.m] or 0) > os.clock() end
+	E.outOfReach = reach.out
+	reach.walk = function(t, near)
+		local now = os.clock()
+		if reach.m ~= t.m or now - reach.last > 1.5 then reach.m, reach.best, reach.at = t.m, t.d, now end
+		reach.last = now
+		if t.d < reach.best - 2 then reach.best, reach.at = t.d, now end
+		if now - reach.at > 6 or (now - reach.at > 4 and E.noWay() >= 2) then
+			reach.cant[t.m] = now + 15
+			reach.m = nil
+			if E.onCant then E.onCant(t) end
+		end
+		moving = true
+		E.walk(t.pos, near)
+	end
 	-- out of the way of an attack: run, and when running won't make it in time, a very short blink
 	local function dodge(pos)
 		if not GS.dodge then return false end
@@ -3630,17 +3729,20 @@ do
 	local function ready(list, pos)
 		local now = os.clock()
 		for _, f in ipairs(list) do
+			-- a giant counts from the part of it nearest to you; where it's going still from its root
+			f.root = f.root or f.pos
+			if f.big then f.pos = E.bodyPoint(f, pos) end
 			f.d = level(f.pos - pos)
 			local l = lastAt[f.m]
-			if not l then l = { p = f.pos, t = now, v = Vector3.zero, home = f.pos } lastAt[f.m] = l
+			if not l then l = { p = f.root, t = now, v = Vector3.zero, home = f.root } lastAt[f.m] = l
 			elseif now - l.t > 0.12 then
-				l.v = (f.pos - l.p) / (now - l.t) * flat
+				l.v = (f.root - l.p) / (now - l.t) * flat
 				if l.v.Magnitude > 60 then l.v = Vector3.zero end
-				l.p, l.t = f.pos, now
+				l.p, l.t = f.root, now
 			end
 			f.vel = l.v
 			-- Each one stands where it is until you come within about 50 studs or hit it; from then on it follows for good
-			if not l.awake and (f.boss or f.hurtAt > 0 or level(f.pos - l.home) > 3 or f.hum.Health < f.hum.MaxHealth - 1) then l.awake = true end
+			if not l.awake and (f.boss or f.hurtAt > 0 or level(f.root - l.home) > 3 or f.hum.Health < f.hum.MaxHealth - 1) then l.awake = true end
 			-- near it for a second and it still stands there: one that never walks, nothing to fetch
 			if f.d > 42 then l.close = nil elseif not l.awake then l.close = l.close or now if now - l.close > 1 then l.awake, l.stays = true, true end end
 			f.awake, f.stays = l.awake == true, l.stays == true
@@ -3650,19 +3752,20 @@ do
 	end
 	local function pick(list, pos)
 		local theirs = E.party.target(list, pos)
-		if theirs then theirs.seen = E.sees(pos, theirs.pos) return theirs end
+		if theirs and not reach.out(theirs) then theirs.seen = E.sees(pos, theirs.pos) return theirs end
 		local best, score
 		for i = 1, math.min(#list, 10) do
 			local f = list[i]
 			f.seen = E.sees(pos, f.pos)
 			local group = 0
 			for j = 1, math.min(#list, 24) do if level(list[j].pos - f.pos) < 9 then group += 1 end end
-			local s = f.d + (f.seen and 0 or 25) - math.min(group, 6) * 2 - (f.m == focus.m and 5 or 0)
+			local s = f.d + (f.seen and 0 or 25) - math.min(group, 6) * 2 - (f.m == focus.m and 5 or 0) + (reach.out(f) and 60 or 0)
 			if not score or s < score then best, score = f, s end
 		end
 		return best
 	end
 	local function swing(t, mage, d)
+		if t.big then local _, _, hrp = E.me() if hrp then d = math.max(d, (t.pos - hrp.Position).Magnitude) end end
 		if not GS.swing or os.clock() - swungAt < 0.25 or d > (mage and 8 or 11) then return end
 		local _, ev = E.weapon()
 		if not ev or E.offBy(t.pos) > 40 then return end
@@ -3986,8 +4089,13 @@ do
 		local enough = a and math.min(keep + 10, E.reachOf(a.i) - 3) or keep + 10
 		if train.on and not t.awake then enough = math.min(enough, 36) end            -- near enough that the whole group wakes
 		if (not retreating or t.d > enough + 15) and (t.d > enough or not t.seen) then
-			moving = true
-			E.walk(t.pos, t.seen and math.max(math.min(keep, enough) - 2, 3) or 2)
+			if reach.out(t) then
+				-- nothing nearer to walk to: whatever reaches from here goes, and it keeps out of the way
+				GF.farmText = ("%s can't be reached, fighting it from here (%d studs)"):format(name, math.floor(t.d))
+				stop()
+				return
+			end
+			reach.walk(t, t.seen and math.max(math.min(keep, enough) - 2, 3) or 2)
 			return
 		end
 		local safe = retreating and math.min(34, keep * 0.9) or close and bare and 0 or math.max(math.min(GS.keepAway, keep * 0.8), keep * 0.6)
@@ -4002,7 +4110,8 @@ do
 		local now, pos = os.clock(), hrp.Position
 		local name = t.m.Name
 		local over = math.min(GS.floatHeight + (E.lift or 0), E.headroom(t.pos + UP, 14))
-		local air = GS.float and not E.grounded and over >= 2.5
+		-- not over a giant (its body is the ledge you'd float off), and over bosses only when that's on
+		local air = GS.float and (GS.floatBoss or not t.boss) and not t.big and not E.grounded and over >= 2.5
 		local near = list[1]
 		-- in front: first run past the groups that aren't here yet, then fight all of them at once
 		if train.on and not E.flying() and (train.n > 0 or train.near.d > 12) then
@@ -4061,7 +4170,10 @@ do
 			return
 		end
 		GF.farmText = ("%s %s (%d left)"):format(t.d > 9 and "walking up to" or "fighting", name, #list)
-		if t.d > 4 or not t.seen then moving = true; E.walk(t.pos, t.seen and 3 or 2) else stop() end
+		if (t.d > 4 or not t.seen) and reach.out(t) then
+			GF.farmText = ("%s can't be reached, fighting it from here"):format(name)
+			stop()
+		elseif t.d > 4 or not t.seen then reach.walk(t, t.seen and 3 or 2) else stop() end
 	end
 
 	-- one step, thirty times a second --------------------------------------------------------------------------------------
@@ -4140,17 +4252,23 @@ do
 			local low = GS.healBelow
 			for _, a in ipairs(abil) do
 				if a.kind == "heal" and a.left <= 0 then
-					local who = frac * 100 < low and not E.party.active() and E.party.me or GS.partyHeal and E.party.needsHeal(pos, low, a.i.heal.reach) or frac * 100 < low * 0.75 and E.party.me
+					-- whoever is worst off, you or anyone in the party within the heal's reach: under the line it goes at once,
+					-- a little above it only in a pause between attacks
+					local who = GS.partyHeal and E.party.needsHeal(pos, low + 15, a.i.heal.reach)
+						or frac * 100 < low + 15 and (E.party.me or { p = LocalPlayer, hp = frac })
 					if who then
 						local hp = who.p == LocalPlayer and frac or who.hp
-						if hp * 100 < low * 0.6 and now - healedAt > 3 then
+						-- about to die: straight away; under the line: with an attack in between, and a heal that keeps you busy
+						-- for seconds only in that emergency
+						local dying = hp * 100 < low * 0.6
+						if (dying and now - healedAt > 2.5) or (hp * 100 < low and math.max(a.i.lasts, E.busyFor(a.i)) <= 1.5 and sinceHeal >= 1 and now - healedAt > 3.5) then
 							if a.i.heal.aimed and who.p ~= LocalPlayer and who.pos then
 								E.look(who.pos, 0.4)
 								if not E.aimed(who.pos) then break end
 							end
 							GF.nextText = a.name .. ": saving " .. (who.p == LocalPlayer and "you" or who.name)
 							cast(a, hrp)
-						elseif sinceHeal >= 3 and now - healedAt > 5 and a.i.lasts <= 1.5 then spare = { a = a, who = who } end
+						elseif sinceHeal >= 3 and now - healedAt > 5 and math.max(a.i.lasts, E.busyFor(a.i)) <= 1.5 then spare = { a = a, who = who } end
 						break
 					end
 				end
@@ -4168,8 +4286,8 @@ do
 			warriorStep(ch, hum, hrp, abil, list, t, frac)
 		end
 	end
-	local why
 	task.spawn(function()
+		local why
 		while E.alive() do
 			local ok, err = pcall(step)
 			if not ok and err ~= why then why = err; elog("farm step failed: " .. tostring(err)) end
@@ -4180,7 +4298,7 @@ do
 	GF.styleLine = function()
 		local keep, a = stance(#homeKit > 0 and homeKit or E.abilities(), E.isMage())
 		if E.isMage() then return a and ("stands back, about %d studs, for %s"):format(math.floor(keep), a.name) or "no attack skill in your slots: can only use the staff" end
-		return GS.float and (E.grounded and "on the ground in this dungeon" or ("walks up, floats %.1f studs over the enemy"):format(math.max(GS.floatHeight + (E.lift or 0), 2.5))) or "walks up and fights on the ground"
+		return GS.float and (E.grounded and "on the ground in this dungeon" or ("walks up, floats %.1f studs over the enemy%s"):format(math.max(GS.floatHeight + (E.lift or 0), 2.5), GS.floatBoss and "" or ", not over bosses")) or "walks up and fights on the ground"
 	end
 	GF.trainLine = function()
 		if not GS.train then return "off" end
@@ -4711,10 +4829,11 @@ end
 
 ------------------------------------------------------------------------------------------------ gear
 do
-	-- (these used to be autoSell, sellUpTo and sellAbilities, which went by rarity)
-	GS.autoEquip, GS.sellAuto, GS.sellMost, GS.sellSkills, GS.upgradeGear, GS.keepGold, GS.autoSkill, GS.skillStat =
-		true, true, "rare", true, true, 0, false, "Auto"
+	-- (these used to be autoSell, sellUpTo and sellAbilities, which went by rarity; then sellMost, which stopped at rare)
+	GS.autoEquip, GS.sellAuto, GS.sellBelow, GS.sellSkills, GS.upgradeGear, GS.keepGold, GS.autoSkill, GS.skillStat =
+		true, true, "epic", true, true, 0, false, "Auto"
 	GF.RARITIES = { "common", "uncommon", "rare", "epic", "legendary" }
+	GF.SELL_UP_TO = { "common", "uncommon", "rare", "epic" }
 	GF.SKILLS = { "Auto", "Spell Power", "Physical Power", "Stamina" }
 	GF.gearText, GF.sellText, GF.upgradeText, GF.skillText, GF.junkText = "-", "-", "-", "-", "press Look First"
 	GF.junkNames = "Press Look First for the list."
@@ -4735,6 +4854,10 @@ do
 	local KINDS = { { "weapons", "weapon" }, { "chests", "chest" }, { "helmets", "helmet" } }
 	local function power(it, mage) return tonumber(mage and (it.spellPower or 0) or not mage and (it.physicalDamage or it.physicalPower)) or 0 end
 	local function rank(it) return RANK[string.lower(tostring(it.rarity))] or 9 end
+	-- Legendaries are kept whatever they're worth today, one of each per account; spare copies go to an account of yours
+	-- without one, and only what none of them wants is sold.
+	local function legendary(it) local r = rank(it) return r >= 5 and r < 9 end
+	E.isLegend = legendary
 	local function id(key) return tonumber(string.match(key, "(%d+)$")) end
 	local function worn(list)
 		for k, it in pairs(list or {}) do if it.equipped == true then return it, k end end
@@ -4872,6 +4995,7 @@ do
 			else if not best[i.kind] or i.cd < best[i.kind].cd then best[i.kind] = i end end
 		end
 		for _, i in pairs(best) do need(i.name) end
+		for _, it in pairs(bag and bag.abilities or {}) do if legendary(it) then need(it.name) end end
 		table.sort(atk, function(a, b) return E.rateAlone(a) > E.rateAlone(b) end)
 		for k = 1, math.min(#atk, 4) do need(atk[k].name) end
 		keep, keepAt, keepFor = want, os.clock(), bag
@@ -4884,6 +5008,18 @@ do
 			if it.equipped ~= false then return false end
 			local whose = E.promised and E.promised(kind, key, it)
 			if whose then return whose.id ~= nil end
+			if legendary(it) then
+				-- the copy that's kept: the one you wear, otherwise the best of them
+				local _, f = mine(it, kind)
+				for k, o in pairs(bag and bag[kind] or {}) do
+					if k ~= key and o.name == it.name then
+						if o.equipped == true then return true end
+						local _, of = mine(o, kind)
+						if of > f or of == f and tostring(k) < tostring(key) then return true end
+					end
+				end
+				return false
+			end
 			return outdone(kind, key, it) ~= nil
 		end
 		if inUse(it) then return false end
@@ -4902,9 +5038,16 @@ do
 		local a, b = score(it, mage, kind), on and score(on, mage, kind) or 0
 		return a > b * 1.001 and (b > 0 and ("%d%%"):format(math.floor((a / b - 1) * 100 + 0.5)) or "much") or nil
 	end
+	-- below the rarity you allow by what it's worth next to what you have; legendaries by the one-of-each rule; never what one
+	-- of your other accounts has asked for or could use
+	local function sellable(kind, it)
+		if kind == "abilities" and not GS.sellSkills then return false end
+		return legendary(it) or rank(it) <= (RANK[GS.sellBelow] or 1)
+	end
 	local function sells(kind, key, it)
-		if rank(it) > (RANK[GS.sellMost] or 1) or kind == "abilities" and not GS.sellSkills then return false end
+		if not sellable(kind, it) then return false end
 		return not (E.promised and E.promised(kind, key, it)) and E.spare(kind, key, it) and E.wantedBy(kind, it) == nil
+			and not (E.askedFor and E.askedFor(it.UniqueItemID))
 	end
 	E.willSell = function(kind, it)
 		if not GS.sellAuto then return false end
@@ -5081,8 +5224,8 @@ do
 		for _, k in ipairs({ KINDS[1], KINDS[2], KINDS[3], { "abilities", "ability" } }) do
 			for key, it in pairs(b[k[1]] or {}) do
 				if E.promised and k[1] ~= "abilities" and E.promised(k[1], key, it) then kept += 1
-				elseif id(key) and rank(it) <= (RANK[GS.sellMost] or 1) and (k[1] ~= "abilities" or GS.sellSkills) and E.spare(k[1], key, it) then
-					if E.wantedBy(k[1], it) then kept += 1
+				elseif id(key) and sellable(k[1], it) and E.spare(k[1], key, it) then
+					if E.wantedBy(k[1], it) or E.askedFor and E.askedFor(it.UniqueItemID) then kept += 1
 					else
 						-- the game wants each one as "number:its own id"; plain numbers are ignored without a word
 						table.insert(out[k[2]], ("%d:%s"):format(id(key), type(it.UniqueItemID) == "string" and it.UniqueItemID ~= "" and it.UniqueItemID or "none"))
@@ -5601,10 +5744,20 @@ do
 		return #t == 0 and "nothing" or #t <= 3 and table.concat(t, ", ") or table.concat(t, ", ", 1, 3) .. " and " .. (#t - 3) .. " more"
 	end
 	-- would it help one of your other accounts, playing right now or not? Then it isn't sold.
+	-- has one of your other accounts asked this one for it?
+	E.askedFor = function(u)
+		if not u or not GS.shareItems then return false end
+		for _, o in ipairs(E.bags()) do
+			if type(o.ask) == "table" then for _, w in ipairs(o.ask) do if w.to == LocalPlayer.UserId and w.u == u then return true end end end
+		end
+		return false
+	end
 	E.wantedBy = function(kind, it)
 		if not GS.shareItems then return nil end
 		local lv = tonumber(it.levelReq) or 0
 		for _, o in ipairs(E.bags()) do
+			-- a legendary they don't have one of yet, whatever it's worth to them today
+			if E.isLegend(it) and type(o.legend) == "table" and not o.legend[it.name] then return o end
 			-- (also what they'll only grow into: a weapon five levels up can be their next one)
 			if lv <= (o.level or 0) + (kind == "abilities" and 6 or 10) then
 				if kind ~= "abilities" then
@@ -5634,7 +5787,8 @@ do
 		end
 		local own = E.ownSkills(true)
 		local d = { v = 1, id = LocalPlayer.UserId, name = LocalPlayer.Name, t = os.time(), level = E.stat("Level"), class = E.class(), side = E.side(), items = {}, best = {}, skills = {}, has = {},
-			mend = E.mendOf(own), mendBest = 0, third = 0, ask = ask, give = give, wants = GS.shareItems }
+			mend = E.mendOf(own), mendBest = 0, third = 0, ask = ask, give = give, wants = GS.shareItems, legend = {} }
+		for _, box in pairs(b) do if type(box) == "table" then for _, it in pairs(box) do if type(it) == "table" and it.name and E.isLegend(it) then d.legend[it.name] = true end end end end
 		for _, k in ipairs(KINDS) do
 			if k[1] ~= "abilities" then local x, y = E.bestOwned(k[1]) if x then d.best[k[1]] = { x, y } end end
 			for key, it in pairs(b[k[1]] or {}) do
@@ -5662,6 +5816,10 @@ do
 
 	-- what others have lying around that would help this account, best first
 	local tried, triedFor = {}, nil                           -- what one more skill would bring, worked out once per skill
+	local function ownsLegend(name)
+		for _, box in pairs(E.bagNow() or {}) do if type(box) == "table" then for _, it in pairs(box) do if type(it) == "table" and it.name == name then return true end end end end
+		return false
+	end
 	local function wishes()
 		local out = {}
 		local level = E.stat("Level")
@@ -5678,7 +5836,9 @@ do
 		local fresh = 0
 		for _, o in ipairs(E.matesHere()) do
 			for _, it in ipairs(o.items) do
-				if (tonumber(it.levelReq) or 0) <= level and (failed[it.u] or 0) < os.clock() then
+				-- a legendary of which this account has none: wanted whatever it's worth today, and also before its level
+				local legend = E.isLegend(it) and not ownsLegend(it.name)
+				if (legend or (tonumber(it.levelReq) or 0) <= level) and (failed[it.u] or 0) < os.clock() then
 					local gain
 					if it.k ~= "abilities" then
 						local _, mine = E.bestOwned(it.k)
@@ -5700,6 +5860,7 @@ do
 						elseif i.kind == "heal" then gain = not kinds.heal and (E.isMage() or E.isGuardian()) and 1 or nil end
 					end
 					local slot = it.k == "abilities" and "abilities" .. E.skill(it.name).kind or it.k
+					if legend and not gain then gain, slot = 0.5, "legend " .. it.name end
 					if gain and (not best[slot] or gain > best[slot].gain) then best[slot] = { to = o.id, u = it.u, k = it.k, n = it.n, name = it.name, gain = math.min(gain, 9) } end
 				end
 			end
@@ -6637,14 +6798,15 @@ do
 		if R and hrp then R.pulls[#R.pulls + 1] = { x = math.floor(hrp.Position.X), z = math.floor(hrp.Position.Z), far = math.floor(far), what = what, t = r1(os.clock() - R.clock) } end
 	end
 	E.onHurt = function(loss, pos)
+		local k = E.struckBy and E.struckBy(pos)
+		if k and k.at and not k.swing and E.noteHit then E.noteHit(k.name, os.clock() - k.at) end
 		if not R then return end
-		local _, k = E.hot(pos)
 		-- what's gone off here in the last second, then who's close enough to swing, then who shoots and can see you
 		local by = k and k.name or E.lately and E.lately(pos)
 		if not by then
 			local near, d, far, fd = nil, 15, nil, 95
 			for _, f in ipairs(E.foes(0.2)) do
-				local x = (f.pos - pos).Magnitude
+				local x = ((f.big and E.bodyPoint(f, pos) or f.pos) - pos).Magnitude
 				local style = f.m:FindFirstChild("enemyStyle")
 				if style and style.Value == "ranged" then if x < fd then far, fd = f.m.Name, x end elseif x < d then near, d = f.m.Name, x end
 			end
@@ -7994,10 +8156,11 @@ local function buildCombat(cols)
 	local gu = Card(cols[1], "Guardian", 4)
 	SubLabel(gu, 1, "The one in front: gathers the enemies, pulls them in with taunts, takes them off the others, and puts its barrier up when the group arrives. Gear goes by health, points go into stamina. Pick it above, or put most of your points into stamina.")
 
-	local w = Card(cols[1], "Warrior", 3)
+	local w = Card(cols[1], "Warrior", 4)
 	Flag(w, 1, true, "Float Over Enemies", "Walks up, then rises just out of their reach once close, and swings from there", "float")
-	Num(w, 2, false, { "Height (studs)", 3, 10, GS.floatHeight, "", 1 }, "floatHeight")
-	SubLabel(w, 3, "When your hits don't arrive from up there it comes down bit by bit. If the server won't have it, it fights on the ground.")
+	Flag(w, 2, false, "Float Over Bosses", "Off: against a boss it stays on the ground, also when it floats over everything else", "floatBoss")
+	Num(w, 3, false, { "Height (studs)", 3, 10, GS.floatHeight, "", 1 }, "floatHeight")
+	SubLabel(w, 4, "When your hits don't arrive from up there it comes down bit by bit. If the server won't have it, it fights on the ground. Never over a giant boss whose body reaches up to where you stand.")
 
 	local v = Card(cols[2], "Moving", 1)
 	Num(v, 1, true, { "Walk Speed", 16, 20, GS.walkSpeed, "", 1 }, "walkSpeed")
@@ -8096,13 +8259,13 @@ local function buildGear(cols)
 
 	local s = Card(cols[2], "Selling", 1)
 	Flag(s, 1, true, "Auto Sell", "In the lobby: sells what you can do without, going by what an item is without its upgrades", "sellAuto")
-	Pick(s, 2, false, "Sell Up To", GF.RARITIES, "sellMost", 150)
+	Pick(s, 2, false, "Sell Up To", GF.SELL_UP_TO, "sellBelow", 150)
 	Flag(s, 3, false, "Abilities Too", "Keeps what you'd use alone or in a group, the best of every kind and your next best attacks", "sellSkills")
 	StatusRow(s, 4, false, "Would Sell", 0.5, function() return GF.junkText end)
 	ButtonRow(s, 5, { { "Look First", "scan", false, GF.lookJunk }, { "Sell Now", "tag", true, E.sellJunk, true } })
 	TextBlock(s, 6, 1, function() return GF.junkNames end)
 	StatusRow(s, 7, false, "Last", 0.5, function() return GF.sellText end)
-	SubLabel(s, 8, "Goes by what an item is without its upgrades, against what you can wear at your level. Kept: what you wear, anything better in itself or once fully upgraded, also for a higher level, and what one of your other accounts could use. Sold items are gone for good.")
+	SubLabel(s, 8, "Goes by stats, not rarity: what an item is without its upgrades and fully upgraded, against what you wear and can wear at your level. Kept: anything better, also for a higher level. Of every legendary each account keeps one; spare copies first go to one of your accounts that has none. Before anything is sold your other accounts get to ask for it, and what they ask for is traded, never sold. Sold items are gone for good.")
 
 	local sh = Card(cols[2], "Between Your Accounts", 3)
 	Flag(sh, 1, true, "Share Items", "In the lobby: accounts on this PC ask each other for what makes them stronger and hand it over in a trade", "shareItems")
