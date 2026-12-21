@@ -26,32 +26,29 @@ The loader checks which game you're in (`game.GameId`, falling back to `game.Pla
 
 ```
 loader.lua            entry point: picks the project for the current game
-adam/
+adam/  eve/  abel/  cain/  seth/  enos/  kenan/
   main.lua            the project's script
-  assets/             images only Adam uses (the hand)
-eve/
-  main.lua            Eve's script (uses only shared assets)
-abel/
-  main.lua            Abel's script (uses only shared assets)
-cain/
-  main.lua            Cain's script (uses only shared assets)
-seth/
-  main.lua            Seth's script (uses only shared assets)
-enos/
-  main.lua            Enos's script (uses only shared assets)
-kenan/
-  main.lua            Kenan's script (uses only shared assets)
+  assets/             its painting: painting.jpg for the home screen, painting-dim.jpg behind the pages
 tools/
   dumper.lua          full-game dumper (not a project; run it on its own)
   decompiler.lua      Luau decompiler + disassembler (bytecode v3-14), used by the dumper
+  ui/                 the window every project shares, and port.py, which puts it into each main.lua
   loadout_builder.lua Deadline: puts a solved weapon build on a loadout slot (buys missing parts with credits)
 shared/
   assets/
     glow.png          soft radial glow
     icons/            Lucide icons, named as on lucide.dev (chevron-down.png, ...)
+    ui/               the window's dark edges and film grain
+    fonts/            Eden Sans and Eden Script (cuts of Inter and Pinyon Script)
 ```
 
 Assets are downloaded on first run and cached in your executor's workspace under `GardenOfEden/`, mirroring these paths, so a shared icon is downloaded once for every project.
+
+## The window
+
+All projects have the same window. The home screen shows a painting of the script's namesake with the tabs along the bottom; opening a tab dims the painting, moves the tabs to the left and shows the page. **Right Shift** hides and shows it, the square button changes its size, the title bar drags it, and the box at the top finds any setting by name. *Reset to defaults* under a page's title puts that page's settings back.
+
+It's written once, in `tools/ui/`: `top.lua` (window, painting, controls), `panel.lua` (sections and rows), `tail.lua` (tabs, pages, home screen, search) and `own.lua` (the few pieces only one project has). After changing one of them run `python tools/ui/port.py`, which puts them into every `main.lua`; running it again changes nothing. `tools/ui/make/` holds the scripts that made the fonts and pictures. Paintings, fonts and icons are credited in [CREDITS.md](CREDITS.md).
 
 ## Tools
 
@@ -75,7 +72,7 @@ Output goes to `GardenOfEden/dumps/<PlaceId>_<time>/` in the executor's workspac
 
 ## Adding a project
 
-1. Make a folder: `myproject/main.lua`, plus `myproject/assets/` for images only it uses.
+1. Make a folder: `myproject/main.lua`, plus `myproject/assets/` with its painting and any other image only it uses.
 2. Reuse anything in `shared/assets/`; put new images there if another project could use them.
 3. Register it in `PROJECTS` in `loader.lua` with its game's `gameIds` (and `placeIds` if needed).
 

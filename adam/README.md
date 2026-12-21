@@ -10,4 +10,4 @@ Needs an executor with `getcustomasset`, `writefile`, `isfile`, `makefolder` (sU
 
 **Tabs:** Farm (auto orbs, gems, rebirth, races, hoops, chests) · Shop (crystals, daily rewards, codes) · Pets & Trails (duplicate, evolve, sell by rarity) · World (teleports, player ESP) · Settings (walk speed, jump power, anti-AFK, anti-ragdoll, rejoin).
 
-Uses `adam/assets/hand.png`, `adam/assets/hand-mask.png`, plus `shared/assets/glow.png` and icons from `shared/assets/icons/`.
+Its painting is in `adam/assets/`; everything else comes from `shared/assets/`.

@@ -1,6 +1,6 @@
 # Kenan
 
-Dungeon Quest (GameId 9931749389: lobby 77649408247578, dungeons 85776757589518). `main.lua` is the whole project; it uses only shared assets.
+Dungeon Quest (GameId 9931749389: lobby 77649408247578, dungeons 85776757589518). `main.lua` is the whole project; its painting is in `assets/`, everything else comes from `shared/assets/`.
 
 Right Shift hides and shows the window, F4 turns the farm on and off (both can be changed in Misc). It doesn't farm until you switch that on. Better gear is put on and upgraded, and in the lobby what you can do without is sold, by itself; each has its switch in Gear.
 
