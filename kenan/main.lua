@@ -1870,8 +1870,10 @@ do
 	-- seconds and hit after five). How old each one was whenever it hurt somebody is kept, in every dungeon and between
 	-- runs: once older than any hit it has ever made, plus a margin, it's walked through like open ground.
 	local HITS = CACHE .. "/kenan/attackhits.json"
-	-- measured in The Underworld: the finger blasts strike just under a second in, the punch lines four to six seconds in
-	local hitAge = { fingerBlastHit = { n = 2, first = 0.9, last = 0.95 }, azrallikPunchSpread = { n = 3, first = 4, last = 6.2 } }
+	-- measured in The Underworld (54 hits): finger blasts strike at 0.9 s and live 4.4; the side beams at 1.35 s and live 3.5;
+	-- the punch lines go on striking from 4 s until they're gone at 15, so they're never walked through
+	local hitAge = { fingerBlastHit = { n = 7, first = 0.9, last = 1.1 }, horizontalBeam = { n = 10, first = 1.3, last = 1.45 },
+		azrallikPunchSpread = { n = 18, first = 4, last = 15 } }
 	pcall(function() local d = isfile(HITS) and HttpService:JSONDecode(readfile(HITS)) if type(d) == "table" then for k, v in pairs(d) do hitAge[k] = v end end end)
 	local hitsSaved = 0
 	E.noteHit = function(name, age)
