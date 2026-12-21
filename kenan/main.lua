@@ -1319,7 +1319,12 @@ do
 		return math.deg(math.acos(math.clamp(l.Unit:Dot(d.Unit), -1, 1)))
 	end
 	-- looking at it, and has been for long enough that the server knows
-	E.aimed = function(p) return E.offBy(p) < 7 and os.clock() - alignedAt >= 0.15 end
+	-- (`tight`: how many degrees off still hits; a narrow skill far away needs it exact)
+	local fineAt = 0
+	E.aimed = function(p, tight)
+		tight = tight or 7
+		return E.offBy(p) < tight and os.clock() - (tight < 5 and fineAt or alignedAt) >= (tight < 5 and 0.12 or 0.15)
+	end
 	-- Measured in the game: setting the body's direction every frame holds it in place, it can't take a step (0.4 studs instead of
 	-- 9). The engine's own orientation constraint turns it just as exactly and leaves the walking alone.
 	local turner, turnAt, turnFor
@@ -1339,7 +1344,9 @@ do
 	local function keepLooking(hum, hrp, now)
 		if aimP and now < aimTill then
 			if not held then held = true; hum.AutoRotate = false end
-			if E.offBy(aimP) > 7 then alignedAt = now end
+			local off = E.offBy(aimP)
+			if off > 7 then alignedAt = now end
+			if off > 2.5 then fineAt = now end
 			if not goalAt then
 				local pos = hrp.Position
 				local d = (aimP - pos) * flat
@@ -1347,7 +1354,7 @@ do
 			else letTurn() end
 		else
 			aimP = nil
-			alignedAt = now
+			alignedAt, fineAt = now, now
 			letTurn()
 			if held then held = false; hum.AutoRotate = true end
 		end
@@ -1867,29 +1874,52 @@ do
 	end)
 	local marks, zones = {}, {}                             -- part -> when it came; places the game calls safe
 	local WARNING = 1.1                                     -- about how long a mark is shown before it hits
-	-- Many attacks stay in the world long after they've struck (one boss's lines lie across the whole room for fifteen
-	-- seconds and hit after five). How old each one was whenever it hurt somebody is kept, in every dungeon and between
-	-- runs: once older than any hit it has ever made, plus a margin, it's walked through like open ground.
-	local HITS = CACHE .. "/kenan/attackhits.json"
-	-- measured in The Underworld (54 hits): finger blasts strike at 0.9 s and live 4.4; the side beams at 1.35 s and live 3.5;
-	-- the punch lines go on striking from 4 s until they're gone at 15, so they're never walked through
-	local hitAge = { fingerBlastHit = { n = 7, first = 0.9, last = 1.1 }, horizontalBeam = { n = 10, first = 1.3, last = 1.45 },
-		azrallikPunchSpread = { n = 18, first = 4, last = 15 } }
-	pcall(function() local d = isfile(HITS) and HttpService:JSONDecode(readfile(HITS)) if type(d) == "table" then for k, v in pairs(d) do hitAge[k] = v end end end)
-	local hitsSaved = 0
-	E.noteHit = function(name, age)
-		if not name or age < 0 or age > 30 then return end
-		local h = hitAge[name] or { n = 0, last = 0, first = age }
-		h.n += 1
-		h.last = math.max(h.last, age)
-		h.first = math.min(h.first or age, age)
-		hitAge[name] = h
-		if os.clock() - hitsSaved > 5 then hitsSaved = os.clock() pcall(writefile, HITS, HttpService:JSONEncode(hitAge)) end
+	-- When each attack strikes, in seconds after it appears. Most stay in the world long after (one boss's lines lie across the
+	-- whole room for fifteen seconds and strike once, at 0.83), some strike again further out without showing it. `r`: such a
+	-- second strike, that many studs around it. Learned from every hit taken, shared by the accounts of this PC, and kept.
+	-- The ones below are measured in The Underworld, from 124 hits.
+	local STRIKES = CACHE .. "/kenan/strikes.json"
+	local strikes = { fingerBlastHit = { { t = 0.93, n = 9 }, { t = 1.87, r = 22, n = 9 } }, azrallikPunchSpread = { { t = 0.83, n = 9 } },
+		horizontalBeam = { { t = 1.35, n = 9 } }, npcMageSpikes = { { t = 1.2, n = 9 } }, overgrowthSpikes = { { t = 0.12, n = 9 } }, spikePrecast = { { t = 0.74, n = 9 } } }
+	local TELLS = { "precast", "indicator", "telegraph", "warning", "castmark" }      -- models that only announce something
+	local samples, savedAt = {}, 0
+	local function addStrike(name, t, r, n)
+		local l = strikes[name]
+		if not l then l = {} strikes[name] = l end
+		for _, s in ipairs(l) do if (s.r ~= nil) == (r ~= nil) and math.abs(s.t - t) < 0.15 then s.n = math.max(s.n, n); if r then s.r = math.max(s.r, r) end return end end
+		l[#l + 1] = { t = t, r = r, n = n }
 	end
-	E.hitAge = function(name) return hitAge[name] end
-	local function spent(k, age)
-		local h = hitAge[k.name]
-		return h ~= nil and h.n >= 2 and age > h.last + 0.8
+	pcall(function()
+		local d = isfile(STRIKES) and HttpService:JSONDecode(readfile(STRIKES))
+		for name, l in pairs(type(d) == "table" and d or {}) do for _, s in ipairs(l) do if tonumber(s.t) then addStrike(name, s.t, tonumber(s.r), tonumber(s.n) or 2) end end end
+	end)
+	-- a hit nothing known explains: twice at the same age (four times when nothing showed it) and it's a strike of that attack
+	E.noteHit = function(name, age, dist)
+		if not name or age < 0 or age > 15 then return end
+		local key = name .. (dist and "~" or "")
+		local l = samples[key] or {}
+		samples[key] = l
+		l[#l + 1] = { age, dist or 0 }
+		if #l > 30 then table.remove(l, 1) end
+		local n, sum, far = 0, 0, 0
+		for _, x in ipairs(l) do if math.abs(x[1] - age) < 0.12 then n += 1; sum += x[1]; far = math.max(far, x[2]) end end
+		if n < (dist and 4 or 2) then return end
+		addStrike(name, math.floor(sum / n * 100 + 0.5) / 100, dist and math.min(math.ceil(far), 40) or nil, n)
+		if os.clock() - savedAt > 5 then savedAt = os.clock() pcall(writefile, STRIKES, HttpService:JSONEncode(strikes)) end
+	end
+	E.strikesOf = function(name) return strikes[name] end
+	-- the next strike of a mark at that age: when, or nil when it isn't known; and whether they're all over
+	local function upcoming(k, age)
+		local l = strikes[k.name]
+		local known, soon = false, nil
+		for _, s in ipairs(l or {}) do
+			if not s.r then
+				known = true
+				local till = s.t < 0.3 and s.t + 0.5 or s.t + 0.3
+				if age < till and (not soon or s.t < soon) then soon = s.t end
+			end
+		end
+		return soon, known and not soon
 	end
 	local function size2(o)
 		local s = { o.Size.X, o.Size.Y, o.Size.Z }
@@ -1917,6 +1947,10 @@ do
 			-- players' skills have such parts too; the game keeps those apart by name
 			if mine[hn] and not enemyMade[hn] then return end
 			add(hit)
+		elseif holder ~= Workspace and enemyMade[hn] and not mine[hn] and n ~= "primarypart" and o.Transparency < 1 and not o.CanCollide and math.max(o.Size.X, o.Size.Z) >= 5 then
+			-- an enemy's model that's there to announce an attack, whatever its parts are called
+			local low = string.lower(hn)
+			for _, w in ipairs(TELLS) do if string.find(low, w, 1, true) and not string.find(low, "minion", 1, true) then add(false) break end end
 		elseif (holder == Workspace or hn == "WinterBossFX") and not mine[o.Name] and o.Anchored and not o.CanCollide and o.Material == Enum.Material.Neon then
 			local a, b = size2(o)
 			if a >= (holder == Workspace and 6 or 2) and b <= 160 then add(false) end
@@ -1966,7 +2000,7 @@ do
 		for p, k in pairs(marks) do
 			if not p.Parent or not p:IsDescendantOf(Workspace) or now - k.at > 12 then
 				-- a warning that's just gone is when it hits: the place stays dangerous for a moment longer
-				if not k.exact and k.last and now - k.at < 6 then
+				if not k.exact and k.last and now - k.at < 6 and not select(2, upcoming(k, now - k.at)) then
 					k.gone = k.gone or now
 					if now - k.gone < 0.45 then act[#act + 1] = { ghost = k.last, k = k, c = k.pos, rad = k.last.Size.Magnitude / 2 + 14 } else marks[p] = nil end
 				else marks[p] = nil end
@@ -1979,7 +2013,14 @@ do
 					k.pos, k.seen = p.Position, now
 				end
 				local a = { p = p, k = k, c = p.Position, rad = p.Size.Magnitude / 2 + 14 }
-				if spent(k, now - k.at) then done[#done + 1] = a else act[#act + 1] = a end
+				local age = now - k.at
+				local soon, over_ = upcoming(k, age)
+				a.strike = soon
+				if over_ then done[#done + 1] = a else act[#act + 1] = a end
+				-- the strikes nothing shows, further out
+				if k.exact then for _, s in ipairs(strikes[k.name] or {}) do
+					if s.r and age < s.t + 0.2 then act[#act + 1] = { ring = true, k = { name = k.name, at = k.at, exact = false, v = Vector3.zero, ring = true }, strike = s.t, c = p.Position, rad = s.r + 20, r = s.r + 2 } end
+				end end
 			end
 		end
 		if GS.dodgeSwings then
@@ -2026,6 +2067,12 @@ do
 		if (a.c - pos).Magnitude > a.rad then return nil end
 		if a.ghost then return inside(a.ghost, a.k, pos) end
 		if a.p then return a.p.Parent and inside(a.p, a.k, pos) or nil end
+		if a.ring then
+			local d = pos - a.c
+			local f = d * flat
+			if f.Magnitude > a.r or math.abs(d.Y) > 16 then return nil end
+			return { { f.Magnitude, a.r, f.Magnitude > 0.1 and f.Unit or X }, { d.Y, 16, Y, true } }
+		end
 		if a.parts then
 			local d = pos - E.bodyPoint({ big = true, parts = a.parts, pos = a.c }, pos)
 			if (d * flat).Magnitude > a.r or math.abs(d.Y) > a.r + 3 then return nil end
@@ -2041,7 +2088,7 @@ do
 			local v = a.k.v
 			if v.Magnitude <= 2 then
 				local axes = within(a, pos)
-				if axes then return axes, a.k end
+				if axes and not (t and a.strike and a.strike >= 0.3 and a.strike - (os.clock() - a.k.at) < t - 0.25) then return axes, a.k, a end
 			elseif t then
 				local axes = within(a, pos - v * t)
 				if axes then return axes, a.k end
@@ -2054,12 +2101,42 @@ do
 		end
 		return nil
 	end
-	-- which attack covers this place, also one that counts as over already: for learning when it really hits
-	E.struckBy = function(pos)
-		local axes, k = E.hot(pos)
-		if axes then return k end
-		for _, a in ipairs(done) do if within(a, pos) then return a.k end end
-		return nil
+	-- how many strikes would still hit somebody who gets to a place `t` seconds from now and stays
+	E.load = function(pos, t)
+		local n, now = 0, os.clock()
+		for _, a in ipairs(scan()) do
+			local v = a.k.v
+			if v.Magnitude > 2 then if within(a, pos - v * (t or 0)) then n += 1 end
+			elseif within(a, pos) and not (t and a.strike and a.strike >= 0.3 and a.strike - (now - a.k.at) < t - 0.2) then n += 1 end
+		end
+		return n
+	end
+	-- What just struck here, for naming it and learning from it: first what's known to strike at that age, then the only
+	-- thing that covers the place, then (nothing shows it) the youngest attack close by.
+	E.struckBy = function(pos, learn)
+		local now = os.clock()
+		scan()
+		local cover, seen, names = nil, {}, 0
+		local young, yd
+		for _, list in ipairs({ act, done }) do
+			for _, a in ipairs(list) do
+				local age = now - a.k.at
+				if within(a, pos) then
+					if a.k.swing or a.k.v.Magnitude > 2 then return a.k end
+					for _, s in ipairs(strikes[a.k.name] or {}) do if (s.r ~= nil) == (a.ring == true) and math.abs(s.t - age) < 0.2 then return a.k end end
+					if not a.ring and not seen[a.k.name] then seen[a.k.name] = true; names += 1; cover = a.k end
+				end
+				if a.p and age < 4 and a.k.v.Magnitude <= 2 then
+					local d = ((pos - a.c) * flat).Magnitude
+					if d < 40 and (not young or a.k.at > young.at + 0.05 or math.abs(a.k.at - young.at) <= 0.05 and d < yd) then young, yd = a.k, d end
+				end
+			end
+		end
+		if learn then
+			if names == 1 then E.noteHit(cover.name, now - cover.at)
+			elseif names == 0 and young then E.noteHit(young.name, now - young.at, yd) end
+		end
+		return cover
 	end
 	-- the shortest way out of an attack you're standing in, or nil. `air`: upwards counts too
 	E.wayOut = function(pos, air)
@@ -2089,10 +2166,17 @@ do
 		local axes, k = E.hot(pos)
 		if not axes then esc = nil return nil end
 		local now, speed = os.clock(), E.speed()
-		local h = hitAge[k.name]
-		local left = k.swing and math.max(0.45 - (now - k.at), 0) or h and h.n >= 2 and math.max(h.first - (now - k.at), 0)
-			or k.exact and 0.25 or math.max(WARNING - (now - k.at), 0)
-		if esc and now - esc.at < 0.6 and ((esc.to - pos) * flat).Magnitude > 1 and not E.hot(esc.to, 0.2) then return esc.to, left end
+		-- the first of all the strikes that reach here
+		local left
+		for _, a in ipairs(scan()) do
+			if a.k.v.Magnitude > 2 or within(a, pos) then
+				local age = now - a.k.at
+				local l = a.k.swing and math.max(0.45 - age, 0) or a.strike and math.max(a.strike - age, 0) or a.k.exact and 0.25 or math.max(WARNING - age, 0)
+				if within(a, pos) and (not left or l < left) then left = l end
+			end
+		end
+		left = left or 0.25
+		if esc and now - esc.at < 0.6 and ((esc.to - pos) * flat).Magnitude > 1 and E.load(esc.to, ((esc.to - pos) * flat).Magnitude / speed) <= esc.n then return esc.to, left end
 		local near = {}
 		for _, f in ipairs(E.foes(0.2)) do if ((f.pos - pos) * flat).Magnitude < 45 then near[#near + 1] = f.pos end end
 		local c = {}
@@ -2101,27 +2185,34 @@ do
 			local far = d.Magnitude
 			if far < 0.5 then return end
 			local cost = far
-			if E.hot(to, far / speed) or E.hot(to) then cost += 200 end
+			-- every strike it would still be under counts: when they can't all be got away from, the fewest
+			local n = E.load(to, far / speed)
+			cost += n * 90
 			for _, x in ipairs({ 0.35, 0.7 }) do if E.hot(pos + d * x, far * x / speed) then cost += 4 end end
 			for _, p in ipairs(near) do local x = ((p - to) * flat).Magnitude if x < 11 then cost += (11 - x) * 2 end end
-			c[#c + 1] = { to = to, cost = cost }
+			c[#c + 1] = { to = to, cost = cost, n = n }
 		end
 		local short = E.wayOut(pos)
 		if short then add(short) end
-		for _, far in ipairs({ 4, 7, 11, 16, 23, 32 }) do
+		for _, far in ipairs({ 4, 7, 11, 16, 23, 32, 42 }) do
 			for i = 0, 11 do
 				local a = i * math.pi / 6 + far
 				add(pos + Vector3.new(math.cos(a) * far, 0, math.sin(a) * far))
 			end
 		end
 		table.sort(c, function(a, b) return a.cost < b.cost end)
-		for i = 1, math.min(#c, 14) do
+		local stay = E.load(pos, 0) * 90
+		for i = 1, math.min(#c, 20) do
+			if c[i].cost > stay + 60 then break end
 			if E.open(pos, c[i].to) then
-				esc = { to = c[i].to, at = now }
+				esc = { to = c[i].to, at = now, n = c[i].n }
 				return esc.to, left
 			end
 		end
-		return short or pos, left
+		-- nothing's better than here: no use running in circles, the fight goes on
+		if short and E.load(short, ((short - pos) * flat).Magnitude / speed) < E.load(pos, 0) then return short, left end
+		esc = nil
+		return nil
 	end
 	-- the nearest place the game marks as safe, while there is one
 	E.safeZone = function(pos)
@@ -2252,9 +2343,42 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		end
 		return boxes[(string.gsub(string.lower(name), "[^%a]", ""))]
 	end
+	-- The exact area of a skill. The game keeps a hit box for about eighty of them and puts it down relative to the caster the
+	-- moment it's cast: how far ahead it begins and ends, how far to each side, how low and how high. Checked in the game: of
+	-- what stood inside, all but one were hit, and up to a stud and a half beside it as well.
+	local areas
+	local function areaOf(name)
+		if not areas then
+			areas = {}
+			local f = ReplicatedStorage:FindFirstChild("projectiles")
+			for _, o in ipairs(f and f:GetDescendants() or {}) do
+				if o:IsA("BasePart") and string.lower(o.Name) == "hitbox" and o.Parent:IsA("Model") then
+					pcall(function()
+						local key = string.gsub(string.gsub(string.lower(o.Parent.Name), "[^%a]", ""), "hitbox$", "")
+						local main = o.Parent.PrimaryPart
+						local rel = (main and main.CFrame or o.Parent:GetPivot()):ToObjectSpace(o.CFrame)
+						local h, r, u, l = o.Size / 2, rel.RightVector, rel.UpVector, rel.LookVector
+						local ball = false
+						pcall(function() ball = o.Shape.Name == "Ball" end)
+						local function half(n)
+							local a = n == 1 and "X" or n == 2 and "Y" or "Z"
+							return ball and h.X or math.abs(r[a]) * h.X + math.abs(u[a]) * h.Y + math.abs(l[a]) * h.Z
+						end
+						local a = { mid = -rel.Position.Z, up = rel.Position.Y, wide = half(1), tall = half(2), deep = half(3), ball = ball or nil }
+						if not areas[key] or areas[key].wide < a.wide then areas[key] = a end
+					end)
+				end
+			end
+		end
+		local key = string.gsub(string.lower(name), "[^%a]", "")
+		return areas[key] or areas[(string.gsub(key, "s$", ""))]
+	end
+	-- how long after the cast it strikes, for those that take a moment (the others: at once)
+	local STRIKES = { ["Earth Clap"] = 0.85, ["Berserk"] = 0.6, ["Fire Bomb"] = 1.6 }
 	-- the game's own words about your skills, from your inventory (it fills in by itself)
 	E.words = {}
 	local infos = {}
+	E.forgetAreas = function() areas = nil table.clear(infos) end
 	-- everything there is to know about a skill; `tool` is the one in your backpack, or the game's original
 	E.skill = function(name, tool)
 		local i = infos[name]
@@ -2296,6 +2420,18 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 			if i.shape == "hunt" then i.shape = "line" end
 			i.front = true
 		end
+		i.strikes = STRIKES[name] or 0.15
+		local g = i.kind == "spell" and areaOf(name)
+		if g and g.mid >= 3 then
+			-- in front of you, whatever it's called: from just behind you or some way ahead to its far end
+			i.shape, i.front, i.exact, i.known = "line", true, true, true
+			i.from, i.reach, i.width, i.mid = g.mid - g.deep, g.mid + g.deep, g.wide, g.mid
+			i.low, i.high, i.ball = g.up - g.tall, g.up + g.tall, g.ball
+			return i
+		elseif g and i.shape == "around" and math.abs(g.mid) < 3 and g.wide >= 4 then
+			i.exact, i.reach, i.low, i.high = true, math.floor((g.wide + g.deep) / 2), g.up - g.tall, g.up + g.tall
+			return i
+		end
 		local box = i.kind == "spell" and boxOf(name)
 		if box and box >= 8 and box <= 120 then
 			if i.shape == "around" then i.reach = math.floor(box / 2) elseif i.shape == "spot" then i.width = math.floor(box / 2) end
@@ -2325,6 +2461,7 @@ Solar Beam=S40/15;Soul Drain=S40/15;Spirit Bomb=S25/15;Vortex Grenade=S40/14;Wat
 		if GF.markDirty then GF.markDirty() end
 	end
 	E.reachOf = function(i)
+		if i.exact then return i.reach end                    -- known to the stud: nothing to learn
 		local r = fit[i.name]
 		return r and (i.shape == "spot" and r or math.max(r, i.reach * 0.6)) or i.reach
 	end
@@ -3215,6 +3352,7 @@ do
 	local shifts, tries = { -6, 6, -11, 11 }, {}
 	local function judge(list)
 		local c = pending
+		if c and c.i.exact and os.clock() - c.at > 3 then pending = nil return end
 		if not c or os.clock() - c.at < math.max(c.i.late or 1.6, (c.i.lasts or 0) + 0.9) then return end
 		pending = nil
 		if #Players:GetPlayers() > 1 then return end
@@ -3230,11 +3368,12 @@ do
 				end
 				-- still hits from near the edge: try a little further next time
 				local r = E.reachOf(c.i)
-				if c.i.shape ~= "spot" and c.still and c.d > r - 2.5 and r < c.i.reach * 1.2 then E.setFit(c.name, r + 1) end
+				if c.i.shape ~= "spot" and not c.i.exact and c.still and c.d > r - 2.5 and r < c.i.reach * 1.2 then E.setFit(c.name, r + 1) end
 			end
 			return
 		end
 		if (focus.m == c.m and focus.shots > 4) then return end   -- an enemy nothing hurts says nothing about your skills
+		if c.i.exact then return end
 		misses[c.name] = (misses[c.name] or 0) + 1
 		if misses[c.name] < 2 then return end
 		misses[c.name] = 0
@@ -3258,33 +3397,82 @@ do
 		local w = useful(f, i)
 		return f.m == focus.m and w * 1.2 or w
 	end
+	-- Is an enemy inside the area when it strikes? Judged where it will be by then: they walk on while the skill winds up.
+	-- Counts in full when it's inside both now and then, in part when only one of them holds.
+	E.aheadOf = function(g, pos, sec)
+		local v = g.vel or Vector3.zero
+		if sec < 0.1 or v.Magnitude < 2 then return g.pos end
+		local to = g.pos + v * math.min(sec, 1)
+		-- they stop in front of you, not behind you
+		local was, now_ = (g.pos - pos) * flat, (to - pos) * flat
+		if was.Magnitude > 4 and (now_.Magnitude < 4 or was:Dot(now_) < 0) then to = pos + was.Unit * 4 + Vector3.new(0, g.pos.Y - pos.Y, 0) end
+		return to
+	end
+	E.covers = function(i, r, w, pos, dir, p)
+		if i.low and (pos.Y + i.low > p.Y + 2.5 or pos.Y + i.high < p.Y - 3) then return false end        -- over or under it
+		local x, z = p.X - pos.X, p.Z - pos.Z
+		local along, side = x * dir.X + z * dir.Z, math.abs(x * dir.Z - z * dir.X)
+		if i.ball then return (along - i.mid) ^ 2 + side ^ 2 <= (i.ball and i.width + 1.2) ^ 2 end
+		return along >= (i.from or 0) - 1 and along <= r + (i.exact and 1 or 0) and side <= w
+	end
 	local function plan(a, pos, list, main, only)
 		local i = a.i
-		local r, w = E.reachOf(i), i.width + 1.5
+		local r, w = E.reachOf(i), i.width + (i.exact and 1 or 1.5)
 		local best
 		if i.shape == "around" then
 			local sum, n = 0, 0
 			local who = {}
-			for _, f in ipairs(list) do if f.d <= r and math.abs(f.pos.Y - pos.Y) < 14 then sum += worth(f, i); n += 1; who[n] = f.m end end
+			for _, f in ipairs(list) do
+				if f.d <= r + (i.exact and 1 or 0) and math.abs(f.pos.Y - pos.Y) < 14 and not (i.low and (pos.Y + i.low > f.pos.Y + 2.5 or pos.Y + i.high < f.pos.Y - 3)) then sum += worth(f, i); n += 1; who[n] = f.m end
+			end
 			if n > 0 then best = { who = who, sum = sum, n = n, at = main.pos, d = main.d, m = main.m, still = level(main.vel) < 4 } end
+		elseif i.shape == "line" then
+			-- Every direction worth trying: straight at each enemy, and turned so far that it's still caught near the edge, which
+			-- is where a wide one takes in its neighbours. The one that strikes the most wins.
+			local then_, m = {}, math.min(#list, 24)
+			for k = 1, m do then_[k] = E.aheadOf(list[k], pos, i.strikes or 0) end
+			local tries = 0
+			for k = 1, math.min(m, 9) do
+				local f = list[k]
+				local to = (then_[k] - pos) * flat
+				local d = to.Magnitude
+				if (not only or f.m == only) and d > 0.5 and math.min(f.d, d) <= r + 1 and E.sees(pos, f.pos) then
+					local turn = w > 4 and m > 1 and math.min(math.atan2(w * 0.8, math.max(d, 4)), 1) or 0
+					for _, t in ipairs(turn > 0 and { 0, turn, -turn, turn / 2, -turn / 2 } or { 0 }) do
+						local c, s = math.cos(t), math.sin(t)
+						local u = to.Unit
+						local dir = Vector3.new(u.X * c - u.Z * s, 0, u.X * s + u.Z * c)
+						tries += 1
+						local sum, n, hitsIt, who = 0, 0, false, {}
+						for q = 1, m do
+							local g = list[q]
+							local late, soon = E.covers(i, r, w, pos, dir, then_[q]), E.covers(i, r, w, pos, dir, g.pos)
+							if late or soon then
+								sum += worth(g, i) * (late and 0.7 or 0) + worth(g, i) * (soon and 0.3 or 0)
+								if late then n += 1; who[n] = g.m; if g.m == f.m then hitsIt = true end end
+							end
+						end
+						-- (straight at it wins a tie: the middle forgives the most)
+						if n > 0 and hitsIt and (not best or sum > best.sum + (t == 0 and 0 or 0.05)) then
+							best = { who = who, sum = sum, n = n, at = pos + dir * math.max(d, 8) + Vector3.new(0, f.pos.Y - pos.Y, 0), d = f.d, m = f.m, still = level(f.vel or Vector3.zero) < 4,
+								tight = math.clamp(math.deg(math.atan2(w * 0.6, math.max(d, 4))), 2.5, 7), dir = dir }
+						end
+					end
+				end
+			end
 		else
 			for k = 1, math.min(#list, 9) do
 				local f = list[k]
-				local lead = f.pos + (f.vel or Vector3.zero) * 0.2
+				local lead = E.aheadOf(f, pos, math.max(i.strikes or 0, 0.2))
 				local dir = (lead - pos) * flat
 				if (not only or f.m == only) and dir.Magnitude > 0.5 and f.d <= r + (i.shape == "spot" and w or 0) and E.sees(pos, f.pos) then
 					dir = dir.Unit
 					local sum, n, hitsIt, who = 0, 0, false, {}
 					local spot = pos + dir * r
 					for _, g in ipairs(list) do
-						local rel = (g.pos - pos) * flat
+						local p = E.aheadOf(g, pos, math.max(i.strikes or 0, 0.2))
 						local hit
-						if i.shape == "spot" then hit = level(g.pos - spot) <= w
-						elseif i.shape == "hunt" then hit = level(g.pos - f.pos) <= w
-						else
-							local along = rel:Dot(dir)
-							hit = along > -1 and along <= r and level(rel - dir * along) <= w
-						end
+						if i.shape == "spot" then hit = level(p - spot) <= w else hit = level(p - lead) <= w end
 						if hit then sum += worth(g, i); n += 1; who[n] = g.m; if g.m == f.m then hitsIt = true end end
 					end
 					if n > 0 and (hitsIt or i.shape == "spot") and (not best or sum > best.sum) then best = { who = who, sum = sum, n = n, at = lead, d = f.d, m = f.m, still = level(f.vel or Vector3.zero) < 4 } end
@@ -3298,6 +3486,7 @@ do
 		end
 		return best
 	end
+	E.planFor = plan
 	local function useTool(a)
 		local ev = a.tool:FindFirstChild("localEvent")
 		if not ev then return false end
@@ -3317,13 +3506,13 @@ do
 		local t = os.clock() - hold.from
 		if t > 8 or (t > 0.45 and not busyCasting(ch)) then hold = nil return end
 		if not hold.aimed then return end
-		for _, f in ipairs(list) do if f.m == hold.m then hold.at = f.pos break end end
+		if not hold.fixed then for _, f in ipairs(list) do if f.m == hold.m then hold.at = f.pos break end end end
 		E.look(hold.at, 0.2)
 	end
 	local function cast(a, hrp, p)
 		if not useTool(a) then return false end
 		cue = nil
-		if p then hold = { m = p.m, at = p.at, aimed = aims(a.i), from = os.clock() } end
+		if p then hold = { m = p.m, at = p.at, aimed = aims(a.i), from = os.clock(), fixed = p.dir ~= nil and E.spanOf(a.i.name) < 2 } end
 		if a.kind == "spell" and a.i.shape == "line" and E.spanOf(a.i.name) >= 4 then beam = { a = a, till = os.clock() + E.spanOf(a.i.name) + 0.9 } end
 		if E.casted then E.casted(a, p) end
 		local before = math.max(castAt, swungAt)
@@ -3572,7 +3761,7 @@ do
 			-- turn first; fire once the server has seen it
 			if not (cue and cue.name == bestA.name and cue.m == best.m) then cue = { name = bestA.name, m = best.m, at = now } end
 			E.look(best.at, 0.4)
-			if not E.aimed(best.at) then GF.nextText = "turning for " .. bestA.name return true end
+			if not E.aimed(best.at, best.tight) then GF.nextText = "turning for " .. bestA.name return true end
 		end
 		return cast(bestA, hrp, best)
 	end
@@ -4132,6 +4321,8 @@ do
 			local back = (pos - t.pos) * flat
 			angle = angle or (back.Magnitude > 0.5 and math.atan2(back.Z, back.X) or 0)
 			local h = over
+			-- a skill with a flat box goes over their heads from up there: down for it as soon as it's nearly ready
+			if not retreating then for _, a in ipairs(abil) do if a.kind == "spell" and a.i.low and a.left < 0.7 then h = math.max(math.min(h, 2.5 - a.i.low - 0.8), 1.5) end end end
 			if retreating then h = math.min(over + 5, E.headroom(t.pos + UP, over + 6)) end
 			local goal = t.pos + Vector3.new(math.cos(angle) * 2.5, h, math.sin(angle) * 2.5)
 			-- a whole bunch coming: up first, then over them, not through them
@@ -5779,7 +5970,7 @@ do
 		local best
 		for _, o in ipairs(E.bags()) do
 			local short = (tonumber(o.need) or 0) - (tonumber(o.gold) or 0)
-			if o.wants ~= false and tonumber(o.upg) and o.upg < mine - 0.08 and short > 500 and os.time() - (tonumber(o.t) or 0) < 3 * 3600
+			if o.wants ~= false and tonumber(o.upg) and o.upg < mine - 0.04 and short > 500 and os.time() - (tonumber(o.t) or 0) < 3 * 3600
 				and (failed["gold" .. o.id] or 0) < os.clock() and (not best or o.upg < best.upg) then best = o end
 		end
 		return best
@@ -6886,8 +7077,7 @@ do
 		if R and hrp then R.pulls[#R.pulls + 1] = { x = math.floor(hrp.Position.X), z = math.floor(hrp.Position.Z), far = math.floor(far), what = what, t = r1(os.clock() - R.clock) } end
 	end
 	E.onHurt = function(loss, pos)
-		local k = E.struckBy and E.struckBy(pos)
-		if k and k.at and not k.swing and E.noteHit then E.noteHit(k.name, os.clock() - k.at) end
+		local k = E.struckBy and E.struckBy(pos, true)
 		if not R then return end
 		-- what's gone off here in the last second, then who's close enough to swing, then who shoots and can see you
 		local by = k and k.name or E.lately and E.lately(pos)
