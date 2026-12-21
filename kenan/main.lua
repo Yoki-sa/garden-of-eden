@@ -4987,20 +4987,24 @@ do
 			for _, s in ipairs({ "q", "e", "q2", "e2" }) do if l[s] then c[l[s]] = (c[l[s]] or 0) + 1 end end
 			for n, k in pairs(c) do need(n, k) end
 		end
-		local best, atk = {}, {}
-		for _, o in ipairs(E.ownSkills(true)) do
-			local i = E.skill(o.name)
-			if i.side == nil and i.kind == "spell" then need(o.name)                             -- nobody here knows yet who it's for
-			elseif i.kind == "spell" then if i.side == E.side() then atk[#atk + 1] = i end
-			elseif i.kind == "buff" then
-				if E.boostFits(i) and (not best.buff or (i.power or 0) * E.boostFor(i) / i.cd > (best.buff.power or 0) * E.boostFor(best.buff) / best.buff.cd) then best.buff = i end
-			elseif i.kind == "heal" then if not best.heal or E.mendAlone(i) > E.mendAlone(best.heal) then best.heal = i end
-			else if not best[i.kind] or i.cd < best[i.kind].cd then best[i.kind] = i end end
+		-- what a higher level opens: kept if it beats the weakest attack (or heal) that's in use now
+		local weakest, mend = nil, nil
+		for name in pairs(want) do
+			local i = E.skill(name)
+			if i.kind == "spell" and i.side == E.side() and (not weakest or E.rateAlone(i) < weakest) then weakest = E.rateAlone(i) end
+			if i.kind == "heal" and (not mend or E.mendAlone(i) < mend) then mend = E.mendAlone(i) end
 		end
-		for _, i in pairs(best) do need(i.name) end
+		local level = E.stat("Level")
+		for _, it in pairs(bag and bag.abilities or {}) do
+			if it.name and not want[it.name] then
+				local i = E.skill(it.name)
+				local later = (tonumber(it.levelReq) or 0) > level
+				if i.side == nil and i.kind == "spell" then need(it.name)                       -- nobody here knows yet who it's for
+				elseif later and i.kind == "spell" and i.side == E.side() and E.rateAlone(i) > (weakest or 0) then need(it.name)
+				elseif later and i.kind == "heal" and E.mendAlone(i) > (mend or 0) then need(it.name) end
+			end
+		end
 		for _, it in pairs(bag and bag.abilities or {}) do if legendary(it) then need(it.name) end end
-		table.sort(atk, function(a, b) return E.rateAlone(a) > E.rateAlone(b) end)
-		for k = 1, math.min(#atk, 4) do need(atk[k].name) end
 		keep, keepAt, keepFor = want, os.clock(), bag
 		return want
 	end
@@ -5322,8 +5326,26 @@ do
 	-- Puts your gold into what you wear, in the power your class uses, always where it brings the most for the money. Works in
 	-- dungeons as well as in the lobby.
 	local upgradingNow = false
+	-- How far what you wear is upgraded (0 to 1, all pieces together) and the gold it would take to finish it
+	E.upgradeStanding = function()
+		local b = E.bagNow()
+		if not b then return nil end
+		local done, most, need = 0, 0, 0
+		for _, k in ipairs(KINDS) do
+			local it = worn(b[k[1]])
+			if it then
+				local from, top = tonumber(it.currentUpgrade) or 0, tonumber(it.maxUpgrades) or 0
+				done += math.min(from, top) most += top
+				for n = from, top - 1 do need += upgradeCost(n) end
+			end
+		end
+		return most > 0 and done / most or 1, need
+	end
 	E.upgradeWorn = function()
 		if upgradingNow then return false end
+		-- ahead of one of your other accounts that's short of gold: the gold goes to them first (see "Share Gold")
+		local behind = E.goldFor and E.goldFor()
+		if behind then GF.upgradeText = ("saving gold for %s, whose gear is less upgraded"):format(behind.name) return false end
 		local b = E.bag(true)
 		if not b then return false end
 		upgradingNow = true
@@ -5626,6 +5648,7 @@ end
 -- gifts (nobody puts gold in, the one who gets something puts nothing in), and the receiver only accepts exactly what was agreed.
 do
 	GS.shareItems = true
+	GS.shareGold = true                                      -- evens out how far everyone's gear is upgraded
 	GF.shareText = "-"
 	local DIR = CACHE .. "/kenan/bags"
 	local KINDS = { { "weapons", "weapon" }, { "chests", "chest" }, { "helmets", "helmet" }, { "abilities", "ability" } }
@@ -5747,6 +5770,20 @@ do
 		return #t == 0 and "nothing" or #t <= 3 and table.concat(t, ", ") or table.concat(t, ", ", 1, 3) .. " and " .. (#t - 3) .. " more"
 	end
 	-- would it help one of your other accounts, playing right now or not? Then it isn't sold.
+	-- Gold: one of your accounts whose worn gear is clearly less upgraded than yours and who can't pay for more itself. You
+	-- stop upgrading your own and, in the lobby, hand it what it's short.
+	E.goldFor = function()
+		if not (GS.shareGold and GS.shareItems and GS.upgradeGear) then return nil end
+		local mine = E.upgradeStanding()
+		if not mine then return nil end
+		local best
+		for _, o in ipairs(E.bags()) do
+			local short = (tonumber(o.need) or 0) - (tonumber(o.gold) or 0)
+			if o.wants ~= false and tonumber(o.upg) and o.upg < mine - 0.08 and short > 500 and os.time() - (tonumber(o.t) or 0) < 3 * 3600
+				and (failed["gold" .. o.id] or 0) < os.clock() and (not best or o.upg < best.upg) then best = o end
+		end
+		return best
+	end
 	-- has one of your other accounts asked this one for it?
 	E.askedFor = function(u)
 		if not u or not GS.shareItems then return false end
@@ -5762,18 +5799,12 @@ do
 			-- a legendary they don't have one of yet, whatever it's worth to them today
 			if E.isLegend(it) and type(o.legend) == "table" and not o.legend[it.name] then return o end
 			-- (also what they'll only grow into: a weapon five levels up can be their next one)
-			if lv <= (o.level or 0) + (kind == "abilities" and 6 or 10) then
-				if kind ~= "abilities" then
-					local b, f = worthTo(it, kind, o)
-					local best = type(o.best) == "table" and o.best[kind]
-					if f > 0 and (type(best) ~= "table" or f > (best[2] or 0) * 1.03 and b > (best[1] or 0) * 0.8) then return o end
-				elseif not (type(o.skills) == "table" and o.skills[it.name]) then
-					local i = E.skill(it.name)
-					if i.kind == "spell" and i.side == o.side and E.rateAlone(i) > (o.third or 0) then return o end
-					if i.kind == "buff" and (i.mark == "spellBuff") == (o.side == "Mage") then return o end
-					if (i.kind == "taunt" or i.kind == "shield") and o.class == "Guardian" and not (o.has or {})[i.kind] then return o end
-					if i.kind == "heal" and E.mendAlone(i) > (o.mendBest or 0) then return o end
-				end
+			-- Only what they'd really put on, now or within two levels: clearly better than the best they have, plain and
+			-- fully upgraded. Skills only once they've asked for one (their own Kenan plays it through with what it has).
+			if kind ~= "abilities" and lv <= (o.level or 0) + 2 then
+				local b, f = worthTo(it, kind, o)
+				local best = type(o.best) == "table" and o.best[kind]
+				if f > 0 and (type(best) ~= "table" or f > (best[2] or 0) * 1.05 and b >= (best[1] or 0) * 0.9) then return o end
 			end
 		end
 		return nil
@@ -5792,6 +5823,8 @@ do
 		local d = { v = 1, id = LocalPlayer.UserId, name = LocalPlayer.Name, t = os.time(), level = E.stat("Level"), class = E.class(), side = E.side(), items = {}, best = {}, skills = {}, has = {},
 			mend = E.mendOf(own), mendBest = 0, third = 0, ask = ask, give = give, wants = GS.shareItems, legend = {} }
 		for _, box in pairs(b) do if type(box) == "table" then for _, it in pairs(box) do if type(it) == "table" and it.name and E.isLegend(it) then d.legend[it.name] = true end end end end
+		d.upg, d.need = E.upgradeStanding()
+		d.gold = math.max(E.stat("Gold") - GS.keepGold, 0)
 		for _, k in ipairs(KINDS) do
 			if k[1] ~= "abilities" then local x, y = E.bestOwned(k[1]) if x then d.best[k[1]] = { x, y } end end
 			for key, it in pairs(b[k[1]] or {}) do
@@ -5930,10 +5963,11 @@ do
 	end
 	-- handing over: ask them into a trade, put in what was promised and nothing else, accept, look whether it's gone
 	local busyWith
-	local function handOver(o, p, items)
+	local function handOver(o, p, items, gold)
+		gold = math.floor(gold or 0)
 		busyWith = p.Name
-		say("giving " .. p.Name .. " " .. items[1].name .. (#items > 1 and " and " .. (#items - 1) .. " more" or ""))
-		give = { to = o.id, t = os.time(), items = {} }
+		say("giving " .. p.Name .. " " .. (#items > 0 and items[1].name .. (#items > 1 and " and " .. (#items - 1) .. " more" or "") or E.short(gold) .. " gold"))
+		give = { to = o.id, t = os.time(), items = {}, gold = gold > 0 and gold or nil }
 		publish()
 		local function fail(why, soft)
 			stopTrade()
@@ -5960,8 +5994,18 @@ do
 			end
 			if inside[#inside] ~= it then missed(it.u); say("the game didn't take " .. it.name .. " into the trade") end
 		end
-		if #inside == 0 then return fail("nothing went in") end
+		if #inside == 0 and #items > 0 then return fail("nothing went in") end
 		items = inside
+		local goldBefore = E.stat("Gold")
+		if gold > 0 then
+			local function laid() local _, mine = trade() local _, g = offered(mine) return g == gold or nil end
+			for _ = 1, 3 do
+				if not trade() then return fail("the trade was closed before the gold went in") end
+				E.fire("updateGoldInTrade", gold)
+				if wait_(2.5, laid) then break end
+			end
+			if not laid() then return fail("the game didn't take the gold into the trade", true) end
+		end
 		-- only now the other one is told what to expect: exactly what really lies there
 		for i, it in ipairs(items) do give.items[i] = { name = it.name, k = ONE[it.k] } end
 		give.t, give.ready = os.time(), true
@@ -5969,8 +6013,8 @@ do
 		local why = seeThrough(function()
 			local _, mine, theirs = trade()
 			if not mine or not theirs or theirs.Value ~= p then return nil end
-			local a, gold = offered(mine)
-			if gold ~= 0 or #a ~= #items then return nil end
+			local a, g = offered(mine)
+			if g ~= gold or #a ~= #items then return nil end
 			for _, it in ipairs(items) do if not lies(it) then return nil end end
 			return true
 		end)
@@ -5983,9 +6027,16 @@ do
 			for _, x in pairs(b and b[it.k] or {}) do if x.UniqueItemID == it.u then still = true end end
 			if not still then gone += 1 misses[it.u] = nil else missed(it.u) end
 		end
+		local paid = gold > 0 and goldBefore - E.stat("Gold") >= gold * 0.99
 		give, busyWith = nil, nil
 		publish()
-		say(gone == #items and ("gave %s %d item%s"):format(p.Name, gone, gone == 1 and "" or "s") or gone == 0 and "the trade with " .. p.Name .. " closed before it was done" or ("only %d of %d went over"):format(gone, #items))
+		if #items == 0 then
+			say(paid and ("gave %s %s gold for upgrades"):format(p.Name, E.short(gold)) or "the gold didn't go over to " .. p.Name)
+			if not paid then failed["gold" .. o.id] = os.clock() + 300 end
+			elog("trade: " .. GF.shareText)
+			return paid
+		end
+		say(gone == #items and ("gave %s %d item%s%s"):format(p.Name, gone, gone == 1 and "" or "s", paid and " and " .. E.short(gold) .. " gold" or "") or gone == 0 and "the trade with " .. p.Name .. " closed before it was done" or ("only %d of %d went over"):format(gone, #items))
 		elog("trade: " .. GF.shareText)
 		return gone > 0
 	end
@@ -5998,6 +6049,7 @@ do
 		local function out(why) stopTrade() say("called off: " .. why) elog("trade: " .. GF.shareText) busyWith = nil return false end
 		local before = {}
 		for _, box in pairs(E.bag(true) or {}) do if type(box) == "table" then for _, it in pairs(box) do if type(it) == "table" and it.UniqueItemID then before[it.UniqueItemID] = true end end end end
+		local goldBefore = E.stat("Gold")
 		local said = E.ask("acceptTradeRequest", p)
 		pcall(function() local gui = LocalPlayer.PlayerGui:FindFirstChild("tradeRequest") if gui then gui:Destroy() end end)
 		if said ~= "beginTrade" and not trade() then return out("the game said " .. tostring(said)) end
@@ -6010,12 +6062,15 @@ do
 			if not mine or not theirs or theirs.Value ~= p then return nil end
 			local a, gold = offered(mine)
 			if #a > 0 or gold ~= 0 then return nil end           -- never anything of yours
-			local b = offered(theirs)
-			if #b == 0 then return nil end
+			local b, g = offered(theirs)
+			if #b == 0 and g <= 0 then return nil end
+			-- gold only as much as their page said they'd give
+			local said = page()
+			if g > 0 and not (said and tonumber(said.gold) == g) then return nil end
 			local sig = {}
 			for k, x in ipairs(b) do sig[k] = x.kind .. x.name end
 			table.sort(sig)
-			sig = table.concat(sig, "|")
+			sig = table.concat(sig, "|") .. "|" .. g
 			if sig ~= had then had, since, names = sig, os.clock(), b end
 			return os.clock() - since > 1 or nil
 		end, 45)
@@ -6023,10 +6078,13 @@ do
 		task.wait(1.2)
 		local new = 0
 		for _, box in pairs(E.bag(true) or {}) do if type(box) == "table" then for _, it in pairs(box) do if type(it) == "table" and it.UniqueItemID and not before[it.UniqueItemID] then new += 1 end end end end
-		say(new > 0 and ("got %s%s from %s"):format(names[1] and names[1].name or "something", #names > 1 and " and " .. (#names - 1) .. " more" or "", p.Name) or "the trade with " .. p.Name .. " closed before it was done")
+		local gotGold = math.max(E.stat("Gold") - goldBefore, 0)
+		say(new > 0 and ("got %s%s from %s"):format(names[1] and names[1].name or "something", #names > 1 and " and " .. (#names - 1) .. " more" or "", p.Name)
+			or gotGold > 0 and ("got %s gold from %s for upgrades"):format(E.short(gotGold), p.Name) or "the trade with " .. p.Name .. " closed before it was done")
 		elog("trade: " .. GF.shareText)
 		busyWith = nil
-		if new == 0 then return false end
+		if gotGold > 0 then pcall(E.upgradeWorn) publish() end
+		if new == 0 then return gotGold > 0 end
 		ask = {}
 		pcall(E.equipBetter)
 		if GS.autoAbil then pcall(E.pickSkills) end
@@ -6057,6 +6115,9 @@ do
 		if seated(LocalPlayer.Name) then return nil end
 		for _, o in ipairs(mates) do if not seated(o.name) and type(o.ask) == "table" then for _, w in ipairs(o.ask) do if w.to == LocalPlayer.UserId and (failed[w.u] or 0) < os.clock() then return "sharing items" end end end end
 		for _, w in ipairs(ask) do for _, o in ipairs(mates) do if o.id == w.to and not seated(o.name) then return "asked " .. o.name .. " for " .. w.name end end end
+		for _, o in ipairs(mates) do if type(o.give) == "table" and o.give.to == LocalPlayer.UserId and not seated(o.name) then return "getting something from " .. o.name end end
+		local o = E.goldFor()
+		if o and here(o.id) and not seated(o.name) and E.stat("Gold") - GS.keepGold >= 1000 then return "handing " .. o.name .. " gold for upgrades" end
 		if os.clock() - beganAt < 9 then return "seeing what the others have" end
 		return nil
 	end
@@ -6100,7 +6161,17 @@ do
 		end
 		local who, sum = nil, {}
 		for _, c in pairs(to) do sum[c.o.id] = (sum[c.o.id] or 0) + c.gain if not who or sum[c.o.id] > sum[who.id] or sum[c.o.id] == sum[who.id] and c.o.id < who.id then who = c.o end end
-		if not who then if GF.shareText == "-" and beganAt and os.clock() - beganAt > 9 then GF.shareText = "nobody needs anything of the others'" end return end
+		if not who then
+			-- no items wanted: gold for whoever's gear is least upgraded, as much as they're short
+			local o = E.goldFor()
+			local p = o and here(o.id)
+			local spare = math.floor(math.max(E.stat("Gold") - GS.keepGold, 0))
+			if p and not seated(p.Name) and type(o.give) ~= "table" and spare >= 1000 then
+				return handOver(o, p, {}, math.min(spare, (tonumber(o.need) or 0) - (tonumber(o.gold) or 0)))
+			end
+			if GF.shareText == "-" and beganAt and os.clock() - beganAt > 9 then GF.shareText = "nobody needs anything of the others'" end
+			return
+		end
 		if type(who.give) == "table" then return end              -- they're busy handing something over themselves
 		-- both want something of each other: the one with the lower number goes first, so they don't knock at the same moment
 		if who.id < LocalPlayer.UserId and beganAt and os.clock() - beganAt < 45 then for _, w in ipairs(ask) do if w.to == who.id and (failed[w.u] or 0) < os.clock() then return end end end
@@ -6121,6 +6192,14 @@ do
 		end
 	end)
 	GF.shareLine = function() return GS.shareItems and GF.shareText or "off" end
+	GF.goldLine = function()
+		local mine = E.upgradeStanding()
+		if not mine then return "-" end
+		local o = E.goldFor()
+		local t = ("yours %d%%"):format(math.floor(mine * 100))
+		for _, x in ipairs(E.bags()) do if tonumber(x.upg) then t ..= (", %s %d%%"):format(tostring(x.name), math.floor(x.upg * 100)) end end
+		return o and (t .. "; your gold goes to " .. o.name) or t
+	end
 	GF.bagsLine = function()
 		local t = {}
 		for _, o in ipairs(E.bags()) do t[#t + 1] = ("%s (%s %d%s)"):format(o.name, o.class, o.level or 0, here(o.id) and ", here" or "") end
@@ -8263,7 +8342,7 @@ local function buildGear(cols)
 	local s = Card(cols[2], "Selling", 1)
 	Flag(s, 1, true, "Auto Sell", "In the lobby: sells what you can do without, going by what an item is without its upgrades", "sellAuto")
 	Pick(s, 2, false, "Sell Up To", GF.SELL_UP_TO, "sellBelow", 150)
-	Flag(s, 3, false, "Abilities Too", "Keeps what you'd use alone or in a group, the best of every kind and your next best attacks", "sellSkills")
+	Flag(s, 3, false, "Abilities Too", "Keeps only what you'd use, alone or in a group, and as many copies as that needs; skills a higher level opens if they're better. Spare copies are sold", "sellSkills")
 	StatusRow(s, 4, false, "Would Sell", 0.5, function() return GF.junkText end)
 	ButtonRow(s, 5, { { "Look First", "scan", false, GF.lookJunk }, { "Sell Now", "tag", true, E.sellJunk, true } })
 	TextBlock(s, 6, 1, function() return GF.junkNames end)
@@ -8271,12 +8350,14 @@ local function buildGear(cols)
 	SubLabel(s, 8, "Goes by stats, not rarity: what an item is without its upgrades and fully upgraded, against what you wear and can wear at your level. Kept: anything better, also for a higher level. Of every legendary each account keeps one; spare copies first go to one of your accounts that has none. Before anything is sold your other accounts get to ask for it, and what they ask for is traded, never sold. Sold items are gone for good.")
 
 	local sh = Card(cols[2], "Between Your Accounts", 3)
-	Flag(sh, 1, true, "Share Items", "In the lobby: accounts on this PC ask each other for what makes them stronger and hand it over in a trade", "shareItems")
-	StatusRow(sh, 2, false, "Right Now", 1, GF.shareLine)
-	StatusRow(sh, 3, false, "Knows", 3, GF.bagsLine)
-	StatusRow(sh, 4, false, "Kept As It Is", 3, GF.promisedLine)
-	TextBlock(sh, 5, 1, GF.shareLog)
-	SubLabel(sh, 6, "A new piece goes to the account that gets the most out of it once fully upgraded: until then nobody wears or upgrades it. Epic and better ones for the other class also wait for somebody you play with. " .. "Only between your own accounts on this PC, standing in the same lobby. Only gifts, never gold, never something that's worn, and the one who gets it accepts nothing but exactly what was agreed. Anyone else's trade request is left alone.")
+	Flag(sh, 1, true, "Share Items", "In the lobby: an account asks another only for what it would really put on or use, and gets it in a trade", "shareItems")
+	Flag(sh, 2, false, "Share Gold", "Keeps everyone's gear about equally upgraded: an account clearly ahead stops upgrading its own and gives its gold to the one furthest behind", "shareGold")
+	StatusRow(sh, 3, false, "Right Now", 1, GF.shareLine)
+	StatusRow(sh, 4, false, "Upgrades", 1, function() return GF.goldLine and GF.goldLine() or "-" end)
+	StatusRow(sh, 5, false, "Knows", 3, GF.bagsLine)
+	StatusRow(sh, 6, false, "Kept As It Is", 3, GF.promisedLine)
+	TextBlock(sh, 7, 1, GF.shareLog)
+	SubLabel(sh, 8, "A new piece goes to the account that gets the most out of it once fully upgraded: until then nobody wears or upgrades it. Epic and better ones for the other class also wait for somebody you play with. " .. "Only between your own accounts on this PC, standing in the same lobby. Items only when the other account would really use them (better than what it has, at its level), never something that's worn; gold only to the account whose gear is least upgraded, as much as it's short. The one who gets it accepts nothing but exactly what was agreed. Anyone else's trade request is left alone.")
 
 	local u = Card(cols[2], "Upgrading", 2)
 	Flag(u, 1, true, "Auto Upgrade", "Puts your gold into what you wear, in the power your class uses, also in dungeons. Auto Equip then picks by what a piece will be once upgraded", "upgradeGear")
