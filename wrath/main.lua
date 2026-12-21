@@ -1310,7 +1310,7 @@ do
 		elseif goalAt then
 			E.pace = math.max(E.pace - 1.5, 9)
 			what = ("floating, now at %.1f"):format(E.pace)
-			if recent >= 4 and not E.grounded then
+			if recent >= 2 and not E.grounded then
 				E.grounded = true
 				E.land()
 				notify("Float Over Enemies", "The server keeps pulling you back, so it stays on the ground in this dungeon.")
@@ -1448,7 +1448,12 @@ do
 		keepLooking(hum, hrp, now)
 		if not goalAt then was, wasV, wasOf = pos, hrp.AssemblyLinearVelocity, hrp return end
 		local speed = math.min(hum.WalkSpeed > 0 and hum.WalkSpeed or 16, E.pace)
-		local d = goalAt - pos
+		-- Never higher than eight and a half studs over where you'd stand: at sixteen the server put a warrior back two seconds
+		-- later and held it in place for three, in the middle of everyone.
+		local goal = goalAt
+		local under = Workspace:Raycast(pos, Vector3.new(0, -40, 0), E.ray)
+		if under and goal.Y > under.Position.Y + 11.5 then goal = Vector3.new(goal.X, under.Position.Y + 11.5, goal.Z) end
+		local d = goal - pos
 		local v = d.Magnitude > 0.15 and d.Unit * math.min(speed, d.Magnitude * 6) or Vector3.zero
 		if v.Magnitude > 0.5 and Workspace:Raycast(pos, v.Unit * 2.2, E.ray) then
 			-- something solid ahead: slide along it
@@ -1591,7 +1596,7 @@ do
 		return nil
 	end
 	-- a step towards a point, round any attack that's in the way, or waiting in front of it until it's over
-	E.stepTo = function(to, quiet, slanted)
+	E.stepTo = function(to, quiet, slanted, chased)
 		local _, hum, hrp = E.me()
 		if not hum then return end
 		goalAt = nil
@@ -1611,7 +1616,15 @@ do
 					local v = turn(dir, a)
 					if not bad(v) and E.open(pos, pos + v * s * 0.5) then hum:MoveTo(pos + v * s * 0.6) return end
 				end
-				hum:MoveTo(pos)
+				if not chased then hum:MoveTo(pos) return end
+				-- with something right behind you, waiting is the worst there is: the way with the fewest strikes on it
+				local best, least
+				for _, a in ipairs({ 0, 0.5, -0.5, 1, -1, 1.5, -1.5 }) do
+					local v = turn(dir, a)
+					local n = E.load(pos + v * s * 0.35, 0.35) + E.load(pos + v * s * 0.75, 0.75) + math.abs(a) * 0.35
+					if (not least or n < least) and E.open(pos, pos + v * s * 0.5) then best, least = v, n end
+				end
+				hum:MoveTo(pos + (best or dir) * s * 0.6)
 				return
 			end
 		end
@@ -1730,6 +1743,7 @@ do
 	local MARKS = { "enemyStyle", "enemyNameplate", "aggroRange", "meleeDistance", "attackSpeed", "exp" }
 	local HOLDERS = { enemies = true, enemyFolder = true, enemyPool = true }
 	local bodies = setmetatable({}, { __mode = "k" })        -- model -> { hum, boss }
+	E.loose = setmetatable({}, { __mode = "k" })
 	local function look(hum)
 		local m = hum.Parent
 		if not m or not m:IsA("Model") or Players:GetPlayerFromCharacter(m) then return end
@@ -1741,6 +1755,13 @@ do
 			if HOLDERS[up.Name] then yes = true end
 			if string.find(string.lower(up.Name), "boss", 1, true) then boss = true end
 			up = up.Parent
+		end
+		-- Something let loose in the world that has none of an enemy's values, not even damage, but does look for people: it runs
+		-- at you and blows up. Not to be fought, only to be kept away from.
+		if m.Parent == Workspace and m:FindFirstChild("aggroRange") then
+			local plain = true
+			for _, n in ipairs({ "enemyStyle", "damage", "meleeDistance", "attackDistance", "attackSpeed", "exp", "enemyNameplate" }) do if m:FindFirstChild(n) then plain = false break end end
+			if plain then E.loose[m] = { hum = hum, at = os.clock() } return end
 		end
 		if yes then bodies[m] = { hum = hum, boss = boss } end
 	end
@@ -2055,10 +2076,17 @@ do
 	-- Everything else an enemy makes: rockets, rifle shots, thrown pumpkins, orbs, crescents. About a third of the game's enemy
 	-- models have no part that says where they hit. Such a thing counts while it flies; one that lies still only once it has
 	-- hurt somebody.
+	local hatching = {}                                      -- marks where something is about to be let loose
 	local function watchThing(o)
 		if not (o:IsA("Model") or o:IsA("BasePart")) or o.Parent ~= Workspace or mine[o.Name] or things[o] then return end
 		if Players:GetPlayerFromCharacter(o) or o:FindFirstChildOfClass("Humanoid") then return end
 		local low = string.lower(o.Name)
+		if enemyMade[o.Name] and string.find(low, "minion", 1, true) and string.find(low, "spawn", 1, true) then
+			local p = o:IsA("BasePart") and o or nil
+			if not p then for _, x in ipairs(o:GetDescendants()) do if x:IsA("BasePart") then p = x break end end end
+			if p then hatching[o] = { at = os.clock(), pos = p.Position } end
+			return
+		end
 		if string.find(low, "overhead", 1, true) or string.find(low, "safe", 1, true) or string.find(low, "onfire", 1, true) then return end
 		if o:IsA("BasePart") then if marks[o] then return end
 		else
@@ -2141,6 +2169,8 @@ do
 	E.swinging = function(m) local at = swings[m] return at ~= nil and os.clock() - at < 0.6 end
 	local act, actAt = {}, -1                               -- what's live right now, gathered once per step
 	local done = {}                                          -- marks still there that have already struck
+	local glow = {}                                          -- an attack's name -> how long after it shows it lights up
+	local lit = setmetatable({}, { __mode = "k" })           -- an attack's model -> when its mark lit up
 	local function scan()
 		local now = os.clock()
 		if now - actAt < 0.025 then return act end
@@ -2163,7 +2193,17 @@ do
 				local a = { p = p, k = k, c = p.Position, rad = p.Size.Magnitude / 2 + 14 }
 				local age = now - k.at
 				local soon, over_ = upcoming(k, age)
+				-- never been hurt by it, but seen when it lights up
+				local g = glow[k.name]
+				if g and not soon and not over_ then if age < g + 0.35 then soon = g else over_ = true end end
 				a.strike = soon
+				-- A mark that suddenly lights up is striking at that moment (measured: a second after it shows, then it lies there for
+				-- three more). Unless it's known to strike again later, it's over half a second after that.
+				local holder = p.Parent
+				local tr = k.exact and 1 or p.Transparency
+				if k.tr and k.tr - tr >= 0.4 and now - k.trAt < 0.3 and age > 0.4 then lit[holder] = lit[holder] or now if holder ~= Workspace then glow[k.name] = glow[k.name] and math.max(glow[k.name], age) or age end end
+				k.tr, k.trAt = tr, now
+				if holder ~= Workspace and lit[holder] and not soon and now - lit[holder] > 0.6 then over_ = true end
 				if over_ then done[#done + 1] = a else act[#act + 1] = a end
 				-- the strikes nothing shows, further out
 				if k.exact then for _, s in ipairs(strikes[k.name] or {}) do
@@ -2200,6 +2240,9 @@ do
 				end
 			end
 		end
+		for _, b in ipairs(E.bombs()) do
+			act[#act + 1] = { ring = true, k = { name = b.name, at = b.at, exact = false, v = Vector3.zero, ring = true }, c = b.pos, rad = 28, r = b.left < 0.8 and 24 or 8 }
+		end
 		if GS.dodgeSwings then
 			for m, at in pairs(swings) do
 				local part = m.Parent and (m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart)
@@ -2222,6 +2265,26 @@ do
 		return act
 	end
 	E.attacks = scan
+	-- What runs at you and blows up (a box of 40 by 40, so 28 to its corners; enough to kill from full health; 3.5 seconds after it appears, or at
+	-- once when it gets to you), and the places where one is about to appear.
+	E.BLAST = 27
+	local bombs, bombsAt = {}, -1
+	E.bombs = function()
+		local now = os.clock()
+		if now - bombsAt < 0.05 then return bombs end
+		bombsAt = now
+		bombs = {}
+		for m, b in pairs(E.loose) do
+			local part = m.Parent and (m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart)
+			if not part or b.hum.Health <= 0 or now - b.at > 15 then E.loose[m] = nil
+			else bombs[#bombs + 1] = { m = m, name = m.Name, at = b.at, pos = part.Position, v = math.max(b.hum.WalkSpeed, 16), r = E.BLAST, wait = 0, left = math.max(b.at + 4 - now, 0.3) } end
+		end
+		for o, h in pairs(hatching) do
+			if not o.Parent or now - h.at > 1.8 then hatching[o] = nil
+			else bombs[#bombs + 1] = { m = o, name = "what's about to appear", at = h.at, pos = h.pos, v = 16, r = E.BLAST, mark = true, wait = math.max(h.at + 1.5 - now, 0), left = math.max(h.at + 5.5 - now, 0.3) } end
+		end
+		return bombs
+	end
 	-- Is something here aiming at you from afar? Lines, spikes and shots go to where you were a good half second ago (measured:
 	-- 0.65 s for one boss's lines), so whoever keeps going sideways isn't there any more; whoever runs straight at it is.
 	local aimedAt, met = -100, {}                            -- boss -> when you first came near it
@@ -2341,6 +2404,18 @@ do
 			end
 		end
 		return nil
+	end
+	-- does anything strike this place just then, `t` seconds from now? For ways that only pass through
+	E.strikesThen = function(pos, t)
+		local now = os.clock()
+		for _, a in ipairs(scan()) do
+			if a.k.v.Magnitude > 2 then if passes(a, pos, math.max(t - 0.13, 0), t + 0.13) then return true end
+			elseif not a.k.swing and not a.ring and within(a, pos) then
+				if a.strike then local l = a.strike - (now - a.k.at) if l > t - 0.3 and l < t + 0.3 then return true end
+				elseif t < 1.2 then return true end
+			end
+		end
+		return false
 	end
 	-- how many strikes would still hit somebody who gets to a place `t` seconds from now and stays
 	E.load = function(pos, t)
@@ -4308,11 +4383,23 @@ do
 		crumbs[#crumbs + 1] = pos
 		if #crumbs > 160 then table.remove(crumbs, 1) end
 	end
+	-- something about to blow up that can still get near enough to you before it does
+	train.bombNear = function(pos)
+		local best
+		for _, b in ipairs(E.bombs()) do
+			local d = level(b.pos - pos)
+			if d - b.v * math.max(b.left - b.wait, 0) < b.r + 6 and (not best or d < best.d) then best = { d = d, b = b } end
+		end
+		return best
+	end
 	local function kite(pos, list, t, keep)
 		local now = os.clock()
 		if now - kiteAt < 0.15 and kiteTo then return kiteTo end
 		kiteAt = now
 		local me, foes, asleep, sleeping = E.speed() * 0.95, {}, {}, 0
+		-- One that blows up: only touching it, and being near when it goes off, does any harm. In between it can be run past.
+		local blast = train.bombNear(pos) ~= nil
+		for _, b in ipairs(E.bombs()) do if level(b.pos - pos) < 100 then foes[#foes + 1] = { x = b.pos.X, z = b.pos.Z, v = b.v * 1.03, r = 9, far = b.r + 1, from = b.wait / 0.25, till = b.left / 0.25 + 1 } end end
 		for _, f in ipairs(list) do
 			if f.d > 110 then break end
 			local k = foeInfo(f)
@@ -4330,6 +4417,8 @@ do
 		-- how much air it wants: while gathering just enough not to be hit, so there's something left for getting on
 		local STEP, LONG, room = 0.25, 20, sleeping > 0 and 7 or 16
 		local ex, ez, up = {}, {}, {}
+		local px, pz = {}, {}                                 -- the first two seconds of the way last worked out
+		local STEPS = 7
 		-- five seconds of `steer(x, z, n)`, which says where the next step goes (or nil: standing still)
 		local function play(steer)
 			local x, z, ax, az = pos.X, pos.Z, pos.X, pos.Z
@@ -4339,14 +4428,15 @@ do
 				local nx, nz = steer(x, z, n)
 				if nx then x, z = nx, nz end
 				if n == 2 then ax, az = x, z end
+				if n <= STEPS then px[n], pz[n] = x, z end
 				last = 99
 				for i, f in ipairs(foes) do
 					local dx, dz = x - ex[i], z - ez[i]
 					local d = math.sqrt(dx * dx + dz * dz)
 					if not up[i] and d < 47 then up[i] = true end
-					local s = up[i] and math.min(f.v * STEP, math.max(d - 2, 0)) or 0
+					local s = up[i] and (not f.from or n > f.from) and math.min(f.v * STEP, math.max(d - 2, 0)) or 0
 					if d > 0.01 then ex[i] += dx / d * s; ez[i] += dz / d * s end
-					last = math.min(last, d - s - f.r)
+					if not f.till then last = math.min(last, d - s - f.r) elseif n <= f.till then last = math.min(last, d - s - (n > f.till - 4 and f.far or f.r)) end
 				end
 				-- what goes wrong soon counts more than what may go wrong in five seconds
 				worst = math.min(worst, last + n * 0.25)
@@ -4362,7 +4452,7 @@ do
 					end
 				end
 				s += math.min(woke * 8, 40) - (woke == 0 and next_ and math.max(math.min(next_ - 46, 60), 0) * 1.2 or 0)
-			else s -= math.max(math.sqrt((x - t.pos.X) ^ 2 + (z - t.pos.Z) ^ 2) - keep - 8, 0) end       -- still in reach to hit something
+			elseif not blast then s -= math.max(math.sqrt((x - t.pos.X) ^ 2 + (z - t.pos.Z) ^ 2) - keep - 8, 0) end       -- still in reach to hit something
 			for _, p in ipairs(asleep) do
 				local d = math.sqrt((x - p.X) ^ 2 + (z - p.Z) ^ 2)
 				if d < 56 then s -= 12 + (56 - d) * 1.5 break end
@@ -4377,8 +4467,7 @@ do
 			d = d.Unit
 			-- no dithering: what it's doing already has to be clearly beaten
 			if ranDir then s += ranDir:Dot(d) * 14 + (curve == ranCurve and ranDir:Dot(d) > 0.8 and 14 or 0) end
-			if E.hot(to) or E.hot(pos + d * 4, 0.2) then s -= 120 end
-			ways[#ways + 1] = { s = s, d = d, to = to, curve = curve, x = ex_, z = ez_ }
+			ways[#ways + 1] = { s = s, d = d, to = to, curve = curve, x = ex_, z = ez_, px = table.clone(px), pz = table.clone(pz) }
 		end
 		local go = me * STEP
 		local looked = E.looked
@@ -4434,6 +4523,17 @@ do
 			way(s + (sleeping > 0 and 4 or 24), ax, az, "back")
 		end
 		table.sort(ways, function(a, b) return a.s > b.s end)
+		-- what strikes along the way, step by step and at the moment it would be there; looked up for the better half
+		if #E.attacks() > 0 then
+			local half = math.min(#ways, 40)
+			for i = half + 1, #ways do ways[i].s -= 100 end
+			for i = 1, half do
+				local w, n = ways[i], 0
+				for k = 1, STEPS do if E.strikesThen(Vector3.new(w.px[k], pos.Y, w.pz[k]), k * STEP) then n += k <= 4 and 1 or 0.6 end end
+				if n > 0 then w.s -= 90 + n * 15 end
+			end
+			table.sort(ways, function(a, b) return a.s > b.s end)
+		end
 		-- where it ends up in five seconds: not in a corner. Looked up for the best few only
 		-- (not while gathering: there the way leads past them, not away)
 		if sleeping == 0 then
@@ -4485,6 +4585,19 @@ do
 		return nil
 	end
 
+	-- Enemies that take a quarter of your health or more with one hit: four of them at once and it's over. Nobody is gathered
+	-- then, and a warrior strikes from as far off as its skills reach instead of standing among them.
+	train.howBad = function(list)
+		local _, hum = E.me()
+		local most = 0
+		for _, f in ipairs(list) do
+			if f.d > 120 then break end
+			local v = f.m:FindFirstChild("damage")
+			local n = v and tonumber(v.Value)
+			if n and hum then most = math.max(most, n / math.max(hum.MaxHealth, 1)) end
+		end
+		E.grave = most >= 0.25
+	end
 	-- gathering ("training") ---------------------------------------------------------------------------------------------
 	-- One of the party runs past the groups, near enough that they come along, until they're one big bunch behind it; that's
 	-- when the area skills are worth it. The guardian does it, without one a warrior, without one a mage; alone it's you.
@@ -4514,7 +4627,7 @@ do
 		local enough = frac < (guard and 0.4 or E.isMage() and 0.55 or 0.65)
 		-- shooters don't come along, they stand back and fire: up close, two of them are reason enough to start fighting
 		if shoot >= (E.isMage() and 2 or 1) and not guard then enough = true end
-		local on = GS.train and mine and not boss and not retreating and not enough and #train.asleep > 0 and n < most and now > train.rest
+		local on = GS.train and not E.grave and mine and not boss and not retreating and not enough and #train.asleep > 0 and n < most and now > train.rest
 		if not on or n == 0 then train.since = nil else train.since = train.since or now end
 		if on and n > 0 and (now - math.max(train.grewAt, train.since) > 12 or now - train.since > 40) then
 			-- nobody new for a while: what's still standing there can't be fetched from here
@@ -4529,7 +4642,7 @@ do
 	local function leaveToTrainer(list, pos)
 		local P = E.party
 		train.theirs = false
-		if not (GS.train and P.active()) or not P.trainer or P.trainer.p == LocalPlayer or not P.trainer.alive or os.clock() < onMyOwn or level(P.trainer.pos - pos) > 140 then waitFrom = nil return list end
+		if E.grave or not (GS.train and P.active()) or not P.trainer or P.trainer.p == LocalPlayer or not P.trainer.alive or os.clock() < onMyOwn or level(P.trainer.pos - pos) > 140 then waitFrom = nil return list end
 		local up = {}
 		for _, f in ipairs(list) do if f.awake or f.d < 20 then up[#up + 1] = f elseif level(f.pos - P.trainer.pos) < 100 then train.theirs = true end end
 		if #up > 0 then waitFrom = nil return up end
@@ -4584,7 +4697,12 @@ do
 		local close = os.clock() < closeUntil and not retreating
 		if not a then keep = bare and close and 5 or GS.keepAway
 		elseif close then keep, exact = math.max(keep * 0.7, math.min(keep, 10)), false end       -- nothing hits from here: a bit nearer
-		local dodging = dodge(pos)
+		-- with something about to blow up, the way out of that decides, and goes round the other attacks itself
+		local bomb = train.bombNear(pos)
+		-- (hard hitters behind you: the same. A dodge that only looks at the next attack runs straight into them)
+		local bare0 = not a and not armed()
+		local from = bomb and near or not (bare0 and close) and chased(list, keep, pos)
+		local dodging = not bomb and not (E.grave and from) and dodge(pos)
 		local done = attack(ch, hrp, abil, list, t, frac, true)
 		if not done then
 			if bare and near.d < 8 and not busyCasting(ch) then
@@ -4594,16 +4712,15 @@ do
 		end
 		if dodging then return end
 		local name = t.m.Name
-		local from = not (bare and close) and chased(list, keep, pos)
 		if from then
-			GF.farmText = train.on and ("gathering them: %d with you, %d to fetch"):format(train.n, #train.asleep)
+			GF.farmText = bomb and "getting away from " .. bomb.b.name or train.on and ("gathering them: %d with you, %d to fetch"):format(train.n, #train.asleep)
 				or ("%s %s (%d left)"):format(retreating and "hurt, running from" or "keeping away from", from.m.Name, #list)
 			-- a boss that aims: round it while there's room between you, straight back only once it's really close
-			local to = from.boss and from.d > E.swingReach(from) + 5 and circle.go(pos, from, keep, list) or kite(pos, list, t, keep)
+			local to = not bomb and from.boss and from.d > E.swingReach(from) + 5 and circle.go(pos, from, keep, list) or kite(pos, list, t, keep)
 			if to then
 				moving = true
-				if from.d < foeInfo(from).reach and level(to - pos) > 3 then E.blink(to) end
-				E.stepTo(to)
+				if not bomb and from.d < foeInfo(from).reach and level(to - pos) > 3 then E.blink(to) end
+				E.stepTo(to, nil, nil, true)
 				pushing(pos, to)
 				return
 			end
@@ -4714,7 +4831,7 @@ do
 			GF.farmText = ("gathering them: %d with you, %d to fetch"):format(train.n, #train.asleep)
 			moving = true
 			local to = chased(list, 30, pos) and kite(pos, list, t, 30)
-			if to then E.stepTo(to); pushing(pos, to) else E.walk(train.near.pos, 36) end
+			if to then E.stepTo(to, nil, nil, true); pushing(pos, to) else E.walk(train.near.pos, 36) end
 			return
 		end
 		if air and t.seen and t.d < ((E.flying() or train.n >= 4) and 20 or 12) then
@@ -4849,6 +4966,7 @@ do
 			return
 		end
 		ready(list, pos)
+		train.howBad(list)
 		planTrain(list, pos, hum.Health / math.max(hum.MaxHealth, 1))
 		list = leaveToTrainer(list, pos)
 		if not list then
@@ -4911,7 +5029,7 @@ do
 			if not retreating then retreating, backedAt = true, now end
 			if now - backedAt > 7 then retreating, fightOn = false, now + 12 end
 		elseif frac > math.min(0.9, GS.backOff / 100 + 0.2) then retreating = false end
-		if E.isMage() then
+		if E.isMage() or train.bombNear(pos) then
 			if E.flying() then E.land() end
 			mageStep(ch, hum, hrp, abil, list, t, frac)
 		else
