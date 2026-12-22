@@ -1,20 +1,32 @@
 ------------------------------------------------------------------------------------------------ helpers
 -- (from here to "engine", the panel block, and everything from "tab switching" on are the same in every project: they're
 -- written once in tools/ui/ and put in by tools/ui/port.py)
-local C = {
-	night = Color3.new(0, 0, 0),          bar = Color3.new(0, 0, 0),         card = Color3.fromRGB(14, 14, 14),
-	line = Color3.fromRGB(56, 56, 56),    line2 = Color3.fromRGB(56, 56, 56), g1 = Color3.fromRGB(87, 87, 87),
-	g2 = Color3.fromRGB(138, 138, 138),   g3 = Color3.fromRGB(178, 178, 178), ink = Color3.new(1, 1, 1),
-	field = Color3.fromRGB(12, 12, 12),   hover = Color3.fromRGB(20, 20, 20), sel = Color3.fromRGB(30, 30, 30),
-	track = Color3.fromRGB(41, 41, 41),   focus = Color3.fromRGB(18, 18, 18), light = Color3.new(1, 1, 1),
+local C = {                                              -- black, white and the greys between them
+	night = Color3.new(0, 0, 0),          card = Color3.fromRGB(14, 14, 14),   track = Color3.fromRGB(41, 41, 41),
+	g1 = Color3.fromRGB(87, 87, 87),      g2 = Color3.fromRGB(138, 138, 138),  g3 = Color3.fromRGB(178, 178, 178),
+	dim = Color3.fromRGB(226, 226, 226),  ink = Color3.new(1, 1, 1),
 }
+-- The one style. Everything in the window takes its sizes, corners and lines from here, so nothing drifts apart:
+--  * a filled white shape is on, chosen, or a section's main button. White name: you can change it. Grey name: only to read.
+--  * what's pressed is a pill, what's filled in lies on a line. Both are `high` high, in a row of `row`.
+--  * every line and outline is one pixel of the screen, at `rest`, and at `over` with the mouse on it.
+local Z = {
+	small = 12, note = 13, text = 15, big = 28,              -- letters: section heads, descriptions, names and values, a page's first words
+	row = 65, line = 44, pad = 13, high = 40, field = 200,   -- a row, a row that's only read, its space above and below, a control, a field's width
+	gap = 12, icon = 16, sign = 14, bar = 4,                 -- between buttons, icons, small icons to press, scroll bars
+	r = 16, ri = 11,                                         -- corners: panels, and what lies in them
+	rest = 0.72, over = 0.35, fill = 0.92,                   -- see-through: lines at rest and under the mouse, and what the mouse is on
+}
+-- what the painting, the tabs, the pages and the lines share. 60% of the screen by default, so the game's own buttons around it
+-- stay reachable; the square button makes it big
+local view = { zoom = 0.6, mode = "home", fit = function() return 1 end }
 
 local function new(class, props, children)
 	local o = Instance.new(class)
 	if o:IsA("GuiObject") then o.BorderSizePixel = 0 end
 	if o:IsA("GuiButton") then o.AutoButtonColor = false end
 	if o:IsA("TextLabel") or o:IsA("TextButton") or o:IsA("TextBox") then
-		o.Text = ""; o.FontFace = F(); o.TextSize = 15; o.TextColor3 = C.ink
+		o.Text = ""; o.FontFace = F(); o.TextSize = Z.text; o.TextColor3 = C.ink
 		o.TextXAlignment = Enum.TextXAlignment.Left
 		if not o:IsA("TextButton") then o.BackgroundTransparency = 1 end
 	end
@@ -28,15 +40,41 @@ local function new(class, props, children)
 	return o
 end
 local function corner(p, r) return new("UICorner", { CornerRadius = (r == 99 and UDim.new(1, 0)) or UDim.new(0, r), Parent = p }) end
-local function stroke(p, color, th, tr)
-	return new("UIStroke", { Color = color, Thickness = th or 1, Transparency = tr or 0,
-		ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = p })
+-- a line is one design pixel, but never less than one on the screen. thin(object, kind) keeps it that way when the window's size changes
+local function hair() return math.max(1, 1 / math.max(view.fit(), 0.05)) end
+view.thin = {
+	line = function(o, h) o.Size = UDim2.new(o.Size.X.Scale, o.Size.X.Offset, 0, h) end,
+	fill = function(o, h) o.Size = UDim2.new(o.Size.X.Scale, o.Size.X.Offset, 0, 2 * h) end,
+	edge = function(o, h) o.Thickness = h end,
+	-- inside a pill's edge, as CSS borders lie (a UIStroke lies outside of what it's on)
+	rim = function(o, h)
+		o.Position, o.Size = UDim2.fromOffset(h, h), UDim2.new(1, -2 * h, 1, -2 * h)
+		local s = o:FindFirstChildOfClass("UIStroke")
+		if s then s.Thickness = h end
+	end,
+}
+local function thin(o, kind)
+	o:SetAttribute("thin", kind)
+	view.thin[kind](o, hair())
+	return o
 end
--- an outline that lies inside a pill's edge, as CSS borders do (a UIStroke lies outside of what it's on)
-local function rim(p, th, tr, z)
-	local f = new("Frame", { Position = UDim2.fromOffset(th, th), Size = UDim2.new(1, -2 * th, 1, -2 * th), BackgroundTransparency = 1, ZIndex = z or 1, Parent = p })
+function view.rethin(from)
+	local h = hair()
+	for _, o in ipairs(from:GetDescendants()) do
+		local kind = o:GetAttribute("thin")
+		if kind then view.thin[kind](o, h) end
+	end
+end
+local function stroke(p, color, th, tr)
+	local s = new("UIStroke", { Color = color, Thickness = th or 1, Transparency = tr or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = p })
+	return th and s or thin(s, "edge")
+end
+local function rim(p, tr, z)
+	local f = new("Frame", { BackgroundTransparency = 1, ZIndex = z or 1, Parent = p })
 	corner(f, 99)
-	return stroke(f, C.ink, th, tr)
+	local s = stroke(f, C.ink, 1, tr)
+	thin(f, "rim")
+	return s
 end
 local SEMI, BOLD = Enum.FontWeight.SemiBold, Enum.FontWeight.Bold
 -- Everything that moves goes by the design's own CSS curves. css(object, seconds, { Property = value }, curve, delay): like a CSS
@@ -167,26 +205,23 @@ do
 	if not pcall(function() glow.Interactable = false end) then glow.Visible = false end
 end
 local win = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.night, ClipsDescendants = true, Active = true, Parent = holder })
-corner(win, 14); stroke(win, Color3.fromRGB(42, 42, 42))
--- a hairline: one design pixel, but never less than one on the screen
-local function hair() return math.max(1, 1 / math.max(uiScale.Scale, 0.05)) end
+corner(win, Z.r)
 
--- 60% of the screen by default, so the game's own buttons around it stay reachable; the square button makes it big
-local view = { zoom = 0.6, mode = "home" }                -- also what the painting, the tabs and the pages share
 do
 	view.fit = function()
 		local vp = workspace.CurrentCamera.ViewportSize
 		return math.min(vp.X * view.zoom / W, vp.Y * view.zoom / H)
 	end
 	uiScale.Scale = view.fit()
-	root:add(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function() uiScale.Scale = view.fit() end))
+	root:add(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function() uiScale.Scale = view.fit(); view.rethin(gui) end))
+	stroke(win, C.track)
 end
 
 -- The painting: graded and faded into the night beforehand, once for home and once dark and soft for the pages. It breathes
 -- (26 seconds each way), follows the mouse a little, and lies under the vignettes and a trace of grain.
 do
 	local stage = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.night, ZIndex = 1, Parent = win })
-	corner(stage, 14)
+	corner(stage, Z.r)
 	local AR = @AR@
 	local aw = math.min(1498, 708 * AR)
 	local ah = aw / AR
@@ -229,6 +264,14 @@ do
 	end))
 end
 
+-- everything the mouse can be on answers the same way: a bit lighter under it, a bit smaller while it's pressed
+local function press(b, scale, over)
+	b.MouseEnter:Connect(function() over(true) end)
+	b.MouseLeave:Connect(function() over(false); css(scale, 0.15, { Scale = 1 }, curve.spring) end)
+	b.MouseButton1Down:Connect(function() css(scale, 0.15, { Scale = 0.96 }, curve.spring) end)
+	b.MouseButton1Up:Connect(function() css(scale, 0.15, { Scale = 1 }, curve.spring) end)
+end
+
 -- title bar: floats over the painting
 local bar = new("Frame", { Size = UDim2.new(1, 0, 0, BAR), BackgroundTransparency = 1, Active = true, ZIndex = 10, Parent = win })
 local overlay = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 50, Parent = win })
@@ -240,16 +283,11 @@ do
 		local b = new("TextButton", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(1, -35 - (3 - n) * 34, 0, 37), Size = UDim2.fromOffset(26, 26),
 			BackgroundColor3 = C.ink, BackgroundTransparency = 1, ZIndex = 11, Parent = bar })
 		corner(b, 99)
-		local st, sc = rim(b, 1.5, 0.7, 11), new("UIScale", { Parent = b })
-		local ic = icon(name, 12, C.ink, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 12, Parent = b })
-		local function look(on, s)
-			css(b, 0.25, { BackgroundTransparency = on and 0 or 1 }); css(ic, 0.25, { ImageColor3 = on and C.night or C.ink })
-			css(st, 0.25, { Transparency = on and 0 or 0.7 }); css(sc, 0.35, { Scale = s }, curve.spring)
-		end
-		b.MouseEnter:Connect(function() look(true, 1.08) end)
-		b.MouseLeave:Connect(function() look(false, 1) end)
-		b.MouseButton1Down:Connect(function() look(true, 0.92) end)
-		b.MouseButton1Up:Connect(function() look(true, 1.08) end)
+		local st = rim(b, Z.rest, 11)
+		icon(name, 12, C.ink, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), ZIndex = 12, Parent = b })
+		press(b, new("UIScale", { Parent = b }), function(over)
+			css(b, 0.2, { BackgroundTransparency = over and Z.fill or 1 }); css(st, 0.2, { Transparency = over and Z.over or Z.rest })
+		end)
 		return b
 	end
 	view.min, view.max, view.close = round("minus", 1), round("square", 2), round("x", 3)
@@ -280,9 +318,11 @@ end
 
 -- minimise / maximise / close / toggle key
 local shown = true
+local openMenu                                           -- the menu that's open, if one is
 local function setShown(v)
 	shown = v
 	if v then
+		if view.pill then view.pill:Destroy(); view.pill = nil end
 		holder.Visible = true
 		local target = view.fit()
 		uiScale.Scale = target * 0.96; css(uiScale, 0.3, { Scale = target }, curve.ease)
@@ -291,11 +331,33 @@ local function setShown(v)
 		task.delay(0.2, function() if not shown then holder.Visible = false end end)
 	end
 end
-view.min.MouseButton1Click:Connect(function() setShown(false) end)
+-- hidden with its button: a pill at the top of the screen says for a while how it comes back, and brings it back
+local function pill()
+	if view.pill then view.pill:Destroy() end
+	local key = view.keyName and view.keyName()
+	local b = new("TextButton", { Text = "@NAME@ is hidden. Click here" .. (key and " or press " .. key or "") .. " to open it.", FontFace = F(SEMI), TextXAlignment = Enum.TextXAlignment.Center,
+		AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 24), Size = UDim2.fromOffset(0, Z.high), AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundColor3 = C.card, Parent = gui }, { new("UIPadding", { PaddingLeft = UDim.new(0, 20), PaddingRight = UDim.new(0, 20) }) })
+	corner(b, 99)
+	local st = stroke(b, C.ink, 1, Z.rest)
+	view.pill = b
+	b.MouseEnter:Connect(function() css(st, 0.2, { Transparency = Z.over }) end)
+	b.MouseLeave:Connect(function() css(st, 0.2, { Transparency = Z.rest }) end)
+	b.Activated:Connect(function() setShown(true) end)
+	task.delay(6, function()
+		if view.pill ~= b then return end
+		css(b, 0.4, { BackgroundTransparency = 1, TextTransparency = 1 }); css(st, 0.4, { Transparency = 1 })
+		task.wait(0.45)
+		if view.pill == b then view.pill = nil; b:Destroy() end
+	end)
+end
+view.min.MouseButton1Click:Connect(function() setShown(false); pill() end)
 view.max.MouseButton1Click:Connect(function()
 	view.zoom = (view.zoom < 0.9) and 0.96 or 0.6
+	if openMenu then openMenu.close() end
 	if view.zoom > 0.9 then holder.Position = UDim2.fromScale(0.5, 0.5) end
 	css(uiScale, 0.45, { Scale = view.fit() }, curve.ease)
+	view.rethin(gui)
 end)
 view.close.MouseButton1Click:Connect(function()
 	css(uiScale, 0.2, { Scale = uiScale.Scale * 0.96 }, curve.ease)
@@ -338,110 +400,155 @@ do
 	notify = function(title, msg)
 		if not box.Parent then return end
 		n += 1
-		local g = new("CanvasGroup", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.card, BackgroundTransparency = 0.06,
+		local g = new("CanvasGroup", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.card,
 			GroupTransparency = 1, LayoutOrder = n, ZIndex = 60, Parent = box })
-		corner(g, 16); stroke(g, C.ink, 1, 0.78)
-		new("UIPadding", { PaddingTop = UDim.new(0, 14), PaddingBottom = UDim.new(0, 14), PaddingLeft = UDim.new(0, 18), PaddingRight = UDim.new(0, 18), Parent = g })
+		corner(g, Z.r); stroke(g, C.ink, nil, Z.rest)
+		new("UIPadding", { PaddingTop = UDim.new(0, Z.pad), PaddingBottom = UDim.new(0, Z.pad), PaddingLeft = UDim.new(0, 17), PaddingRight = UDim.new(0, 17), Parent = g })
 		new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder, Parent = g })
-		text({ Text = tostring(title), FontFace = F(SEMI), Size = UDim2.new(1, 0, 0, 16), LayoutOrder = 1, ZIndex = 61, Parent = g })
-		text({ Text = tostring(msg), TextSize = 13, LineHeight = 1.21, TextColor3 = C.g2, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
+		text({ Text = tostring(title), FontFace = F(SEMI), Size = UDim2.new(1, 0, 0, 18), LayoutOrder = 1, ZIndex = 61, Parent = g })
+		text({ Text = tostring(msg), TextSize = Z.note, LineHeight = 1.21, TextColor3 = C.g2, TextWrapped = true, Size = UDim2.new(1, 0, 0, 0),
 			AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 2, ZIndex = 61, Parent = g })
 		css(g, 0.25, { GroupTransparency = 0 }, curve.ease)
-		task.delay(3.4, function()
-			if g.Parent then css(g, 0.3, { GroupTransparency = 1 }); task.wait(0.32); g:Destroy() end
-		end)
+		-- it stays while the mouse is on it, and a click puts it away
+		local over, gone = false, false
+		local function away()
+			if gone or not g.Parent then return end
+			gone = true
+			css(g, 0.3, { GroupTransparency = 1 })
+			task.delay(0.32, function() g:Destroy() end)
+		end
+		g.MouseEnter:Connect(function() over = true end)
+		g.MouseLeave:Connect(function() over = false; task.delay(1, function() if not over then away() end end) end)
+		g.InputBegan:Connect(function(i) if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then away() end end)
+		task.delay(3.4, function() if not over then away() end end)
 	end
 end
 
 ------------------------------------------------------------------------------------------------ controls
+-- a panel that lies over the page: menus, search results, messages, lists
+local function sheet(p, tr)
+	corner(p, Z.r)
+	return stroke(p, C.ink, nil, tr or Z.rest)
+end
+-- a small picture to press, at the end of a field or behind a name
+local function sign(parent, name, props)
+	props.Image, props.Size, props.ImageColor3, props.Parent = IMG["icon_" .. string.gsub(name, "-", "_")], UDim2.fromOffset(Z.sign, Z.sign), C.g2, parent
+	local b = new("ImageButton", props)
+	press(b, new("UIScale", { Parent = b }), function(over) css(b, 0.2, { ImageColor3 = over and C.ink or C.g2 }) end)
+	return b
+end
+-- the shell of everything that's filled in (menu, text, key, search): the same size, on a line that's grey at rest, brighter
+-- under the mouse, and runs white from the left while you're in it
+local function Field(parent, class)
+	local self = { over = false, on = false }
+	local f = new(class or "Frame", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(Z.field, Z.high), BackgroundTransparency = 1, Parent = parent })
+	local rest = thin(new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.fromScale(1, 0), BackgroundColor3 = C.ink, BackgroundTransparency = Z.rest, Parent = f }), "line")
+	local lit = thin(new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(), BackgroundColor3 = C.ink, ZIndex = 2, Parent = f }), "line")
+	function self.paint(on)
+		if on ~= nil then self.on = on end
+		css(rest, 0.2, { BackgroundTransparency = self.over and Z.over or Z.rest })
+		css(lit, 0.45, { Size = UDim2.new(self.on and 1 or 0, 0, 0, hair()) }, curve.ease)
+	end
+	f.MouseEnter:Connect(function() self.over = true; self.paint() end)
+	f.MouseLeave:Connect(function() self.over = false; self.paint() end)
+	self.frame, self.lit = f, lit
+	return self
+end
+-- a setting's name. Once the setting isn't what it started as, a small arrow behind the name puts it back
+local function Name(parent, label, y, right)
+	local self = {}
+	local line = new("Frame", { Position = UDim2.fromOffset(0, y), Size = UDim2.new(1, -right, 0, 18), BackgroundTransparency = 1, Parent = parent }, {
+		new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }) })
+	local t = text({ Text = label, FontFace = F(SEMI), AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 18), LayoutOrder = 1, Parent = line })
+	new("UISizeConstraint", { MaxSize = Vector2.new(511 - right - 24, 18), Parent = t })
+	local back, put
+	function self.mark(changed, fn)
+		put = fn
+		if changed and not back then
+			back = sign(line, "undo-2", { LayoutOrder = 2, ZIndex = 3 })
+			back.Activated:Connect(function() if put then put() end end)
+		end
+		if back then back.Visible = changed end
+	end
+	return self
+end
+
 -- pill that floods white, the thumb inverts to black
 local function Toggle(parent, on, onChange)
 	local self = { on = on }
 	local track = new("TextButton", { Size = UDim2.fromOffset(46, 26), BackgroundColor3 = C.ink, BackgroundTransparency = on and 0 or 1,
 		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Parent = parent })
 	corner(track, 99)
-	local st = rim(track, 1.5, on and 0 or 0.6)
+	local st = rim(track, on and 0 or Z.rest)
 	local ring = new("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = track })
 	corner(ring, 99)
 	local rs = stroke(ring, C.ink, 0, 1)
-	local thumb = new("Frame", { Size = UDim2.fromOffset(17, 17), AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = on and C.night or C.ink,
-		Position = UDim2.new(0, on and 24.5 or 4.5, 0.5, 0), ZIndex = 2, Parent = track })
+	local thumb = new("Frame", { Size = UDim2.fromOffset(18, 18), AnchorPoint = Vector2.new(0, 0.5), BackgroundColor3 = on and C.night or C.ink,
+		Position = UDim2.new(0, on and 24 or 4, 0.5, 0), ZIndex = 2, Parent = track })
 	corner(thumb, 99)
 	local pressed, over = false, false
 	local function paint()
 		if not track.Parent then return end
-		css(thumb, 0.42, { Position = UDim2.new(0, self.on and (pressed and 19.5 or 24.5) or 4.5, 0.5, 0) }, curve.spring)
-		css(thumb, 0.2, { Size = UDim2.fromOffset(pressed and 22 or 17, 17) }, curve.spring)
+		css(thumb, 0.42, { Position = UDim2.new(0, self.on and (pressed and 19 or 24) or 4, 0.5, 0) }, curve.spring)
+		css(thumb, 0.2, { Size = UDim2.fromOffset(pressed and 23 or 18, 18) }, curve.spring)
 		css(thumb, 0.3, { BackgroundColor3 = self.on and C.night or C.ink })
 		css(track, 0.35, { BackgroundTransparency = self.on and 0 or 1 }, curve.ease)
-		css(st, 0.35, { Transparency = self.on and 0 or over and 0.25 or 0.6 })
+		css(st, 0.35, { Transparency = self.on and 0 or over and Z.over or Z.rest })
 	end
 	local function pop()
 		if not track.Parent then return end
 		rs.Thickness, rs.Transparency = 0, 0.6
 		css(rs, 0.5, { Thickness = 9, Transparency = 1 }, curve.out)
 	end
-	track.MouseButton1Down:Connect(function() pressed = true; paint() end)
-	track.MouseButton1Up:Connect(function() pressed = false; paint() end)
-	track.MouseEnter:Connect(function() over = true; paint() end)
-	track.MouseLeave:Connect(function() over, pressed = false, false; paint() end)
-	track.Activated:Connect(function()
-		pressed = false; self.on = not self.on; paint(); pop(); onChange(self.on)
-	end)
+	-- the row it's in is part of it, and tells it when the mouse is on the row, presses it or lets go
+	function self.hover(v) over = v; if not v then pressed = false end paint() end
+	function self.down(v) pressed = v; paint() end
+	function self.flip() pressed = false; self.on = not self.on; paint(); pop(); onChange(self.on) end
 	function self.set(v) if v ~= self.on then self.on = v; paint(); pop() end end
+	track.MouseButton1Down:Connect(function() self.down(true) end)
+	track.MouseButton1Up:Connect(function() self.down(false) end)
+	track.Activated:Connect(self.flip)
 	return self
 end
 
--- a typed whole number of 1 or more ("2500", "2,500"), or nil
-local function typedNumber(t)
-	local n = tonumber((string.gsub(tostring(t), "[,%s]", "")))
-	if not n or n ~= n or n < 1 or n > 1e9 then return nil end
-	return math.floor(n + 0.5)
-end
--- hairline, white fill, the value set large
+-- hairline, white fill, and the value, which can be clicked and typed
+-- def = { name, from, to, now, suffix, decimals, onType }; onType: a typed number may lie past the slider's ends
 local function Slider(parent, def, value, onChange, maid)
 	local self = {}
-	local mn, mx, suffix = def[2], def[3], def[5]
-	local mult, fmt = 10 ^ (def[6] or 0), "%." .. (def[6] or 0) .. "f"     -- def[6]: decimal places
+	local mn, mx, suffix = def[2], def[3], def[5] or ""
+	local mult, fmt = 10 ^ (def[6] or 0), "%." .. (def[6] or 0) .. "f"
 	local T = 16
-	local row = new("Frame", { Size = UDim2.new(1, 0, 0, 78), BackgroundTransparency = 1, Parent = parent })
-	text({ Text = def[1], FontFace = F(SEMI), Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, -140, 0, 17), TextTruncate = Enum.TextTruncate.AtEnd, Parent = row })
-	-- def.onType: the number can be clicked and any whole number typed, past the slider's ends too
-	local out = new(def.onType and "TextBox" or "TextLabel", { Text = string.format(fmt, value) .. suffix, TextSize = 24, FontFace = F(BOLD), AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, 0, 0, 14), Size = UDim2.fromOffset(136, 29), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 3, Parent = row })
-	if def.onType then
-		out.ClearTextOnFocus = false
-		local u = new("Frame", { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, 0, 1, 1), Size = UDim2.new(0, 0, 0, hair()), BackgroundColor3 = C.ink, Parent = out })
-		out.Focused:Connect(function() css(u, 0.45, { Size = UDim2.new(1, 0, 0, hair()) }, curve.ease) end)
-		out.FocusLost:Connect(function() css(u, 0.45, { Size = UDim2.new(0, 0, 0, hair()) }, curve.ease) end)
+	local row = new("Frame", { Size = UDim2.new(1, 0, 0, Z.row), BackgroundTransparency = 1, Parent = parent })
+	self.name = Name(row, def[1], 12, 96)
+	local shell = Field(row)
+	shell.frame.AnchorPoint, shell.frame.Position, shell.frame.Size = Vector2.new(1, 0), UDim2.new(1, 0, 0, 8), UDim2.fromOffset(84, 26)
+	shell.frame.ZIndex = 5
+	local out = new("TextBox", { Text = "", FontFace = F(SEMI), ClearTextOnFocus = false, Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 5, Parent = shell.frame })
+	-- a number under a slider only shows its line once the mouse is on it
+	local rest = shell.frame:FindFirstChildOfClass("Frame")
+	rest.BackgroundTransparency = 1
+	function shell.paint(on)
+		if on ~= nil then shell.on = on end
+		css(rest, 0.2, { BackgroundTransparency = shell.over and Z.over or 1 })
+		css(shell.lit, 0.45, { Size = UDim2.new(shell.on and 1 or 0, 0, 0, hair()) }, curve.ease)
 	end
-	local rng = new("TextButton", { Position = UDim2.fromOffset(0, 43), Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Parent = row })
-	local thick = math.max(2, hair())
-	local track = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(1, 0, 0, thick),
-		BackgroundColor3 = C.ink, BackgroundTransparency = 0.84, Parent = rng })
-	corner(track, 99)
-	local fill = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(0, 0, 0, thick),
-		BackgroundColor3 = C.ink, ZIndex = 2, Parent = rng })
-	corner(fill, 99)
+	local rng = new("TextButton", { Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, Parent = row })
+	local track = thin(new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromScale(1, 0),
+		BackgroundColor3 = C.ink, BackgroundTransparency = Z.rest, Parent = rng }), "line")
+	local fill = thin(new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.new(),
+		BackgroundColor3 = C.ink, ZIndex = 2, Parent = rng }), "fill")
 	local halo = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(T + 8, T + 8), BackgroundColor3 = C.night, BackgroundTransparency = 0.25, ZIndex = 3, Parent = rng })
 	corner(halo, 99)
 	local knob = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(T, T), BackgroundColor3 = C.ink, ZIndex = 4, Parent = halo })
 	corner(knob, 99)
 	local kScale = new("UIScale", { Parent = halo })
-	local bubble = new("Frame", { AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0, 0), Size = UDim2.fromOffset(0, 21), AutomaticSize = Enum.AutomaticSize.X,
-		BackgroundColor3 = C.ink, BackgroundTransparency = 1, ZIndex = 6, Parent = halo })
-	corner(bubble, 99)
-	new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), Parent = bubble })
-	local bScale = new("UIScale", { Scale = 0.6, Parent = bubble })
-	local bText = text({ Text = "", TextSize = 11, FontFace = F(BOLD), TextColor3 = C.night, TextTransparency = 1, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.new(0, 0, 1, 0),
-		TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 7, Parent = bubble })
 
 	local function place(v) return math.clamp((v - mn) / (mx - mn), 0, 1) end
 	local pn = new("NumberValue", { Value = place(value) })
 	maid:add(pn)
 	local function render()
 		local v = pn.Value
-		fill.Size = UDim2.new(v, T / 2 - T * v, 0, thick)
+		fill.Size = UDim2.new(v, T / 2 - T * v, 0, 2 * hair())
 		halo.Position = UDim2.new(v, T / 2 - T * v, 0.5, 0)
 	end
 	pn.Changed:Connect(render); render()
@@ -449,7 +556,7 @@ local function Slider(parent, def, value, onChange, maid)
 	local function show(v)
 		local r = math.floor(v * mult + 0.5) / mult
 		if r ~= current then current = r; onChange(r) end
-		out.Text = string.format(fmt, r) .. suffix; bText.Text = out.Text
+		if not shell.on then out.Text = string.format(fmt, r) .. suffix end
 	end
 	show(value)
 	local function to(v, t)
@@ -465,10 +572,8 @@ local function Slider(parent, def, value, onChange, maid)
 		return last
 	end
 	local function knobState()
-		css(kScale, 0.25, { Scale = dragging and 1.3 or (over and 1.12 or 1) }, curve.spring)
-		css(bubble, 0.18, { BackgroundTransparency = dragging and 0 or 1 }); css(bText, 0.18, { TextTransparency = dragging and 0 or 1 })
-		css(bubble, 0.25, { Position = UDim2.new(0.5, 0, 0, dragging and -6 or 0) }, curve.spring)
-		css(bScale, 0.25, { Scale = dragging and 1 / 1.3 or 0.6 }, curve.spring)
+		css(kScale, 0.25, { Scale = dragging and 1.25 or (over and 1.12 or 1) }, curve.spring)
+		css(track, 0.2, { BackgroundTransparency = (over or dragging) and Z.over + 0.2 or Z.rest })
 	end
 	rng.MouseEnter:Connect(function() over = true; knobState() end)
 	rng.MouseLeave:Connect(function() over = false; knobState() end)
@@ -492,17 +597,20 @@ local function Slider(parent, def, value, onChange, maid)
 		end
 	end))
 	function self.set(v) last = v; to(v, 0.28) end
-	if def.onType then
-		out.FocusLost:Connect(function()
-			local n = typedNumber(out.Text)
-			if n and n ~= current then
-				self.set(n)
-				def.onType(n)
-			else
-				out.Text = string.format(fmt, current) .. suffix      -- not a number, or the same one: put it back
-			end
-		end)
-	end
+	out.Focused:Connect(function() shell.paint(true); out.Text = string.format(fmt, current) end)
+	out.FocusLost:Connect(function()
+		shell.paint(false)
+		-- "2500", "2,500" or "40%"; what isn't a number leaves things as they were
+		local n = tonumber((string.gsub(out.Text, "[^%d%.%-]", "")))
+		if n and n == n then
+			if def.onType then n = math.clamp(math.floor(n + 0.5), 1, 1e9) else n = math.clamp(math.floor(n * mult + 0.5) / mult, mn, mx) end
+		end
+		if n and n == n and n ~= current then
+			self.set(n)
+			if def.onType then def.onType(n) end
+		end
+		out.Text = string.format(fmt, current) .. suffix
+	end)
 	return self
 end
 
@@ -510,15 +618,18 @@ end
 local function Segment(parent, options, idx, onChange)
 	local self = { idx = idx }
 	local n = #options
-	local box = new("Frame", { Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1, Parent = parent })
-	corner(box, 99); rim(box, 1, 0.78)
+	local box = new("Frame", { Size = UDim2.new(1, 0, 0, Z.high), BackgroundTransparency = 1, Parent = parent })
+	corner(box, 99)
+	local st = rim(box, Z.rest)
 	local function at(k) return UDim2.new((k - 1) / n, 4 - 8 * (k - 1) / n, 0, 4) end
-	local pill = new("Frame", { Position = at(idx or 1), Size = UDim2.new(1 / n, -8 / n, 0, 38), BackgroundColor3 = C.ink, Visible = idx ~= nil, Parent = box })
+	local pill = new("Frame", { Position = at(idx or 1), Size = UDim2.new(1 / n, -8 / n, 1, -8), BackgroundColor3 = C.ink, Visible = idx ~= nil, Parent = box })
 	corner(pill, 99)
 	local btns = {}
 	local function paint(over)
-		for k, b in ipairs(btns) do css(b, 0.3, { TextColor3 = k == self.idx and C.night or k == over and C.ink or C.g2 }) end
+		for k, b in ipairs(btns) do css(b, 0.2, { TextColor3 = k == self.idx and C.night or k == over and C.ink or C.g2 }) end
 	end
+	box.MouseEnter:Connect(function() css(st, 0.2, { Transparency = Z.over }) end)
+	box.MouseLeave:Connect(function() css(st, 0.2, { Transparency = Z.rest }) end)
 	function self.set(k)
 		self.idx = k; pill.Visible = true
 		css(pill, 0.42, { Position = at(k) }, curve.spring); paint()
@@ -535,31 +646,25 @@ local function Segment(parent, options, idx, onChange)
 	return self
 end
 
--- dropdown: an underlined field and a dark glass menu that scrolls when it's long
-local openMenu
-local function Dropdown(parent, options, idx, onChange, maid, width)
+-- a field that opens a menu, which scrolls when it's long
+local function Dropdown(parent, options, idx, onChange, maid)
 	local self = { idx = idx }
-	width = width or 200
-	local ROW, MAXROWS = 38, 8
-	local btn = new("TextButton", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(width, 38),
-		BackgroundTransparency = 1, ClipsDescendants = true, Parent = parent })
-	local under = new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, hair()), BackgroundColor3 = C.ink,
-		BackgroundTransparency = 0.78, Parent = btn })
+	local ROW, MAXROWS = Z.high, 8
+	local shell = Field(parent, "TextButton")
+	local btn = shell.frame
+	btn.ClipsDescendants = true
 	local empty = #options == 0
 	local val = text({ Text = empty and "None found" or (idx and options[idx] or "Choose…"), FontFace = F(SEMI), TextColor3 = idx and C.ink or C.g2,
 		Size = UDim2.new(1, -24, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, Parent = btn })
-	local chevBox = new("CanvasGroup", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(16, 16),
+	local chevBox = new("CanvasGroup", { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0), Size = UDim2.fromOffset(Z.icon, Z.icon),
 		BackgroundTransparency = 1, Parent = btn })                    -- lets the chevron rotate inside the scrolling page
-	local chev = icon("chevron-down", 16, C.g2, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Parent = chevBox })
-	local menu, items, list, hi, overBtn, overMenu = nil, {}, nil, idx or 1, false, false
-	local function line() css(under, 0.2, { BackgroundTransparency = (menu or overBtn) and 0 or 0.78 }) end
-	btn.MouseEnter:Connect(function() overBtn = true; line() end)
-	btn.MouseLeave:Connect(function() overBtn = false; line() end)
+	local chev = icon("chevron-down", Z.icon, C.g2, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Parent = chevBox })
+	local menu, items, list, hi, overMenu = nil, {}, nil, idx or 1, false
 
 	local function highlight(k, scroll)
 		hi = k
 		for j, it in ipairs(items) do
-			css(it.row, 0.15, { BackgroundTransparency = (j == k) and 0.92 or 1 })
+			css(it.row, 0.15, { BackgroundTransparency = (j == k) and Z.fill or 1 })
 			css(it.label, 0.15, { TextColor3 = (j == k or j == self.idx) and C.ink or C.g2 })
 		end
 		if scroll and list then
@@ -574,7 +679,7 @@ local function Dropdown(parent, options, idx, onChange, maid, width)
 		local m = menu; menu = nil; items = {}; list = nil
 		overMenu = false                                      -- its MouseLeave never comes once it's gone
 		if openMenu == self then openMenu = nil end
-		css(chev, 0.35, { Rotation = 0 }, curve.spring); css(chev, 0.2, { ImageColor3 = C.g2 }); line()
+		css(chev, 0.35, { Rotation = 0 }, curve.spring); css(chev, 0.2, { ImageColor3 = C.g2 }); shell.paint(false)
 		css(m.stroke, 0.16, { Transparency = 1 }); css(m.group, 0.16, { GroupTransparency = 1 })
 		css(m.scale, 0.24, { Scale = 0.96 }, curve.ease)
 		task.delay(0.24, function() m.box:Destroy() end)
@@ -593,30 +698,29 @@ local function Dropdown(parent, options, idx, onChange, maid, width)
 		openMenu = self
 		local s = uiScale.Scale
 		local pos = (btn.AbsolutePosition - overlay.AbsolutePosition) / s
-		local mw = width
+		local mw = Z.field
 		for _, o in ipairs(options) do mw = math.max(mw, math.min(ulen(o) * 8.2 + 62, 420)) end
 		local scrolls = #options > MAXROWS
 		local hgt = math.min(#options, MAXROWS) * ROW + 10
-		local up = pos.Y + 38 + 8 + hgt + 16 > H and pos.Y - 8 - hgt - 16 > 0
-		local goal = up and pos.Y - 8 or pos.Y + 38 + 8
+		local up = pos.Y + Z.high + 8 + hgt + 16 > H and pos.Y - 8 - hgt - 16 > 0
+		local goal = up and pos.Y - 8 or pos.Y + Z.high + 8
 		local box = new("Frame", { AnchorPoint = Vector2.new(1, up and 1 or 0), BackgroundTransparency = 1, ZIndex = 55,
-			Position = UDim2.fromOffset(pos.X + width, goal + (up and 8 or -8)), Size = UDim2.fromOffset(mw, hgt), Parent = overlay })
-		corner(box, 16)
+			Position = UDim2.fromOffset(pos.X + Z.field, goal + (up and 8 or -8)), Size = UDim2.fromOffset(mw, hgt), Parent = overlay })
 		local group = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = C.card, GroupTransparency = 1, ZIndex = 55, Parent = box })
-		corner(group, 16)
-		menu = { box = box, group = group, stroke = stroke(box, C.ink, 1, 1), scale = new("UIScale", { Scale = 0.96, Parent = box }) }
+		corner(group, Z.r)
+		menu = { box = box, group = group, stroke = sheet(box, 1), scale = new("UIScale", { Scale = 0.96, Parent = box }) }
 		list = new("ScrollingFrame", { Position = UDim2.fromOffset(5, 5), Size = UDim2.new(1, -10, 1, -10), BackgroundTransparency = 1,
-			CanvasSize = UDim2.fromOffset(0, #options * ROW), ScrollBarThickness = scrolls and 4 or 0, ScrollBarImageColor3 = C.g1,
+			CanvasSize = UDim2.fromOffset(0, #options * ROW), ScrollBarThickness = scrolls and Z.bar or 0, ScrollBarImageColor3 = C.g1,
 			ScrollingDirection = Enum.ScrollingDirection.Y, ZIndex = 55, Parent = group })
 		box.MouseEnter:Connect(function() overMenu = true end)
 		box.MouseLeave:Connect(function() overMenu = false end)
 		for k, o in ipairs(options) do
 			local row = new("TextButton", { Position = UDim2.fromOffset(0, (k - 1) * ROW - 4), Size = UDim2.new(1, scrolls and -8 or 0, 0, ROW),
 				BackgroundColor3 = C.ink, BackgroundTransparency = 1, ZIndex = 56, Parent = list })
-			corner(row, 11)
+			corner(row, Z.ri)
 			local lab = text({ Text = o, FontFace = F(SEMI), TextColor3 = (k == self.idx) and C.ink or C.g2, Position = UDim2.fromOffset(12, 0),
 				Size = UDim2.new(1, -48, 1, 0), TextTransparency = 1, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 57, Parent = row })
-			local chk = icon("check", 15, C.ink, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
+			local chk = icon("check", Z.icon, C.ink, { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
 				ImageTransparency = 1, ZIndex = 57, Parent = row })
 			local d = math.min(k - 1, 10) * 0.028
 			if k == self.idx then
@@ -631,16 +735,16 @@ local function Dropdown(parent, options, idx, onChange, maid, width)
 		end
 		if self.idx then list.CanvasPosition = Vector2.new(0, math.max(0, (self.idx - 1) * ROW - (hgt - ROW) / 2)) end
 		highlight(self.idx or 1)
-		css(chev, 0.35, { Rotation = 180 }, curve.spring); css(chev, 0.2, { ImageColor3 = C.ink }); line()
-		css(menu.stroke, 0.16, { Transparency = 0.78 }); css(group, 0.16, { GroupTransparency = 0 })
+		css(chev, 0.35, { Rotation = 180 }, curve.spring); css(chev, 0.2, { ImageColor3 = C.ink }); shell.paint(true)
+		css(menu.stroke, 0.16, { Transparency = Z.rest }); css(group, 0.16, { GroupTransparency = 0 })
 		css(menu.scale, 0.28, { Scale = 1 }, curve.menu)
-		css(box, 0.28, { Position = UDim2.fromOffset(pos.X + width, goal) }, curve.menu)
+		css(box, 0.28, { Position = UDim2.fromOffset(pos.X + Z.field, goal) }, curve.menu)
 	end
 	self.close, self.choose = close, choose
 	btn.MouseButton1Click:Connect(function() if menu then close() else open() end end)
 	maid:add(UIS.InputBegan:Connect(function(i)
 		if not menu then return end
-		if i.UserInputType == Enum.UserInputType.MouseButton1 and not overBtn and not overMenu then close()
+		if i.UserInputType == Enum.UserInputType.MouseButton1 and not shell.over and not overMenu then close()
 		elseif i.KeyCode == Enum.KeyCode.Down then highlight(hi % #options + 1, true)
 		elseif i.KeyCode == Enum.KeyCode.Up then highlight((hi - 2) % #options + 1, true)
 		elseif i.KeyCode == Enum.KeyCode.Return then choose(hi)
@@ -651,13 +755,13 @@ local function Dropdown(parent, options, idx, onChange, maid, width)
 end
 
 -- button: runs its action in its own thread and shows working / done / failed
--- def = { label, icon, primary, fn, needsConfirm }
+-- def = { label, icon, primary, fn, needsConfirm }. A section has one white button at most, and it's the first one
 local function Button(parent, def, order, size)
 	local label, iconName, pri, fn, confirm = def[1], def[2], def[3], def[4], def[5]
 	local fg = pri and C.night or C.ink
-	local b = new("TextButton", { Size = size or UDim2.new(1, 0, 0, 46), LayoutOrder = order, BackgroundColor3 = C.ink, BackgroundTransparency = pri and 0 or 1, Parent = parent })
+	local b = new("TextButton", { Size = size or UDim2.new(1, 0, 0, Z.high), LayoutOrder = order, BackgroundColor3 = C.ink, BackgroundTransparency = pri and 0 or 1, Parent = parent })
 	corner(b, 99)
-	local bst = not pri and rim(b, 1, 0.62)
+	local bst = not pri and rim(b, Z.rest)
 	local sc = new("UIScale", { Parent = b })
 	local rips = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Parent = b })
 	corner(rips, 99)
@@ -665,9 +769,9 @@ local function Button(parent, def, order, size)
 	local function layer(icName, lbl, y)
 		local f = new("Frame", { Size = UDim2.fromScale(1, 1), Position = UDim2.fromScale(0, y), BackgroundTransparency = 1, Parent = clip },
 			{ new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Center,
-				VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 7.5), SortOrder = Enum.SortOrder.LayoutOrder }) })
-		local ic = icName and icon(icName, 16, fg, { LayoutOrder = 1, Parent = f })
-		local t = text({ Text = lbl, FontFace = F(SEMI), TextColor3 = fg, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 46), LayoutOrder = 2, Parent = f })
+				VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }) })
+		local ic = icName and icon(icName, Z.icon, fg, { LayoutOrder = 1, Parent = f })
+		local t = text({ Text = lbl, FontFace = F(SEMI), TextColor3 = fg, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, Z.high), LayoutOrder = 2, Parent = f })
 		return f, t, ic
 	end
 	local idle, idleLbl = layer(iconName, label, 0)
@@ -680,29 +784,24 @@ local function Button(parent, def, order, size)
 	local done, doneLbl, doneIc = layer("circle-check", "Done", 1)
 	local st, armed = "idle", false
 	local function move(f, y) css(f, 0.35, { Position = UDim2.fromScale(0, y) }, curve.swap) end
-	b.MouseEnter:Connect(function()
-		if pri then css(b, 0.2, { BackgroundColor3 = Color3.fromRGB(233, 233, 233) }) else css(b, 0.2, { BackgroundTransparency = 0.95 }); css(bst, 0.2, { Transparency = 0 }) end
-	end)
-	b.MouseLeave:Connect(function()
-		css(sc, 0.15, { Scale = 1 }, curve.spring)
-		if pri then css(b, 0.2, { BackgroundColor3 = C.ink }) else css(b, 0.2, { BackgroundTransparency = 1 }); css(bst, 0.2, { Transparency = 0.62 }) end
+	press(b, sc, function(over)
+		if pri then css(b, 0.2, { BackgroundColor3 = over and C.dim or C.ink })
+		else css(b, 0.2, { BackgroundTransparency = over and Z.fill or 1 }); css(bst, 0.2, { Transparency = over and Z.over or Z.rest }) end
 	end)
 	b.MouseButton1Down:Connect(function()
-		css(sc, 0.15, { Scale = 0.96 }, curve.spring)
 		local s = uiScale.Scale
-		local m = (UIS:GetMouseLocation() - b.AbsolutePosition) / s
+		local m = (UIS:GetMouseLocation() + gui.AbsolutePosition - b.AbsolutePosition) / s   -- the mouse is measured from the screen's corner, and so is gui
 		local z = math.max(b.AbsoluteSize.X, b.AbsoluteSize.Y) / s * 2.2
 		local rip = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(m.X, m.Y), Size = UDim2.fromOffset(0, 0),
-			BackgroundColor3 = pri and C.night or C.ink, BackgroundTransparency = pri and 0.84 or 0.82, Parent = rips })
+			BackgroundColor3 = pri and C.night or C.ink, BackgroundTransparency = 0.83, Parent = rips })
 		corner(rip, 99)
 		css(rip, 0.6, { Size = UDim2.fromOffset(z, z), BackgroundTransparency = 1 }, curve.out)
 		task.delay(0.62, function() rip:Destroy() end)
 	end)
-	b.MouseButton1Up:Connect(function() css(sc, 0.15, { Scale = 1 }, curve.spring) end)
 	b.Activated:Connect(function()
 		if st ~= "idle" then return end
 		if confirm and not armed then
-			armed = true; idleLbl.Text = "Click again to confirm"
+			armed = true; idleLbl.Text = "Click again"
 			task.delay(2.5, function() if armed and b.Parent then armed = false; idleLbl.Text = label end end)
 			return
 		end

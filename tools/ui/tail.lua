@@ -16,12 +16,12 @@ end
 do
 	local group = new("CanvasGroup", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, GroupTransparency = 1, Parent = panel })
 	local scroll = new("ScrollingFrame", { Position = UDim2.fromOffset(290, 0), Size = UDim2.new(1, -290, 1, 0), BackgroundTransparency = 1,
-		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 8, ScrollBarImageColor3 = Color3.fromRGB(38, 38, 38),
+		CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = Z.bar, ScrollBarImageColor3 = C.g1,
 		ScrollingDirection = Enum.ScrollingDirection.Y, Parent = group })
 	pages.scroll = scroll
 	-- what scrolls up dissolves before it reaches the title bar
 	local top = new("Frame", { Position = UDim2.fromOffset(290, 0), Size = UDim2.new(1, -290, 0, 96), BackgroundColor3 = C.night, ZIndex = 3, Parent = panel })
-	corner(top, 14)
+	corner(top, Z.r)
 	new("UIGradient", { Rotation = 90, Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.6, 0.02), NumberSequenceKeypoint.new(1, 1) }), Parent = top })
 	local turn = 0
 	function pages.fade(to, sec, delay)
@@ -32,8 +32,10 @@ do
 		css(top, sec, { BackgroundTransparency = to }, curve.ease, delay)
 		if to == 0 then task.delay(sec + (delay or 0) + 0.05, function() if turn == mine then scroll.Parent = panel end end) end
 	end
+	pages.at = {}                                          -- how far down each page was when it was left
 	function pages.build(t)
 		panelMaid:clean()
+		building.page = t.id
 		table.clear(TOGGLES)
 		table.clear(building.numbers); table.clear(building.resets)
 		scroll.CanvasPosition = Vector2.zero
@@ -42,20 +44,20 @@ do
 		new("UIPadding", { PaddingTop = UDim.new(0, 103), PaddingBottom = UDim.new(0, 26), Parent = content })
 		local h2 = text({ Text = t.name .. ".", TextSize = 116, FontFace = HEAD, Size = UDim2.new(1, 0, 0, 107), LayoutOrder = 1, Parent = content })
 		new("UIGradient", { Rotation = 90, Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, C.ink), ColorSequenceKeypoint.new(0.4, C.ink),
-			ColorSequenceKeypoint.new(1, Color3.fromRGB(154, 154, 154)) }), Parent = h2 })
+			ColorSequenceKeypoint.new(1, C.g3) }), Parent = h2 })
 		local lede = new("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, LayoutOrder = 2, Parent = content })
 		new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Parent = lede })
 		new("UIPadding", { PaddingTop = UDim.new(0, 26), PaddingBottom = UDim.new(0, 41), Parent = lede })
-		local says = text({ Text = t.desc or "", TextSize = 28, LineHeight = 1.02, FontFace = F(BOLD), TextWrapped = true, Size = UDim2.new(0, ulen(t.desc or "") <= 64 and 453 or 700, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 1, Parent = lede })
+		local says = text({ Text = t.desc or "", TextSize = Z.big, LineHeight = 1.02, FontFace = F(BOLD), TextWrapped = true, Size = UDim2.new(0, ulen(t.desc or "") <= 64 and 453 or 700, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 1, Parent = lede })
 		fitText(says)
-		local reset = new("TextButton", { Text = "Reset to defaults.", TextSize = 28, FontFace = F(BOLD), TextColor3 = Color3.fromRGB(125, 125, 125), BackgroundTransparency = 1,
+		local reset = new("TextButton", { Text = "Reset to defaults.", TextSize = Z.big, FontFace = F(BOLD), TextColor3 = C.g2, BackgroundTransparency = 1,
 			Size = UDim2.fromOffset(0, 29), AutomaticSize = Enum.AutomaticSize.X, LayoutOrder = 2, Visible = false, Parent = lede })
 		reset.MouseEnter:Connect(function() css(reset, 0.2, { TextColor3 = C.ink }) end)
-		reset.MouseLeave:Connect(function() css(reset, 0.2, { TextColor3 = Color3.fromRGB(125, 125, 125) }) end)
+		reset.MouseLeave:Connect(function() css(reset, 0.2, { TextColor3 = C.g2 }) end)
 		local armed = false
 		reset.MouseButton1Click:Connect(function()
 			if not armed then
-				armed = true; reset.Text = "Click again to reset."
+				armed = true; reset.Text = "Click again."
 				task.delay(2.5, function() if reset.Parent then armed = false; reset.Text = "Reset to defaults." end end)
 				return
 			end
@@ -86,6 +88,14 @@ do
 		end)
 		for i, n in ipairs(list) do n.label.Text = string.format("%02d", i) end
 		reset.Visible = #building.resets > 0
+		-- back to where you were on it, once everything is there to scroll through
+		local at = pages.at[t.id]
+		if at and not pages.jump then
+			task.spawn(function()
+				RunService.Heartbeat:Wait()
+				if content.Parent then scroll.CanvasPosition = at end
+			end)
+		end
 	end
 end
 
@@ -108,7 +118,7 @@ end
 onClock(0.25, function()
 	for _, tb in pairs(tabs) do
 		if tb.over then
-			local m = UIS:GetMouseLocation() - game:GetService("GuiService"):GetGuiInset()
+			local m = UIS:GetMouseLocation() + gui.AbsolutePosition
 			local p, s = tb.btn.AbsolutePosition, tb.btn.AbsoluteSize
 			if m.X < p.X - 2 or m.Y < p.Y - 2 or m.X > p.X + s.X + 2 or m.Y > p.Y + s.Y + 2 then tb.over = false pages.paint(tb) end
 		end
@@ -181,8 +191,8 @@ end
 do
 	local cap = new("CanvasGroup", { AnchorPoint = Vector2.new(0, 1), Size = UDim2.fromOffset(900, 50), BackgroundTransparency = 1, ZIndex = 5, Parent = win })
 	new("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, VerticalAlignment = Enum.VerticalAlignment.Center, Padding = UDim.new(0, 13), SortOrder = Enum.SortOrder.LayoutOrder, Parent = cap })
-	local cover = new("ImageLabel", { Size = UDim2.fromOffset(46, 46), BackgroundColor3 = Color3.fromRGB(21, 21, 21), BackgroundTransparency = 0, ScaleType = Enum.ScaleType.Crop, LayoutOrder = 1, Parent = cap })
-	corner(cover, 4)
+	local cover = new("ImageLabel", { Size = UDim2.fromOffset(46, 46), BackgroundColor3 = C.card, BackgroundTransparency = 0, ScaleType = Enum.ScaleType.Crop, LayoutOrder = 1, Parent = cap })
+	corner(cover, Z.ri)
 	pcall(function() cover.Image = "rbxthumb://type=GameIcon&id=" .. tostring(game.GameId) .. "&w=150&h=150" end)
 	local function block(order, k, lines)
 		local b = new("Frame", { Size = UDim2.fromOffset(0, 50), AutomaticSize = Enum.AutomaticSize.X, BackgroundTransparency = 1, LayoutOrder = order, Parent = cap })
@@ -190,7 +200,7 @@ do
 		new("UISizeConstraint", { MaxSize = Vector2.new(380, 50), Parent = b })
 		local out = {}
 		for i = 0, lines do
-			out[i] = text({ Text = i == 0 and k or "", TextSize = 13, FontFace = F(SEMI), TextColor3 = i == 1 and C.ink or C.g2, AutomaticSize = Enum.AutomaticSize.X, Position = UDim2.fromOffset(0, i * 16.5 + (lines == 1 and 8 or 0)),
+			out[i] = text({ Text = i == 0 and k or "", TextSize = Z.note, FontFace = F(SEMI), TextColor3 = i == 1 and C.ink or C.g2, AutomaticSize = Enum.AutomaticSize.X, Position = UDim2.fromOffset(0, i * 16.5 + (lines == 1 and 8 or 0)),
 				Size = UDim2.fromOffset(0, 16), Parent = b })
 		end
 		return out
@@ -206,7 +216,7 @@ do
 		Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder, Parent = small })
 	local dot = new("Frame", { Size = UDim2.fromOffset(6, 6), BackgroundColor3 = C.g1, LayoutOrder = 1, ZIndex = 11, Parent = small })
 	corner(dot, 99)
-	local line = text({ Text = "", TextSize = 13, FontFace = F(SEMI), TextColor3 = C.g2, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 20), LayoutOrder = 2, ZIndex = 11, Parent = small })
+	local line = text({ Text = "", TextSize = Z.note, FontFace = F(SEMI), TextColor3 = C.g2, AutomaticSize = Enum.AutomaticSize.X, Size = UDim2.fromOffset(0, 20), LayoutOrder = 2, ZIndex = 11, Parent = small })
 	local function short(s, n) return utf8.len(s) and utf8.len(s) > n and string.sub(s, 1, utf8.offset(s, n - 1) - 1) .. "…" or s end
 	onClock(1, function()
 		local doing = GF.doingLine and tostring(GF.doingLine() or "-") or "@NAME@ is running"
@@ -249,6 +259,7 @@ do
 		if not tabs[id] then return end
 		if busy then queued = id return end
 		if id == pages.current then return end
+		if pages.mode ~= "home" then pages.at[pages.current] = pages.scroll.CanvasPosition end
 		if openMenu then openMenu.close() end
 		local t, to = tabOf(id), id == "home" and "home" or "page"
 		if to == pages.mode then
@@ -324,42 +335,44 @@ do
 		end
 		return list
 	end
-	local wrap = new("Frame", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromOffset(307, 37), Size = UDim2.fromOffset(250, 34), BackgroundTransparency = 1, Visible = false, ZIndex = 11, Parent = bar })
-	local glass = icon("search", 16, C.g2, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5), ZIndex = 12, Parent = wrap })
-	local gs = new("UIScale", { Parent = glass })
-	new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(1, 0, 0, hair()), BackgroundColor3 = C.ink, BackgroundTransparency = 0.78, ZIndex = 11, Parent = wrap })
-	local lit = new("Frame", { AnchorPoint = Vector2.new(0, 1), Position = UDim2.fromScale(0, 1), Size = UDim2.new(0, 0, 0, hair()), BackgroundColor3 = C.ink, ZIndex = 12, Parent = wrap })
-	local field = new("TextBox", { Position = UDim2.fromOffset(26, 0), Size = UDim2.new(1, -26, 1, 0), Text = "", PlaceholderText = "Search settings", ClearTextOnFocus = false,
-		PlaceholderColor3 = C.g2, TextSize = 13, FontFace = F(SEMI), ZIndex = 12, Parent = wrap })
+	local field, _, wrap = building.box(bar, { Text = "", PlaceholderText = "Search settings" }, "search")
+	wrap.AnchorPoint, wrap.Position, wrap.Size, wrap.Visible, wrap.ZIndex = Vector2.new(0, 0.5), UDim2.fromOffset(307, 37), UDim2.fromOffset(250, Z.high), false, 11
 	pages.searchBox = function(on) wrap.Visible = on end
-	local pop = new("Frame", { Position = UDim2.fromOffset(307, 62), Size = UDim2.fromOffset(420, 0), AutomaticSize = Enum.AutomaticSize.Y,
+	local pop = new("Frame", { Position = UDim2.fromOffset(307, 37 + Z.high / 2 + 8), Size = UDim2.fromOffset(420, 0), AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundColor3 = C.card, Visible = false, ZIndex = 70, Parent = overlay }, {
 		new("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }),
 		new("UIPadding", { PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5), PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5) }) })
-	corner(pop, 16); stroke(pop, C.ink, 1, 0.78)
-	local rows, found = {}, {}
+	sheet(pop)
+	local rows, found, hi = {}, {}, 1
 	local function choose(e)
 		pop.Visible = false
 		field.Text = ""
 		field:ReleaseFocus()
+		pages.jump = true                                    -- this once the page opens at what was looked for
 		pages.go(e.tab.id)
 		task.spawn(function()
 			for _ = 1, 40 do
 				task.wait(0.1)
 				if pages.current == e.tab.id then
-					for card, name in pairs(building.titles) do
-						if name == e.card and card:IsDescendantOf(pages.scroll) then
-							local y = (card.AbsolutePosition.Y - pages.scroll.AbsolutePosition.Y) / math.max(uiScale.Scale, 0.01) + pages.scroll.CanvasPosition.Y - 110
+					for _, n in ipairs(building.numbers) do
+						if n.title == e.card and n.card:IsDescendantOf(pages.scroll) then
+							n.open()
+							task.wait()
+							local y = (n.head.AbsolutePosition.Y - pages.scroll.AbsolutePosition.Y) / math.max(uiScale.Scale, 0.01) + pages.scroll.CanvasPosition.Y - 110
 							css(pages.scroll, 0.5, { CanvasPosition = Vector2.new(0, math.max(y, 0)) }, curve.ease)
-							local head = card:FindFirstChildOfClass("Frame")
-							local l = head and head:FindFirstChildOfClass("Frame")
-							if l then l.BackgroundTransparency = 0; css(l, 1.4, { BackgroundTransparency = 0.78 }, nil, 0.6) end
+							n.line.BackgroundTransparency = 0; css(n.line, 1.4, { BackgroundTransparency = Z.rest }, nil, 0.6)
+							pages.jump = nil
 							return
 						end
 					end
 				end
 			end
+			pages.jump = nil
 		end)
+	end
+	local function light(k)
+		hi = k
+		for i, b in ipairs(rows) do if b:IsA("TextButton") then css(b, 0.15, { BackgroundTransparency = i == k and Z.fill or 1 }) end end
 	end
 	local function show(q)
 		for _, r in ipairs(rows) do r:Destroy() end
@@ -377,24 +390,22 @@ do
 		table.sort(found, function(a, b) if a.score ~= b.score then return a.score > b.score end return a.e.label < b.e.label end)
 		for i = 1, math.min(#found, 8) do
 			local e = found[i].e
-			local b = new("TextButton", { Size = UDim2.new(1, 0, 0, 46), BackgroundColor3 = C.ink, BackgroundTransparency = i == 1 and 0.92 or 1, LayoutOrder = i, ZIndex = 71, Parent = pop })
-			corner(b, 11)
-			text({ Text = e.label, FontFace = F(SEMI), Position = UDim2.fromOffset(12, 6), Size = UDim2.new(1, -24, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 72, Parent = b })
-			text({ Text = e.tab.name .. "  \u{203A}  " .. e.card, TextSize = 12, TextColor3 = C.g2, Position = UDim2.fromOffset(12, 25), Size = UDim2.new(1, -24, 0, 15),
+			local b = new("TextButton", { Size = UDim2.new(1, 0, 0, 48), BackgroundColor3 = C.ink, BackgroundTransparency = 1, LayoutOrder = i, ZIndex = 71, Parent = pop })
+			corner(b, Z.ri)
+			text({ Text = e.label, FontFace = F(SEMI), Position = UDim2.fromOffset(12, 7), Size = UDim2.new(1, -24, 0, 18), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 72, Parent = b })
+			text({ Text = e.tab.name .. "  \u{203A}  " .. e.card, TextSize = Z.note, TextColor3 = C.g2, Position = UDim2.fromOffset(12, 25), Size = UDim2.new(1, -24, 0, 16),
 				TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 72, Parent = b })
-			b.MouseEnter:Connect(function() css(b, 0.15, { BackgroundTransparency = 0.92 }) end)
-			b.MouseLeave:Connect(function() if i ~= 1 then css(b, 0.15, { BackgroundTransparency = 1 }) end end)
+			b.MouseEnter:Connect(function() light(i) end)
 			b.MouseButton1Click:Connect(function() choose(e) end)
 			rows[#rows + 1] = b
 		end
 		if #found == 0 then
-			rows[1] = text({ Text = "Nothing by that name", TextSize = 13, TextColor3 = C.g2, Size = UDim2.new(1, 0, 0, 38), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 72, Parent = pop })
+			rows[1] = text({ Text = "Nothing by that name", FontFace = F(SEMI), TextColor3 = C.g2, Size = UDim2.new(1, 0, 0, Z.high), TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 72, Parent = pop })
 		end
+		light(1)
 		pop.Visible = true
 	end
 	field.Focused:Connect(function()
-		css(lit, 0.45, { Size = UDim2.new(1, 0, 0, hair()) }, curve.ease)
-		css(glass, 0.2, { ImageColor3 = C.ink }); css(gs, 0.35, { Scale = 1.12 }, curve.spring)
 		if not index then
 			index = {}
 			field.PlaceholderText = "Getting ready…"
@@ -408,13 +419,28 @@ do
 	end)
 	field:GetPropertyChangedSignal("Text"):Connect(function() show(field.Text) end)
 	field.FocusLost:Connect(function(enter)
-		css(lit, 0.45, { Size = UDim2.new(0, 0, 0, hair()) }, curve.ease)
-		css(glass, 0.2, { ImageColor3 = C.g2 }); css(gs, 0.35, { Scale = 1 }, curve.spring)
-		if enter and found[1] then choose(found[1].e) return end
+		if enter and found[hi] then choose(found[hi].e) return end
 		task.delay(0.2, function() if not field:IsFocused() then pop.Visible = false end end)
 	end)
+	-- the arrow keys walk through what was found, Escape empties the box, and Ctrl+F over the window goes to it
+	root:add(UIS.InputBegan:Connect(function(i)
+		if field:IsFocused() then
+			local n = math.min(#found, 8)
+			if i.KeyCode == Enum.KeyCode.Escape then field.Text = ""
+			elseif n > 0 and i.KeyCode == Enum.KeyCode.Down then light(hi % n + 1)
+			elseif n > 0 and i.KeyCode == Enum.KeyCode.Up then light((hi - 2) % n + 1) end
+		elseif i.KeyCode == Enum.KeyCode.F and shown and wrap.Visible and not UIS:GetFocusedTextBox()
+			and (UIS:IsKeyDown(Enum.KeyCode.LeftControl) or UIS:IsKeyDown(Enum.KeyCode.RightControl)) then
+			local m = UIS:GetMouseLocation() + gui.AbsolutePosition
+			local p, z = win.AbsolutePosition, win.AbsoluteSize
+			if m.X > p.X and m.Y > p.Y and m.X < p.X + z.X and m.Y < p.Y + z.Y then
+				task.defer(function() field:CaptureFocus() end)   -- a moment later, so the f isn't typed
+			end
+		end
+	end))
 end
 view.pages, view.tabs = pages, tabs
+view.keyName = function() local ok, name = pcall(function() return CFG.MenuKey.Name end) return ok and name or nil end
 
 end -- main
 

@@ -43,7 +43,7 @@ Assets are downloaded on first run and cached in your executor's workspace under
 
 ## The window
 
-All projects have the same window. Each script is named after a famous painting, and the home screen shows it, with the tabs along the bottom; opening a tab dims the painting, moves the tabs to the left and shows the page. **Right Shift** hides and shows it, the square button changes its size, the title bar drags it, and the box at the top finds any setting by name. *Reset to defaults* under a page's title puts that page's settings back.
+All projects have the same window. Each script is named after a famous painting, and the home screen shows it, with the tabs along the bottom; opening a tab dims the painting, moves the tabs to the left and shows the page. **Right Shift** hides and shows it, the square button changes its size, the title bar drags it, and the box at the top finds any setting by name. *Reset to defaults* under a page's title puts that page's settings back. A changed setting shows a small arrow that undoes just that one, slider numbers can be typed, a click on a section's header folds it, and **Ctrl+F** over the window goes to the search.
 
 It's written once, in `tools/ui/`: `top.lua` (window, painting, controls), `panel.lua` (sections and rows), `tail.lua` (tabs, pages, home screen, search) and `own.lua` (the few pieces only one project has). After changing one of them run `python tools/ui/port.py`, which puts them into every `main.lua`; running it again changes nothing. `tools/ui/make/` holds the scripts that made the fonts and pictures. Paintings, fonts and icons are credited in [CREDITS.md](CREDITS.md).
 

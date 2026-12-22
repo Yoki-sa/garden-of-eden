@@ -13,6 +13,11 @@ P = {
     "babel": (1.8991, "Ore Tycoon", "Money", "Progress", 'doing ~= "off" and doing ~= "starting in a moment"'),
     "wrath": (1.8898, "Dungeon Quest", "Gold", "Level", 'doing ~= "off" and doing ~= "in the lobby"'),
 }
+# names of settings are written Like This everywhere
+CASE = { "adam": ["Auto farm", "Auto orbs", "Auto gems", "Auto rebirth", "Collect calls per second", "Remote calls / sec", "Auto win races", "Auto join races", "Hoops & chests", "Hoops follow you",
+    "Hide hoops", "Collect hoops", "Collect chests", "Open amount", "Open crystals", "Go to crystal", "Auto daily rewards", "Redeem all codes", "Spam duplicate", "Auto evolve", "Delete all",
+    "Delete selected", "Keep only selected", "Apply speed", "Apply jump", "Rejoin server"] }
+SMALL = { "per", "to", "of", "and" }
 def own(name):
     m = re.search(r"^--\[\[ %s \]\]\n(.*?)^--\[\[ end \]\]$" % re.escape(name), OWN, re.S | re.M)
     return m.group(1) if m else ""
@@ -98,13 +103,16 @@ def port(name):
     s = s[:a] + before + fill(PANEL) + s[b:]
     # what the pages used to draw themselves
     a = head(s, "tab contents"); b = head(s, "tab switching", a)
-    for f in ("KeyRow", "InputRow", "TextBlock", "StatusRow", "SecretRow", "buildPanel"): s, b = cutfn(s, f, a, b)
+    for f in ("KeyRow", "InputRow", "TextBlock", "StatusRow", "SecretRow", "Chips", "buildPanel"): s, b = cutfn(s, f, a, b)
     c = s[a:b]
     c = c.replace("GS[key], function(v) GS[key] = v end)\nend", "GS[key], function(v) GS[key] = v end, key)\nend")
     c = c.replace("GS[key], function(v) GS[key] = v end, width)\nend", "GS[key], function(v) GS[key] = v end, width, key)\nend")
     extra = own(name + " rows")
     if extra and extra not in c: k = c.index("\n") + 1; c = c[:k] + extra + c[k:]
+    for t in CASE.get(name, ()): c = c.replace('"%s"' % t, '"%s"' % " ".join(w if w in SMALL else w[0].upper() + w[1:] for w in t.split(" ")))
+    c = c.replace('cap .. " rarities"', 'cap .. " Rarities"')
     for old, new_ in re.findall(r"^--\[\[ %s swap \]\]\n(.*?)^--\[\[ for \]\]\n(.*?)^--\[\[ end \]\]$" % name, OWN, re.S | re.M):
+        if "\n" not in old.rstrip("\n"): old, new_ = old.rstrip("\n"), new_.rstrip("\n")   # one line: a piece of one
         if old in c: c = c.replace(old, new_)
         else: assert new_ in c, "swap: " + old[:80]
     s = s[:a] + c + fill(TAIL)
