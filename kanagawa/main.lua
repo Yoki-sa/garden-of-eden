@@ -1738,6 +1738,7 @@ do
 		opts.tricks = GS.airs or GS.cutbacks
 		opts.combo, opts.saves = GS.combos, GS.combos
 		opts.airs, opts.cutbacks, opts.barrels, opts.every, opts.minWave = GS.airs, GS.cutbacks, GS.barrels, GS.airEvery, GS.minWave
+		if E.barrelsOnly then opts.tricks, opts.combo, opts.saves, opts.airs, opts.cutbacks, opts.barrels = false, false, false, false, false, true end
 		return opts
 	end
 	local function auto() return GS.farm and not live.lava and not (GS.yieldKeys and os.clock() - userAt < 1.2) end
@@ -2096,10 +2097,6 @@ do
 		end
 		GS.spotName = GF.SPOTS[1] or ""
 	end
-	-- points a minute in Kanagawa's simulator, over every spot with its real sea floor: which board, and which spot
-	local WORTH = { Planer = 1920, TwinFin = 1880, Serrated = 1798, Shortboard = 1621, PointFish = 1608, Funboard = 1536, QuadFin = 1515, Kneeboard = 1512, MiniSimmons = 1492,
-		Bonzer = 1405, StepUp = 1396, SingleFin = 1230, Bodyboard = 1200, MidLength = 1160, Paipo = 1090, SurfMat = 950, Gun = 780, Foamie = 770, Longboard = 650, Noserider = 640 }
-	local PAYS = { [27] = 5300, [13] = 4110, [18] = 3920, [37] = 3640, [11] = 3350, [2] = 3200, [21] = 3060, [31] = 3000, [29] = 2870, [20] = 2650, [34] = 2420, [1] = 2400 }
 	local function mine(id)
 		local d = Boards.Defs[id]
 		if not d or d.hidden or d.walkOnly then return false end
@@ -2121,11 +2118,13 @@ do
 		if E.busy() then notify("Travel", "Already on the way.") return false end
 		if Spots.Get(id).slope and Spots.IsOpen and not Spots.IsOpen(id) then notify("Travel", Spots.Get(id).name .. " is closed right now.") return false end
 		off()
+		E.sentTo = id
 		E.fire("SurfRemote", "GoToSpot", id)
 	end
 	GF.travel = function()
 		local s = spotOf[GS.spotName]
 		if not s then return false end
+		if GF.stayHere then GF.stayHere() end
 		return E.goTo(s.id)
 	end
 	GF.travelSlope = function()
@@ -2142,40 +2141,302 @@ do
 		task.wait(1.5)
 		if E.attr("BoardType") ~= id then if quiet then return false end notify("Board", "The game didn't hand it out. Is it unlocked?") return false end
 	end
-	GF.equip = function() local id = boardOf[GS.boardName] if not id then return false end return equip(id) end
-	GF.equipBest = function()
-		local list = {}
-		for id in pairs(WORTH) do
-			local ok, yes = pcall(mine, id)
-			if ok and yes then list[#list + 1] = id end
+	GF.equip = function() local id = boardOf[GS.boardName] if not id then return false end if GF.stayHere then GF.stayHere() end return equip(id) end
+	-- What a board and a spot pay, worked out while it runs: from the numbers the game gives each board and each spot, today's
+	-- weather there, and most of all your own rides. Nothing here is a fixed order, so changed or new boards sort themselves in.
+	-- The weights come from hundreds of made-up boards ridden at every spot in Kanagawa's simulator. A column each for: always,
+	-- bigger waves, longer barrels, more monster waves.
+	local BOARD = {
+		{ 0.6725, -0.4858, 0.08305, -0.3046 }, -- can jump
+		{ -0.376, 0.5397, 0.1004, 0.1371 }, -- jump height
+		{ -0.003751, -0.2577, -0.1805, 0.008546 }, -- jump height squared
+		{ -0.03397, 0.03012, -0.01708, 0.02849 }, -- spin
+		{ 0.124, 0.004093, 0.02361, -0.05651 }, -- jump height x spin
+		{ 0.1106, -0.1602, 0.03518, 0.06775 }, -- carving
+		{ -0.0164, 0.03797, -0.00778, -0.01114 }, -- carving squared
+		{ 0.1085, -0.02342, -0.0115, 0.03002 }, -- barrel pay
+		{ 0.1098, -0.009514, 0.05802, -0.006837 }, -- lean angle
+		{ -0.1147, -0.1493, 0.07959, 0.1177 }, -- speed from height
+		{ -0.06137, 0.06588, -0.07381, -0.08997 }, -- cutback boost
+		{ -0.03288, 0.01553, -0.02968, 0.01548 }, -- carve drive
+		{ 0.1214, 0.01333, -0.0699, 0.07736 }, -- drag on the flat
+		{ 0.09974, 0.08939, -0.1119, 0.171 }, -- paddling
+		{ 0.3026, -0.1736, -0.1635, 0.2936 }, -- pocket push
+		{ 0.04868, 0.01991, -0.02037, -0.06457 }, -- drag
+		{ -0.06146, -0.0429, 0.03036, -0.01864 }, -- drag off the wave
+		{ 0.04719, 0.02455, -0.02989, -0.01256 }, -- carves up the face
+		{ 0.03924, 0.1478, -0.01841, -0.117 }, -- pumping
+		{ -0.5887, -0.1341, 0.07504, 0.1709 }, -- speed from the slope
+		{ -0.003682, 0.0007177, -0.002582, 0.0006803 }, -- popping up
+		{ 0.09522, -0.005437, -0.02934, -0.0239 }, -- turning while paddling
+	}
+	local SPOT = { 5.623, 1.197, 0.2575, -0.4474, 0.9651, 0.2236 }
+	-- what a spot's numbers don't show: how its sea floor makes the waves break
+	local FLOOR = { [1] = 1.54, [2] = 1.01, [3] = 0.77, [4] = 1.32, [5] = 0.70, [6] = 1.09, [10] = 0.77, [11] = 1.08, [13] = 0.99, [14] = 1.25, [15] = 0.72, [16] = 0.76, [17] = 1.02, [18] = 1.04, [19] = 0.88, [20] = 1.15, [21] = 1.14, [22] = 0.82, [23] = 1.09, [24] = 1.16, [25] = 0.84, [26] = 0.91, [27] = 1.42, [28] = 1.01, [29] = 0.94, [30] = 1.46, [31] = 1.15, [32] = 0.60, [33] = 0.96, [34] = 1.21, [35] = 1.15, [36] = 1.12, [37] = 1.19, [38] = 1.14, [39] = 1.28, [40] = 0.90, [41] = 0.79, [42] = 0.65, [43] = 0.70, [44] = 1.34, [45] = 0.73, [46] = 1.06, [48] = 1.11, [49] = 1.59 }
+	local PRONE = 0.34                                       -- lying-down boards against the same numbers standing
+	local CANT = { "kite", "foil", "prop", "shark", "sup", "kayak", "canoe", "jetski", "raft", "skim", "handplane", "lance", "finless", "saucer", "punter", "windsurf" }
+	local function MODEL(s, st)
+		local function n(v, d) return type(v) == "number" and v or d or 0 end
+		local P = Spots.Params(s.id)
+		local u = { 1, math.log((n(P.BIG_MIN) + n(P.BIG_MAX)) / 2) - 3, math.min(n(P.BARREL_HOLD), 6) / 3, n(P.MONSTER_CHANCE) * 4, math.log(n(P.SCORE_K, 1)), n(P.WIDTH_MAX, 600) / 500 }
+		local v = math.log(n(st.SCORE_MULT, 1)) + math.log(FLOOR[s.id] or 1)
+		for i = 1, 6 do v += SPOT[i] * u[i] end
+		local pop, spin, rate = n(st.AIR_POP), n(st.AIR_SPIN), n(st.CARVE_RATE)
+		local fly = pop > 0 and 1 or 0
+		local f = { fly, pop, pop * pop, fly * spin, pop * spin, rate, rate * rate, n(st.BARREL_PAY, 1), n(st.MAX_CARVE_ANGLE) / 60, n(st.CARRY_PER_HEIGHT), n(st.CUTBACK_BOOST) / 20, n(st.CARVE_DRIVE) / 10, n(st.FLAT_STAND_DRAG), n(st.PADDLE_THRUST) / 15, n(st.POCKET_STRENGTH) / 10, math.log(math.max(n(st.STAND_DRAG), 0.02)), math.log(math.max(n(st.FLAT_STAND_DRAG), 0.05)), st.CARVE_UP and 1 or 0, math.min(n(st.PUMP_IMPULSE), 25) / 20, n(st.SLOPE_GRAVITY_STAND) / 100, n(st.POPUP_LEAD), n(st.PADDLE_TURN) }
+		for k, row in ipairs(BOARD) do for i = 1, 4 do v += f[k] * row[i] * u[i] end end
+		return math.exp(v)
+	end
+	-- today's weather, measured the same way: offshore wind keeps barrels open, a swell lifts small beaches and overdoes big ones.
+	-- Glassy, rips, backwash and fog change next to nothing.
+	local function WEATHER(kind, id)
+		if kind == "OFFSHORE" then return 1.04 end
+		if kind ~= "SWELL" and kind ~= "SUPERSWELL" then return 1 end
+		local P = Spots.Params(id)
+		return math.clamp(math.exp(0.864 - 0.286 * math.log((P.BIG_MIN + P.BIG_MAX) / 2)), 0.9, 1.35)
+	end
+	GS.rideLog = ""                                          -- "spot:board:points:seconds;...", kept with the settings
+	local Conditions, Recorder = E.mod("Conditions"), E.mod("ReplayRecorder")
+	local logText, rode = nil, {}
+	local function rides()
+		if GS.rideLog ~= logText then
+			logText = GS.rideLog
+			table.clear(rode)
+			for id, b, pts, secs in logText:gmatch("(%d+):([%w_]+):([%d%.]+):([%d%.]+)") do
+				rode[id .. ":" .. b] = { id = tonumber(id), b = b, pts = tonumber(pts), secs = tonumber(secs) }
+			end
 		end
-		table.sort(list, function(a, b) return WORTH[a] > WORTH[b] end)
-		-- the next one down if the game won't hand one out
-		for i = 1, math.min(#list, 3) do
-			if equip(list[i], i < math.min(#list, 3)) ~= false then return end
+		return rode
+	end
+	local function today(id)
+		local ok, k = pcall(function() return Conditions.Now(id) end)
+		k = ok and k or nil
+		return k and WEATHER(k, id) or 1, k
+	end
+	local stats, statsAt = {}, 0                             -- board -> spot -> points a minute
+	local function expect(id, b)                             -- from the numbers alone, points a minute on a day without weather
+		if os.clock() - statsAt > 900 then statsAt = os.clock() table.clear(stats) end
+		local of = stats[b]
+		if not of then of = {} stats[b] = of end
+		if of[id] then return of[id] end
+		local ok, v = pcall(MODEL, Spots.Get(id), Boards.Stats(b))
+		if ok and Boards.Defs[b].prone then v *= PRONE end
+		of[id] = ok and v == v and v or 0
+		return of[id]
+	end
+	-- your own rides count for more the longer you have ridden that pair; how you do compared to the numbers counts everywhere
+	local scale, scaleOf = 1, nil
+	local function worth(id, b)
+		local all = rides()
+		if scaleOf ~= logText then
+			scaleOf = logText
+			local a, e = 600, 600
+			for _, r in pairs(all) do
+				local x = Boards.Defs[r.b] and expect(r.id, r.b) or 0
+				if x > 0 then a += r.pts / x * 60 e += r.secs end
+			end
+			scale = a / e
+		end
+		local guess, r = expect(id, b) * scale, all[id .. ":" .. b]
+		if r then guess = (guess * 10 + r.pts) / (10 + r.secs / 60) end
+		return guess * today(id)
+	end
+	local function rideable(b)
+		local d = Boards.Defs[b]
+		if not d then return false end
+		for _, k in ipairs(CANT) do if d[k] then return false end end
+		local ok, yes = pcall(mine, b)
+		return ok and yes
+	end
+	local refused = {}
+	local function boardFor(id)
+		local best, most = nil, 0
+		for _, b in ipairs(Boards.Order) do
+			if os.clock() > (refused[b] or 0) and rideable(b) then
+				local v = worth(id, b)
+				if v > most then best, most = b, v end
+			end
+		end
+		return best, most
+	end
+	local function spotFor()
+		local best, most, with = nil, 0, nil
+		for _, s in ipairs(Spots.List) do
+			if s.name and not s.hidden and not s.slope and not s.lavaSurf and s.waves then
+				local b, v = boardFor(s.id)
+				if b and v > most then best, most, with = s.id, v, b end
+			end
+		end
+		return best, most, with
+	end
+	-- every finished ride: its points, and the time since the one before (paddling out and waiting count too)
+	if Recorder and type(Recorder.rideEnd) == "function" then
+		local last
+		local function rideDone(score)
+			local id, b, now = E.spot(), E.attr("BoardType"), os.clock()
+			local l = last
+			last = { id = id, b = b, at = now, farm = GS.farm }
+			if not (l and id and b and GS.farm and l.farm and l.id == id and l.b == b and tonumber(score)) or E.barrelsOnly then return end
+			local secs = now - l.at
+			if secs < 2 or secs > 150 then return end
+			local all, key = rides(), id .. ":" .. b
+			local r = all[key] or { id = id, b = b, pts = 0, secs = 0 }
+			all[key] = r
+			r.pts, r.secs = r.pts + score / today(id), r.secs + secs
+			if r.secs > 3600 then r.pts, r.secs = r.pts * 3600 / r.secs, 3600 end      -- about the last hour
+			local out = {}
+			for k, v in pairs(all) do out[#out + 1] = ("%s:%.0f:%.0f"):format(k, v.pts, v.secs) end
+			table.sort(out)
+			logText = table.concat(out, ";")
+			GS.rideLog = logText
+			GF.markDirty()
+		end
+		local old = Recorder.rideEnd
+		local new = (newcclosure or function(f) return f end)(function(score, ...)
+			if E.alive() then
+				local ok, err = pcall(rideDone, score)
+				if not ok and not E.rideErr then E.rideErr = true; elog("ride figures: " .. tostring(err)) end
+			end
+			return old(score, ...)
+		end)
+		Recorder.rideEnd = new
+		root:add(function() if Recorder.rideEnd == new then Recorder.rideEnd = old end end)
+	end
+	GF.forgetRides = function() GS.rideLog = "" GF.markDirty() end
+	GF.equipBest = function(id)
+		id = type(id) == "number" and id or E.spot() or 1
+		for _ = 1, 3 do                                      -- the next one down if the game won't hand one out
+			local b = boardFor(id)
+			if not b then return false end
+			if equip(b, true) ~= false then return end
+			refused[b] = os.clock() + 600
 		end
 		return false
 	end
-	-- the spot that pays most, with the best board: by button, or once each time Auto Surf goes on
-	GS.bestSpot = true
 	GF.toBest = function()
-		if not Spots then return false end
-		local best
-		for id, pay in pairs(PAYS) do
-			local ok, place = pcall(Spots.Get, id)
-			if ok and place and place.id == id and not place.hidden and (not best or pay > PAYS[best]) then best = id end
-		end
-		if not best then return false end
-		GF.equipBest()
-		if E.spot() == best then return end
-		return E.goTo(best)
+		if not (Spots and Boards) then return false end
+		local id = spotFor()
+		if not id then return false end
+		GF.equipBest(id)
+		if E.spot() == id then return end
+		return E.goTo(id)
 	end
-	local went, since = false, 0
+	local lineAt, line = -99, "-"
+	GF.bestLine = function()
+		if os.clock() - lineAt > 10 and Spots and Boards then
+			lineAt = os.clock()
+			local ok, text = pcall(function()
+				local id, most, b = spotFor()
+				local _, k = today(id)
+				return ("%s with the %s, about %d points a minute%s"):format(Spots.Get(id).name, Boards.Defs[b].name, most, k and " (" .. k:lower() .. " today)" or "")
+			end)
+			line = ok and text or "-"
+		end
+		return line .. (GF.staying() and ". Staying where you went; switch Auto Surf off and on to go there" or "")
+	end
+
+	-- contests: whoever has the best single ride at that beach before time runs out wins. Being there and riding is all it takes.
+	GS.contests, GS.mega, GS.battles, GS.megaMinutes = true, true, false, 30
+	GS.megaWeek, GS.megaSpent = 0, 0
+	local Mega = E.mod("MegaContest")
+	local function at(name) return tonumber(E.surf:GetAttribute(name)) or 0 end
+	local function surfable(id) local s = id > 0 and Spots.Get(id) return s and s.id == id and not s.slope and not s.lavaSurf end
+	local function contest(here)
+		local now = Workspace:GetServerTimeNow()
+		local function on(kind, id, ends)
+			local left = ends - now
+			if surfable(id) and left > (here == id and 0 or 45) then return { kind = kind, id = id, left = left } end
+		end
+		local c = GS.contests and on("contest", at("ContestSpot"), at("ContestEnds"))
+		if c then return c end
+		if GS.mega and E.surf:GetAttribute("MegaState") == "live" then
+			local week = at("MegaWeek")
+			if GS.megaWeek ~= week then GS.megaWeek, GS.megaSpent = week, 0 end
+			c = GS.megaSpent < GS.megaMinutes * 60 and on("mega contest", at("MegaSpot"), at("MegaEnd"))
+			if c then
+				-- some weeks only barrels count there
+				local ok, kinds = pcall(function() return Mega.kindsOf(week) end)
+				c.barrels = ok and type(kinds) == "table" and type(kinds.count) == "table" and not kinds.count.air
+				return c
+			end
+		end
+		return GS.battles and at("HeatId") ~= 0 and on("battle", at("HeatSpot"), at("HeatEnds")) or nil
+	end
+	GF.contestLine = function()
+		if not (Spots and E.surf) then return "-" end
+		local here = E.spot()
+		local c = contest(here)
+		if c then return ("%s at %s, %s left"):format(c.kind, Spots.Get(c.id).name, E.clock(c.left)) .. (c.id == here and "" or ", not there yet") end
+		return "none right now"
+	end
+
+	-- where to be, looked at every second while Auto Surf is on: a contest first, then the spot that pays most
+	GS.bestSpot = true
+	local since, checked, tried, waiting, back, stay, was, ready, skip = 0, -9999, -99, nil, nil, false, nil, nil, 0
+	GF.stayHere = function() stay = true end
+	GF.staying = function() return stay and GS.farm and GS.bestSpot or false end
 	E.job(1, function()
-		if not GS.farm then went, since = false, os.clock() return end
-		if went or not GS.bestSpot or E.busy() or os.clock() - since < 3 then return end
-		went = true
-		GF.toBest()
+		if not (GS.farm and Spots and Boards) then since, checked, back, stay, was, ready, skip, E.barrelsOnly = os.clock(), -9999, nil, false, nil, nil, 0, false return end
+		local now = os.clock()
+		if now - since < 3 or E.busy() then return end
+		local here = E.spot()
+		if not here then return end
+		local c = contest(here)
+		-- you went somewhere yourself: it stays with you, and leaves out the contest you walked away from
+		if was and here ~= was and E.sentTo ~= here then
+			if c and c.id == here then back = back or was    -- to the contest: fine, it goes on from there
+			else
+				stay, back = true, nil
+				if c and c.id == was then skip = now + c.left end
+			end
+		end
+		was = here
+		if c and c.id ~= here and now < skip then c = nil end
+		E.barrelsOnly = c ~= nil and c.id == here and c.barrels == true
+		if c and c.kind == "mega contest" and c.id == here then GS.megaSpent += 1 if GS.megaSpent % 30 == 0 then GF.markDirty() end end
+		-- never in the middle of a ride (they are over within a minute)
+		if E.riding() and E.live.mode == "Stand" then
+			waiting = waiting or now
+			if now - waiting < 60 then return end
+		end
+		waiting = nil
+		if now - tried < 15 then return end
+		if c then
+			if c.id ~= here then
+				tried = now
+				back = back or here
+				ready = c.id
+				if GS.bestSpot then GF.equipBest(c.id) end
+				notify("Contest", ("Off to the %s at %s."):format(c.kind, Spots.Get(c.id).name))
+				E.goTo(c.id)
+			elseif GS.bestSpot and ready ~= here then
+				ready = here
+				GF.equipBest(here)
+			end
+			return
+		end
+		ready = nil
+		if back then
+			local home = back
+			back, tried = nil, now
+			if not GS.bestSpot or stay then
+				if home ~= here then E.goTo(home) end
+				return
+			end
+			checked = -9999
+		end
+		if not GS.bestSpot or stay or now - checked < 300 then return end
+		-- a change has to be worth the way
+		local first = checked < 0
+		checked = now
+		local id, most, b = spotFor()
+		if not id then return end
+		local with = E.attr("BoardType")
+		local have = Boards.Defs[with] and rideable(with) and worth(here, with) or 0
+		if (id ~= here or b ~= with) and most > have * (first and 1.01 or 1.05) then
+			tried = now
+			GF.toBest()
+		end
 	end)
 	GF.respawn = function() E.fire("SurfRemote", "Respawn") end
 	GF.spotLine = function() local _, s = E.spot() return s and s.name or "-" end
@@ -2262,7 +2523,7 @@ do
 		for _, q in ipairs(quests()) do
 			if not (q.done == true or q.done == 1) then
 				local ok, id = pcall(function() return Quests.Spot(Quests.ById[q.id], q) end)
-				if ok and type(id) == "number" and id ~= E.spot() then return E.goTo(id) end
+				if ok and type(id) == "number" and id ~= E.spot() then GF.stayHere() return E.goTo(id) end
 			end
 		end
 		notify("Quests", "None of your open quests needs another spot.")
@@ -2845,7 +3106,16 @@ local function buildSurf(cols)
 	StatusRow(a, 2, false, "Doing", 0.3, GF.surfLine)
 	StatusRow(a, 3, false, "Next Waves", 1, GF.waveLine)
 	Flag(a, 7, false, "Travel Back Out", "At Cortes Bank and Teahupo'o: after a ride it travels back outside instead of paddling", "tripBack")
-	Flag(a, 6, false, "Go Where It Pays Most", "Travels to the best spot with your best board each time Auto Surf goes on", "bestSpot")
+	Flag(a, 6, false, "Go Where It Pays Most", "Every spot counts: its waves, today's weather and your own rides there, with the board of yours that suits it", "bestSpot")
+	StatusRow(a, 8, false, "Best Right Now", 5, GF.bestLine)
+	ButtonRow(a, 9, { { "Forget My Rides", "rotate-ccw", false, GF.forgetRides } })
+
+	local c = Card(cols[2], "Contests", 0)
+	StatusRow(c, 1, true, "Contest", 1, GF.contestLine)
+	Flag(c, 2, false, "Enter Contests", "Travels there when one starts, rides for the best score and comes back after", "contests")
+	Flag(c, 3, false, "Mega Contest", "Does the same on contest day, for as long as you set below", "mega")
+	Num(c, 4, false, { "Time at the Mega Contest (min)", 5, 240, GS.megaMinutes, "", 0 }, "megaMinutes")
+	Flag(c, 5, false, "Battles Too", "The short ones that run all the time at one beach. It stays there, mostly away from the best waves", "battles")
 	Num(a, 4, false, { "Smallest Wave (studs high)", 0, 20, GS.minWave, "", 0 }, "minWave")
 	Flag(a, 5, false, "Let Me Steer", "Pauses while you hold W, A, S or D. It still keeps your balance", "yieldKeys")
 
@@ -2898,7 +3168,7 @@ local function buildTravel(cols)
 	StatusRow(b, 1, true, "Riding", 1, GF.boardLine)
 	Pick(b, 2, false, "Board", GF.BOARDS, "boardName", 220)
 	ButtonRow(b, 3, { { "Use It", "check", true, GF.equip }, { "Use the Best", "gauge", false, GF.equipBest } })
-	SubLabel(b, 4, "The best is the one of yours that earned the most points per minute in tests outside the game.")
+	SubLabel(b, 4, "The best is worked out for the spot you're at, from each board's own numbers and your rides. After you pick one yourself it keeps that one until Auto Surf goes on again.")
 end
 
 -- Rewards: what the game gives for free
