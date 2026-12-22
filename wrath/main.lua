@@ -4117,12 +4117,16 @@ do
 		P.update()
 		if G.key ~= key then G = { key = key, at = os.clock(), bestAt = os.clock(), best = -1e9 } end
 		if G.done then return nil end
-		local all = P.active() and P.list or { P.me }
+		local h = P.healer()
+		if not h or not P.active() and h ~= P.me then G.done = true return nil end
+		-- (a stranger who runs ahead alone never comes back to be healed: they only count while they're near)
+		local all = {}
+		for _, m in ipairs(P.active() and P.list or { P.me }) do
+			if m == P.me or notes[m.id] or m.pos and h.pos and ((m.pos - h.pos) * flat).Magnitude < 60 then all[#all + 1] = m end
+		end
 		local low, n, sum = nil, 0, 0
 		for _, m in ipairs(all) do if m.alive and m.pos then n += 1 sum += m.hp * 100 if not low or m.hp < low.hp then low = m end end end
 		if not low then return nil end
-		local h = P.healer()
-		if not h or not P.active() and h ~= P.me then G.done = true return nil end
 		local want = boss and 0.95 or 0.9
 		if not G.on then
 			if low.hp >= (boss and want or 0.7) and (n < 2 or not boss) then return nil end
