@@ -4134,7 +4134,7 @@ do
 		end
 		local far = 0
 		for _, m in ipairs(all) do if m.alive and m.pos then local d = ((m.pos - h.pos) * flat).Magnitude far = math.max(far, d) sum -= math.min(d, 200) * 0.5 end end
-		if low.hp >= want and far <= 16 then G.done = true return nil end
+		if low.hp >= want and (far <= 16 or os.clock() - G.at > 5) then G.done = true return nil end      -- (nobody needs it: a moment to close up, no more)
 		local now = os.clock()
 		if sum > G.best + 2 then G.best, G.bestAt = sum, now end
 		if now - G.bestAt > 10 or now - G.at > 30 or (tonumber(E.world("timeLeft", 999)) or 999) < 90 then G.done = true return nil end
