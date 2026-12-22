@@ -1268,6 +1268,9 @@ do
 			local ahead = OUT + (i + steps - 1) * STEP - s
 			r.line = math.atan2(midOf(at) - l, math.max(ahead, 12))
 			r.worth = bv
+			-- far out a wave has only a third of its size: every trick pays less the more often it's done, so they're kept until it's grown
+			local top = m.top[i + 1] and m.top[i + 1][best] or 0
+			r.early = smp.H < top * (o.HOLD or 0.3)
 			if math.abs(r.line) > 0.12 then r.side = r.line > 0 and 1 or -1 end
 		end
 		local ok, pace, open = pcall(WF.TubePace, w, pos, now)
@@ -1351,7 +1354,6 @@ do
 		-- board would coast on for ever, and everywhere it's the shorter way back out.
 		r.offAt = not onWave and (r.offAt or now) or nil
 		local brake = r.offAt and now - r.offAt > (o.BR or 0.6) and not (smp.incoming and smp.incoming < 40) and not def.foil
-		if onWave and (o.Q or 0) > 0 and not tube and not P.left(r, now) and (r.worth or 99) * 2 < o.Q and now - (r.upAt or 0) > 3 then brake = true end
 		if brake then
 			r.want, r.tube, r.onWave, r.chain, r.cut, r.carve = 0, false, false, nil, nil, nil
 			return V2(0, 0.85)
@@ -1377,7 +1379,7 @@ do
 				if sw.snap then q.sn, q.snAt = q.sn * 0.5, now else q.cb, q.cbAt = q.cb * 0.5, now end
 			end
 			if done or not onWave or foam or tube or now - sw.at > 1.9 then r.cut = nil r.cutAt = now end
-		elseif o.tricks and o.cutbacks and onWave and not tube and not foam and vel.Magnitude >= C.CUTBACK_SPEED and now - q.at > 0.35 and (not (o.C and o.airs and (st.AIR_POP or 0) > 0) or (r.airAt or 0) + 1.02 - now > o.C) and now - (r.cutAt or 0) > (o.combo and 0.15 or 2.2)
+		elseif not r.early and o.tricks and o.cutbacks and onWave and not tube and not foam and vel.Magnitude >= C.CUTBACK_SPEED and now - q.at > 0.35 and (not (o.C and o.airs and (st.AIR_POP or 0) > 0) or (r.airAt or 0) + 1.02 - now > o.C) and now - (r.cutAt or 0) > (o.combo and 0.15 or 2.2)
 			and (math.abs(want) < 0.6 or o.combo and (not r.gap or r.gap >= 12)) then
 			if now - (q.cbAt or now) > 3 then q.cb = math.min(1, q.cb + 0.1 * (now - math.max(q.cbAt + 3, q.cbUp or 0))) q.cbUp = now end
 			if now - (q.snAt or now) > 3 then q.sn = math.min(1, q.sn + 0.1 * (now - math.max(q.snAt + 3, q.snUp or 0))) q.snUp = now end
@@ -1393,7 +1395,7 @@ do
 			if steep and not cv.up then cv.up = now end
 			if cv.up and now - cv.up > st.CARVE_UP + 0.03 or cv.up and not steep then q.cv, q.cvAt, r.carve = (q.cv or 1) * st.CARVE_PTS_DECAY, now, nil
 			elseif not cv.up and (now - cv.at > (o.CT or 1.1) or not onWave or foam or tube or vel.Magnitude < st.CARVE_SPEED * 0.9) or cv.up and not onWave then r.carve, q.cvNo = nil, now end
-		elseif o.tricks and o.cutbacks and st.CARVE_UP and st.CARVE_PTS and not def.prone and not def.punter and onWave and smp.onFace and not foam and not tube and not r.cut and not r.pierNear and vel.Magnitude > st.CARVE_SPEED + 2
+		elseif not r.early and o.tricks and o.cutbacks and st.CARVE_UP and st.CARVE_PTS and not def.prone and not def.punter and onWave and smp.onFace and not foam and not tube and not r.cut and not r.pierNear and vel.Magnitude > st.CARVE_SPEED + 2
 			and smp.x > (o.CX or 12) and now - q.at > (o.CS or 0.3) and now - (q.cvAt or -9) > 0.95 and now - (q.cvNo or -9) > 0.6 and now - (r.airAt or -9) > (o.CA or 0.15) and now - (r.airAt or now) < (o.CB or 0.5) and smp.H >= (o.CH or 0)
 			and not o.nocv and st.CARVE_PTS * pts * (q.cv or 1) >= math.max(1.2, pts * (o.CM or 0.4)) then
 			r.carve = { at = now, side = math.abs(a) > 0.5 and (a > 0 and 1 or -1) or r.side }
@@ -1426,7 +1428,7 @@ do
 		if def.foil then y = math.clamp(y, -0.3, 0.3) end
 		-- hard leans: past 0.75 for a third of a second and back under 0.5 is a save, and from 0.92 a clutch save. You fall at 1,
 		-- and the script sets the lean itself, so 0.935 is as safe as standing up straight. Each is worth 0.6 of the last.
-		if o.combo and o.saves and onWave and pts > 0 and not (def.foil or def.punter or def.lance or def.kite or def.windsurf or def.finless or def.saucer or def.sup) then
+		if not r.early and o.combo and o.saves and onWave and pts > 0 and not (def.foil or def.punter or def.lance or def.kite or def.windsurf or def.finless or def.saucer or def.sup) then
 			local size = r.lean and r.lean.Magnitude or q.svAt or 0
 			if q.ease then
 				if size < 0.46 then q.ease = nil end
@@ -1506,13 +1508,15 @@ do
 			if not (type(flying) == "table" and flying.spin) then f.spin = was + key * f.dir * rate * dt end
 			return true
 		end
-		if r.fly then r.fly, r.airAt = nil, now end
+		if r.fly then r.fly, r.airAt = nil, now if r.ride then r.ride.airs = (r.ride.airs or 0) + 1 end end
 		r.lastH, r.lastC = smp.H, smp.c
 		if not o.tricks or not o.airs or (st.AIR_POP or 0) <= 0 or def.skim or def.finless or def.lance or def.punter or def.foil then return false end
 		if smp.h <= 0.35 or smp.c <= 0 or not smp.onFace or smp.stage == 2 or r.pierNear then return false end
 		local q, since = r.ride, now - (r.airAt or 0)
 		if q and now - q.at < (o.F or 0.5) then return false end
-		if r.tube then
+		if r.tube and not def.prone and q and (q.airs or 0) < (o.JT or 5) and (q.tube or 0) >= (o.JW or 0.66) then
+			-- out with a jump as soon as the barrel counts: the first few airs pay far more than more seconds in here
+		elseif r.tube then
 			-- out of the barrel with a jump: when the chain would end otherwise
 			if def.prone or not o.combo or not r.chain or (q.tube or 0) < 0.65 or r.chain > P.airTime(smp.H, vel.Magnitude, smp.c, st) + 0.3 then return false end
 		end
@@ -1522,7 +1526,7 @@ do
 		local wait = o.combo and 1.02 or math.max(o.every, 1.05)
 		if pumps and since > wait - 0.25 and now - (r.pumpAt or -9) > C.PUMP_AIR_WINDOW - 0.08 then r.pumpAt = now r.press.Pump = true end
 		if r.carve and not (r.chain and r.chain < 0.5) then return false end
-		if since < wait or pumps and now - r.pumpAt < 0.06 then return false end
+		if r.early or since < wait or pumps and now - r.pumpAt < 0.06 then return false end
 		r.cut, r.carve = nil, nil
 		r.airDir = r.side
 		k.Air = true
@@ -1888,6 +1892,8 @@ do
 			if c.Name == "LostSurfboard" and c:GetAttribute("Owner") == LocalPlayer.UserId and not c:GetAttribute("Orbiting") then return c end
 		end
 	end
+	GS.tripBack = true
+	local FAROUT = { [27] = -330, [2] = -220 }         -- Cortes Bank, Teahupo'o
 	local from, since, stuck, inWater, tripAt = nil, 0, 0, 0, -99
 	local function walk()
 		if GS.getBoard and E.canSurf and not E.riding() and not E.onBoard() and os.clock() - gaveUp > 3 and lostBoard() then
@@ -1898,11 +1904,14 @@ do
 				E.fire("SurfRemote", "AbandonBoard")
 			end
 		end
-		-- washed far away from the waves (some spots have no beach): the trip back to the same spot is quicker than paddling
-		if auto() and E.riding() and live.mode == "Paddle" and live.pos and not E.busy() and os.clock() - tripAt > 20 then
+		-- after a ride: where the boat drops you far outside, the trip back to the same spot is much quicker than paddling, and
+		-- the next wave can be ridden from where it starts. Anywhere else only when washed far away (some spots have no beach).
+		if auto() and E.riding() and live.mode == "Paddle" and live.pos and not E.busy() and os.clock() - tripAt > 10 then
 			local id = WF.SpotAt(live.pos)
-			if (live.pos - WF.Origin(id)):Dot(Config.FORWARD) > 500 and E.spot() == id then
+			local s = (live.pos - WF.Origin(id)):Dot(Config.FORWARD)
+			if E.spot() == id and (s > 500 or GS.tripBack and FAROUT[id] and s > FAROUT[id]) then
 				tripAt = os.clock()
+				E.surfText = "travelling back out"
 				E.goTo(id)
 				return
 			end
@@ -2088,9 +2097,9 @@ do
 		GS.spotName = GF.SPOTS[1] or ""
 	end
 	-- points a minute in Kanagawa's simulator, over every spot with its real sea floor: which board, and which spot
-	local WORTH = { TwinFin = 1910, Planer = 1909, Serrated = 1798, Shortboard = 1621, PointFish = 1608, Funboard = 1536, QuadFin = 1515, Kneeboard = 1512, MiniSimmons = 1492,
+	local WORTH = { Planer = 1920, TwinFin = 1880, Serrated = 1798, Shortboard = 1621, PointFish = 1608, Funboard = 1536, QuadFin = 1515, Kneeboard = 1512, MiniSimmons = 1492,
 		Bonzer = 1405, StepUp = 1396, SingleFin = 1230, Bodyboard = 1200, MidLength = 1160, Paipo = 1090, SurfMat = 950, Gun = 780, Foamie = 770, Longboard = 650, Noserider = 640 }
-	local PAYS = { [13] = 3970, [27] = 3800, [18] = 3740, [37] = 3510, [11] = 3300, [21] = 3060, [31] = 2940, [29] = 2870, [20] = 2650, [34] = 2420, [1] = 2380, [23] = 2320 }
+	local PAYS = { [27] = 5300, [13] = 4110, [18] = 3920, [37] = 3640, [11] = 3350, [2] = 3200, [21] = 3060, [31] = 3000, [29] = 2870, [20] = 2650, [34] = 2420, [1] = 2400 }
 	local function mine(id)
 		local d = Boards.Defs[id]
 		if not d or d.hidden or d.walkOnly then return false end
@@ -2835,6 +2844,7 @@ local function buildSurf(cols)
 	TOGGLES.farm = Flag(a, 1, true, "Surf by Itself", "Walks to the water, picks the best wave, rides it and paddles back out", "farm")
 	StatusRow(a, 2, false, "Doing", 0.3, GF.surfLine)
 	StatusRow(a, 3, false, "Next Waves", 1, GF.waveLine)
+	Flag(a, 7, false, "Travel Back Out", "At Cortes Bank and Teahupo'o: after a ride it travels back outside instead of paddling", "tripBack")
 	Flag(a, 6, false, "Go Where It Pays Most", "Travels to the best spot with your best board each time Auto Surf goes on", "bestSpot")
 	Num(a, 4, false, { "Smallest Wave (studs high)", 0, 20, GS.minWave, "", 0 }, "minWave")
 	Flag(a, 5, false, "Let Me Steer", "Pauses while you hold W, A, S or D. It still keeps your balance", "yieldKeys")
