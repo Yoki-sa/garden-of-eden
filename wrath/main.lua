@@ -5242,7 +5242,8 @@ do
 		train.theirs = false
 		if E.grave or not (GS.train and P.active()) or not P.trainer or P.trainer.p == LocalPlayer or not P.trainer.alive or os.clock() < onMyOwn or level(P.trainer.pos - pos) > 140 then waitFrom = nil return list end
 		local up = {}
-		for _, f in ipairs(list) do if f.awake or f.d < 20 then up[#up + 1] = f elseif level(f.pos - P.trainer.pos) < 100 then train.theirs = true end end
+		-- (a boss isn't fetched: as soon as whoever goes first is with it, everybody is on it)
+		for _, f in ipairs(list) do if f.awake or f.d < 20 or f.boss and level(f.pos - P.trainer.pos) < 40 then up[#up + 1] = f elseif level(f.pos - P.trainer.pos) < 100 then train.theirs = true end end
 		if #up > 0 then waitFrom = nil return up end
 		waitFrom = waitFrom or os.clock()
 		if os.clock() - waitFrom > 15 then train.theirs, onMyOwn = false, os.clock() + 60 return list end      -- nothing's coming of it
@@ -5567,7 +5568,7 @@ do
 	local rayAt, lastHp = -10, nil
 	local backedAt, fightOn = 0, -1
 	local function step()
-		if not GS.farm then if GF.farmText ~= "off" then moving = true end GF.farmText = "off" stop() return end      -- (whatever it was in the middle of: stand still)
+		if not GS.farm then if GF.farmText ~= "off" then moving = true E.steer.list = nil end GF.farmText = "off" stop() return end      -- (whatever it was in the middle of: stand still)
 		if E.hold then GF.farmText = "paused" return end          -- something else is steering for a moment
 		if E.inLobby() then GF.farmText = "waiting for a dungeon" return end
 		if not E.inDungeon() then GF.farmText = "waiting for the dungeon to start" stop() return end
@@ -5621,12 +5622,13 @@ do
 		-- the boss is there already, but hasn't been touched and is a good way off: the same as when its room is still empty
 		if list[1].boss and #list == 1 and list[1].d > 48 and list[1].hum.Health >= list[1].hum.MaxHealth and #E.attacks() == 0 and gather(pos, ch, hrp, list[1].m, true) then return end
 		planTrain(list, pos, hum.Health / math.max(hum.MaxHealth, 1))
+		local list_ = list
 		list = leaveToTrainer(list, pos)
 		if not list then
 			if E.flying() then E.land() end
 			if cover.go(pos, nil) or dodge(pos) then return end
 			local tr = E.party.trainer
-			GF.farmText = "waiting while " .. tr.name .. " gathers them"
+			GF.farmText = list_[1].boss and #list_ == 1 and "letting " .. tr.name .. " go first" or "waiting while " .. tr.name .. " gathers them"
 			if level(tr.pos - pos) > (E.isMage() and 34 or 20) then moving = true; E.walk(tr.pos, E.isMage() and 30 or 16) else stop() end
 			return
 		end
