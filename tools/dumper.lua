@@ -1,5 +1,7 @@
 -- Garden of Eden / Dumper
--- Dumps everything the client can see about the current game into files, to understand how it's built.
+-- Dumps everything the client can see about the current game into files, to understand how it's built. A game with
+-- several places (lobby, matches, dungeons...) is dumped place by place: it finds them, teleports you from one to the
+-- next and goes on by itself. Click "Stay here" on the bar to stop that, or pass { Places = false } to dump this one only.
 --
 --   loadstring(game:HttpGet("https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/dumper.lua"))()
 --
@@ -17,13 +19,55 @@
 --   gc.txt         script memory: every function grouped by script (and tables with Memory = "full")
 --   env.txt        the game's _G and shared
 --   nil.txt        instances parented to nil
+--   places.txt     every place of the game and what became of it
+--   places/<PlaceId>_<name>/   the same files for each other place. Scripts that are the same as in a place dumped
+--                  earlier only say where they are, so what's left is what is different there
+--
+-- Some games only let their own server move players between places. Those can't be entered from here; the dumper stays
+-- ready for three hours and dumps them when you get there through the game.
 --
 -- Built not to lag you out: at most FrameMs of work per frame (by the clock), a full pause while ping
 -- is above MaxPing, Roblox's own internals (CoreGui, CorePackages, CoreScripts) skipped, and every
 -- per-instance lookup done once per class or once per run instead of once per instance.
 
 local OPT = ... or {}
+local URL = "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/dumper.lua"
+local ref = cloneref or function(x) return x end
+local HttpService       = ref(game:GetService("HttpService"))
+local CollectionService = ref(game:GetService("CollectionService"))
+local CoreGui           = ref(game:GetService("CoreGui"))
+local Players           = ref(game:GetService("Players"))
+if not game:IsLoaded() then game.Loaded:Wait() end
+while not Players.LocalPlayer do task.wait() end
+local LocalPlayer       = Players.LocalPlayer
+assert(writefile, "[Dumper] your executor has no writefile")
+
+-- one dumper at a time in a server
+local env = getgenv and getgenv() or _G
+if env.EdenDumperBeat and env.EdenDumperJob == game.JobId and os.clock() - env.EdenDumperBeat < 60 then
+	if not OPT.Arrived then warn("[Dumper] already running here") end
+	return
+end
+env.EdenDumperBeat, env.EdenDumperJob = os.clock(), game.JobId
+
+-- the round through the game's places, kept in a file because every place is a new server (one for each account)
+local TOUR_FILE = ("GardenOfEden/dumps/_places_%d.json"):format(LocalPlayer.UserId)
+local tour
+if isfile and readfile and isfile(TOUR_FILE) then
+	local ok, t = pcall(function() return HttpService:JSONDecode(readfile(TOUR_FILE)) end)
+	if ok and type(t) == "table" and t.active and t.game == tostring(game.GameId) and os.time() - t.time < 3 * 3600 then tour = t end
+end
+local arrived = OPT.Arrived == true
+if arrived then
+	if not tour then env.EdenDumperBeat = nil return end      -- stopped, finished, or this is another game
+	OPT = tour.options
+elseif OPT.Places == false then
+	tour = nil
+end
+
 local CONFIG = {
+	Places       = OPT.Places ~= false,        -- go through all places of the game, not only this one
+	PlaceWait    = OPT.PlaceWait or 10,        -- seconds a new place gets to load before it's dumped
 	-- "important": properties for everything except world geometry (parts, meshes, decals, welds...)
 	-- "all": properties for every instance (very large on big maps)   "none": no properties
 	Properties   = OPT.Properties or "important",
@@ -48,14 +92,6 @@ local CONFIG = {
 	DecompilerUrl = OPT.DecompilerUrl or "https://raw.githubusercontent.com/Yoki-sa/garden-of-eden/main/tools/decompiler.lua",
 }
 
-local ref = cloneref or function(x) return x end
-local HttpService       = ref(game:GetService("HttpService"))
-local CollectionService = ref(game:GetService("CollectionService"))
-local CoreGui           = ref(game:GetService("CoreGui"))
-local Players           = ref(game:GetService("Players"))
-local LocalPlayer       = Players.LocalPlayer
-
-assert(writefile, "[Dumper] your executor has no writefile")
 local function ensureDir(path)
 	if not (isfolder and makefolder) then return end
 	local acc = ""
@@ -64,8 +100,7 @@ local function ensureDir(path)
 		if not isfolder(acc) then makefolder(acc) end
 	end
 end
-local ROOT = ("GardenOfEden/dumps/%d_%d"):format(game.PlaceId, os.time())
-ensureDir(ROOT .. "/scripts")
+local ROOT                                     -- this place's folder, set below
 
 -- Roblox's own services: thousands of internal instances and hundreds of CoreScripts, nothing game-specific
 local CORE = { CoreGui = true, CorePackages = true, RobloxReplicatedStorage = true, RobloxPluginGuiService = true,
@@ -79,16 +114,25 @@ local clock = os.clock
 local frameBudget = CONFIG.FrameMs / 1000
 local ops, frameStart = 0, clock()
 local statusText, setStatus = "", nil
+local ignorePing = 0
 local function pingNow()
 	local ok, p = pcall(LocalPlayer.GetNetworkPing, LocalPlayer)
 	return ok and p or 0
 end
 local function breathe()
 	task.wait()
+	env.EdenDumperBeat = clock()
 	local ping = pingNow()
-	if ping > CONFIG.MaxPing then
+	if ping > CONFIG.MaxPing and clock() > ignorePing then
 		if setStatus then setStatus("(paused - ping " .. math.floor(ping * 1000) .. " ms) " .. statusText, true) end
-		repeat task.wait(0.5); ping = pingNow() until ping <= CONFIG.MaxPing * 0.8
+		local since = clock()
+		repeat
+			task.wait(0.5)
+			ping = pingNow()
+			env.EdenDumperBeat = clock()
+		until ping <= CONFIG.MaxPing * 0.8 or clock() - since > 30
+		-- still high after half a minute: it stays that way (far server, or the connection is gone), so go on for a while
+		if ping > CONFIG.MaxPing * 0.8 then ignorePing = clock() + 60 end
 		if setStatus then setStatus(statusText, true) end
 	end
 	frameStart = clock()
@@ -98,6 +142,312 @@ local function tick(n)
 	if ops < 32 then return end
 	ops = 0
 	if clock() - frameStart >= frameBudget then breathe() end
+end
+
+------------------------------------------------------------------------------------------------ progress bar (CoreGui)
+local gui = Instance.new("ScreenGui")
+gui.Name = "Eden.Dumper"; gui.IgnoreGuiInset = true; gui.DisplayOrder = 1000; gui.ResetOnSpawn = false
+local bar = Instance.new("TextLabel")
+bar.AnchorPoint = Vector2.new(0.5, 0); bar.Position = UDim2.new(0.5, 0, 0, 12); bar.Size = UDim2.fromOffset(560, 30)
+bar.BackgroundColor3 = Color3.fromRGB(12, 12, 12); bar.BackgroundTransparency = 0.1; bar.BorderSizePixel = 0
+bar.TextColor3 = Color3.new(1, 1, 1); bar.Font = Enum.Font.GothamMedium; bar.TextSize = 13; bar.Text = "Dumper starting…"
+Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 8)
+bar.Parent = gui
+local stay = Instance.new("TextButton")          -- only there while another place is still to come
+stay.AnchorPoint = Vector2.new(0.5, 0); stay.Position = UDim2.new(0.5, 0, 0, 48); stay.Size = UDim2.fromOffset(110, 26)
+stay.BackgroundColor3 = Color3.new(1, 1, 1); stay.BorderSizePixel = 0; stay.AutoButtonColor = true; stay.Visible = false
+stay.TextColor3 = Color3.new(0, 0, 0); stay.Font = Enum.Font.GothamMedium; stay.TextSize = 13; stay.Text = "Stay here"
+Instance.new("UICorner", stay).CornerRadius = UDim.new(0, 13)
+stay.Parent = gui
+gui.Parent = CoreGui
+local lastPrint = ""
+local function status(text, quiet)
+	bar.Text = text
+	if not quiet then
+		statusText = text
+		if text ~= lastPrint then print("[Dumper] " .. text); lastPrint = text end
+	end
+end
+setStatus = status
+
+------------------------------------------------------------------------------------------------ the game's places
+local function finish(after)                   -- the bar goes, and another dumper may run
+	env.EdenDumperBeat = nil
+	stay.Visible = false
+	task.delay(after, function() gui:Destroy() end)
+end
+local hereId = string.format("%d", game.PlaceId)
+local function cleanName(name)
+	name = string.gsub(string.gsub(tostring(name or ""), "[^%w]+", "_"), "^_+", "")
+	return (string.gsub(string.sub(name, 1, 40), "_+$", ""))
+end
+local function place(id)
+	for _, p in ipairs(tour.places) do if p.id == id then return p end end
+end
+local function addPlace(id, name)
+	id = type(id) == "number" and string.format("%d", id) or tostring(id)
+	local p = place(id)
+	if not p then
+		p = { id = id, name = name or "", state = "left", tries = 0, begun = 0 }
+		tour.places[#tour.places + 1] = p
+	elseif p.name == "" and name then
+		p.name = name
+	end
+	return p
+end
+local function title(p) return p.name ~= "" and p.name or p.id end
+local function saveTour()
+	tour.time = os.time()
+	ensureDir("GardenOfEden/dumps")
+	writefile(TOUR_FILE, HttpService:JSONEncode(tour))
+	ensureDir(tour.root)
+	local lines = { "Places of game " .. tour.game, "" }
+	for _, p in ipairs(tour.places) do
+		lines[#lines + 1] = string.format("%-16s %-12s %s%s%s", p.id, p.state == "left" and "to do" or p.state, title(p),
+			p.folder and "   -> " .. p.folder or "", p.why and p.state ~= "dumped" and "   (" .. p.why .. ")" or "")
+	end
+	pcall(writefile, tour.root .. "/places.txt", table.concat(lines, "\n") .. "\n")
+end
+
+-- after a teleport the executor runs this in the new place. Handed over once per server and before anything else, so it
+-- also goes on when the game itself moves you
+local queueTeleport = queue_on_teleport or queueonteleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+local function handOver()
+	if not queueTeleport or env.EdenDumperQueued == game.JobId then return end
+	env.EdenDumperQueued = game.JobId
+	pcall(queueTeleport, [[
+if not game:IsLoaded() then game.Loaded:Wait() end
+local players = game:GetService("Players")
+while not players.LocalPlayer do task.wait() end
+local file = "GardenOfEden/dumps/_places_" .. string.format("%d", players.LocalPlayer.UserId) .. ".json"
+if not (isfile(file) and string.find(readfile(file), '"active"%s*:%s*true')) then return end
+for try = 1, 6 do
+	local ok, src = pcall(function() return game:HttpGet("]] .. URL .. [[") end)
+	local fn = ok and type(src) == "string" and #src > 10000 and loadstring(src, "@GardenOfEden/dumper.lua")
+	if fn then fn({ Arrived = true }) return end
+	task.wait(try * 2)
+end
+warn("[Dumper] couldn't download itself again in this place")]])
+end
+
+-- what Roblox lists for this game: the engine's own list, and the website's in case one of them is empty
+local function askRoblox()
+	local done = 0
+	task.spawn(function()
+		pcall(function()
+			local pages = ref(game:GetService("AssetService")):GetGamePlacesAsync()
+			while true do
+				for _, p in ipairs(pages:GetCurrentPage()) do addPlace(p.PlaceId, p.Name) end
+				if pages.IsFinished then break end
+				pages:AdvanceToNextPageAsync()
+			end
+		end)
+		done += 1
+	end)
+	task.spawn(function()
+		pcall(function()
+			local cursor = ""
+			for _ = 1, 10 do
+				local res = HttpService:JSONDecode(game:HttpGet(string.format("https://develop.roblox.com/v1/universes/%d/places?limit=100&sortOrder=Asc%s",
+					game.GameId, cursor ~= "" and "&cursor=" .. HttpService:UrlEncode(cursor) or "")))
+				for _, p in ipairs(res.data) do addPlace(p.id, p.name) end
+				cursor = res.nextPageCursor
+				if type(cursor) ~= "string" or cursor == "" then break end
+			end
+		end)
+		done += 1
+	end)
+	local since = clock()
+	while done < 2 and clock() - since < 15 do task.wait() end
+end
+
+-- Roblox leaves some places out of its list. Their ids still stand in the scripts that teleport there, so every long
+-- number in a script that has to do with places is looked up afterwards
+local placeIds, placeIdSeen = {}, {}
+local function notePlaceIds(src)
+	if not (string.find(src, "[Pp][Ll][Aa][Cc][Ee]_?[Ii][Dd]") or string.find(src, "[Tt]eleport")) then return end
+	src = string.gsub(string.gsub(src, "rbxassetid://%d+", ""), "[?&]id=%d+", "")
+	local function note(n)
+		if n and n >= 1e7 and n < 2 ^ 53 and n % 1 == 0 and not placeIdSeen[n] then
+			placeIdSeen[n] = true
+			placeIds[#placeIds + 1] = string.format("%d", n)
+		end
+	end
+	for n in string.gmatch(src, "%f[%w_.]%d%d%d%d%d%d%d%d+%f[^%w_.]") do note(tonumber(n)) end
+	for n in string.gmatch(src, "%f[%w_.]%d%.%d+e%+?%d+%f[^%w_.]") do note(tonumber(n)) end
+end
+local function lookUpPlaceIds()
+	local checked, failed, n = {}, 0, 0
+	for _, id in ipairs(tour.checked) do checked[id] = true end
+	for _, id in ipairs(placeIds) do
+		if n >= 100 or failed >= 8 then break end
+		if not checked[id] and not place(id) then
+			n += 1
+			status(string.format("Looking for places Roblox doesn't list: %d of %d numbers", n, #placeIds), true)
+			local ok, res = pcall(function()
+				return HttpService:JSONDecode(game:HttpGet("https://apis.roblox.com/universes/v1/places/" .. id .. "/universe"))
+			end)
+			failed = ok and 0 or failed + 1
+			if ok then
+				tour.checked[#tour.checked + 1] = id
+				if type(res) == "table" and tonumber(res.universeId) == game.GameId then
+					local okN, info = pcall(function() return ref(game:GetService("MarketplaceService")):GetProductInfo(tonumber(id)) end)
+					addPlace(id, okN and type(info) == "table" and info.Name or nil)
+				end
+			end
+			task.wait(0.1)
+			env.EdenDumperBeat = clock()
+		end
+	end
+end
+
+local stopped = false
+stay.MouseButton1Click:Connect(function()
+	stopped = true
+	stay.Visible = false
+	if tour then tour.active = false; saveTour() end
+	status("Staying here: no more teleports")
+end)
+
+-- a place that was tried twice without getting its dump finished is given up
+local function settle()
+	local left, shut, done = nil, {}, 0
+	for _, p in ipairs(tour.places) do
+		if p.state == "left" and p.tries >= 2 then p.state = p.begun > 0 and "cut short" or "no way in" end
+		if p.state == "left" and p.id ~= hereId then left = left or p end
+		if p.state == "dumped" then done += 1 elseif p.state ~= "left" then shut[#shut + 1] = title(p) end
+	end
+	return left, shut, done
+end
+-- goes to the next place; comes back only when there's none left, it was stopped, or no place lets you in
+local function nextPlace()
+	local TeleportService = ref(game:GetService("TeleportService"))
+	while not stopped do
+		local p, shut, done = settle()
+		if not p or not queueTeleport then
+			if p then
+				for _, q in ipairs(tour.places) do if q.state == "left" and q.id ~= hereId then shut[#shut + 1] = title(q) end end
+			end
+			tour.waiting = #shut > 0
+			tour.active = tour.waiting
+			saveTour()
+			if #shut == 0 then
+				status(#tour.places == 1 and string.format("Done, this game has one place - saved to workspace/%s", tour.root)
+					or string.format("All %d places dumped - saved to workspace/%s", done, tour.root))
+			else
+				status(string.format("%d of %d places dumped. No way in from here: %s", done, #tour.places, table.concat(shut, ", ")))
+				task.wait(6)
+				status(queueTeleport and "Go there through the game and the dump goes on by itself" or "Your executor can't go on after a teleport: go there and run the dumper again")
+			end
+			return
+		end
+		stay.Visible = true
+		for left = 5, 1, -1 do
+			status(string.format("Teleporting to %s in %d…  (%d of %d places dumped)", title(p), left, done, #tour.places), left < 5)
+			task.wait(1)
+			env.EdenDumperBeat = clock()
+			if stopped then return end
+		end
+		p.tries += 1
+		tour.target = p.id
+		saveTour()
+		status("Teleporting to " .. title(p) .. "…")
+		local result, message
+		local con = TeleportService.TeleportInitFailed:Connect(function(who, res, msg)
+			if who == LocalPlayer then result, message = res.Name, msg end
+		end)
+		local ok, err = pcall(function() TeleportService:Teleport(tonumber(p.id), LocalPlayer) end)
+		if not ok then result, message = "Error", err end
+		local since = clock()
+		while not result and clock() - since < 60 do
+			task.wait(0.2)
+			env.EdenDumperBeat = clock()
+		end
+		con:Disconnect()
+		tour.target = nil
+		p.why = result and (result .. ": " .. tostring(message)) or "the teleport never started"
+		p.busy = (p.busy or 0) + 1
+		if (result == "Flooded" or result == "IsTeleporting" or result == "GameFull") and p.busy <= 3 then
+			p.tries -= 1                               -- not a no: wait and ask again
+			status("Roblox says to wait before teleporting again…")
+			task.wait(15)
+		else
+			p.state = "no way in"
+		end
+		saveTour()
+	end
+end
+
+local quick = false
+if CONFIG.Places then
+	local here = tour and place(hereId)
+	-- run by hand again after everything reachable was dumped: a new round
+	if tour and not arrived and tour.waiting and here and here.state == "dumped" then tour, here = nil, nil end
+	if not tour then
+		tour = { active = true, game = tostring(game.GameId), time = os.time(), options = OPT, places = {}, checked = {},
+			root = string.format("GardenOfEden/dumps/%s_%d", hereId, os.time()) }
+		status("Looking for the game's other places…")
+		here = addPlace(hereId)
+		here.main = true
+		askRoblox()
+	else
+		here = addPlace(hereId)
+		if tour.target and tour.target ~= hereId then
+			local p = place(tour.target)
+			if p and p.state == "left" then p.why = "the game moved you to " .. title(here) .. " instead" end
+		end
+		tour.target = nil
+	end
+	handOver()
+	stay.Visible = #tour.places > 1
+	-- here for the third time without a finished dump: the game doesn't let you stay long enough
+	if here.state == "dumped" or here.begun >= 3 then
+		if here.state ~= "dumped" then here.state = "cut short" end
+		if tour.waiting then
+			status("Already dumped here. The dumper is ready for the places that are left")
+		else
+			nextPlace()
+		end
+		finish(8)
+		return
+	end
+	here.state = "left"
+	here.begun += 1
+	quick = here.begun > 1 and not here.main
+	here.folder = here.main and "" or string.format("places/%s_%s", hereId, cleanName(here.name))
+	ROOT = here.main and tour.root or tour.root .. "/" .. here.folder
+	here.folder = here.main and "this folder" or here.folder
+	saveTour()
+	if arrived then
+		for left = CONFIG.PlaceWait, 1, -1 do
+			status(string.format("%s: giving it %d s to load…", title(here), left), left < CONFIG.PlaceWait)
+			task.wait(1)
+			env.EdenDumperBeat = clock()
+		end
+	end
+	if quick then CONFIG.Properties = "none" end   -- cut short last time: without properties it's much faster
+else
+	ROOT = string.format("GardenOfEden/dumps/%s_%d", hereId, os.time())
+end
+ensureDir(ROOT .. "/scripts")
+
+-- code already written down for an earlier place of this round: hash -> file
+local CODES = tour and tour.root .. "/scripts/_codes.json"
+local codes, newCodes = {}, {}
+local HERE = tour and not place(hereId).main and place(hereId).folder .. "/" or ""
+if tour and #tour.places > 1 and isfile and readfile and isfile(CODES) then
+	local ok, t = pcall(function() return HttpService:JSONDecode(readfile(CODES)) end)
+	if ok and type(t) == "table" then codes = t end
+end
+local function placeDone()
+	local here = place(hereId)
+	here.state, here.why = "dumped", nil
+	for hash, file in pairs(newCodes) do codes[hash] = file end
+	pcall(function() writefile(CODES, HttpService:JSONEncode(codes)) end)
+	pcall(lookUpPlaceIds)
+	if stopped then tour.active = false end
+	saveTour()
+	stay.Visible = #tour.places > 1 and not stopped
 end
 
 ------------------------------------------------------------------------------------------------ helpers
@@ -173,26 +523,6 @@ local function dumpTable(w, t, indent, depth, seen, limit)
 	end)
 	if not ok then w:line(INDENT[indent] .. "<couldn't read this table>") end
 end
-
------------------------------------------------------------------------------------------------- progress bar (CoreGui)
-local gui = Instance.new("ScreenGui")
-gui.Name = "Eden.Dumper"; gui.IgnoreGuiInset = true; gui.DisplayOrder = 1000; gui.ResetOnSpawn = false
-local bar = Instance.new("TextLabel")
-bar.AnchorPoint = Vector2.new(0.5, 0); bar.Position = UDim2.new(0.5, 0, 0, 12); bar.Size = UDim2.fromOffset(560, 30)
-bar.BackgroundColor3 = Color3.fromRGB(12, 12, 12); bar.BackgroundTransparency = 0.1; bar.BorderSizePixel = 0
-bar.TextColor3 = Color3.new(1, 1, 1); bar.Font = Enum.Font.GothamMedium; bar.TextSize = 13; bar.Text = "Dumper starting…"
-Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 8)
-bar.Parent = gui
-gui.Parent = CoreGui
-local lastPrint = ""
-local function status(text, quiet)
-	bar.Text = text
-	if not quiet then
-		statusText = text
-		if text ~= lastPrint then print("[Dumper] " .. text); lastPrint = text end
-	end
-end
-setStatus = status
 
 local t0 = clock()
 local timings = {}
@@ -502,7 +832,15 @@ section("scripts", function()
 			tick(8)
 			continue
 		end
+		if hash ~= "?" and codes[hash] then
+			nDupes += 1
+			index_:line(sfmt("%s.lua  %s  [%s]  hash %s  = same code as %s in the main folder", stem, path, s.ClassName, hash, codes[hash]))
+			pcall(writefile, ROOT .. "/scripts/" .. stem .. ".lua", "-- " .. path .. "\n-- same code as " .. codes[hash] .. " in the main folder\n")
+			tick(8)
+			continue
+		end
 		if key then fileOf[key] = stem .. ".lua" end
+		if hash ~= "?" then newCodes[hash] = HERE .. "scripts/" .. stem .. ".lua" end
 
 		local src, how = nil, "none"
 		if CONFIG.Decompile then
@@ -527,6 +865,8 @@ section("scripts", function()
 			src = CONFIG.Decompile and "-- couldn't decompile (no decompile function and no bytecode access)" or "-- not decompiled (Decompile = false)"
 		end
 		pcall(writefile, ROOT .. "/scripts/" .. stem .. ".lua", "-- " .. path .. "\n-- " .. s.ClassName .. "  (decompiled by: " .. how .. ")\n\n" .. src)
+
+		if CONFIG.Places then notePlaceIds(src) end
 
 		-- .asm: exact instruction listing with line numbers, constants, upvalue and local names
 		local asm = ""
@@ -733,4 +1073,8 @@ summary:line("timings: " .. table.concat(timings, ", "))
 summary:line(sfmt("finished in %.1f s", clock() - t0))
 summary:close()
 status(sfmt("Done in %.0f s - saved to workspace/%s", clock() - t0, ROOT))
-task.delay(8, function() gui:Destroy() end)
+if tour then
+	placeDone()
+	nextPlace()
+end
+finish(8)
