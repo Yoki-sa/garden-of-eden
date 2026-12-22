@@ -1605,7 +1605,7 @@ do
 			r.text = "taking a wave"
 		else
 			-- through the ones that aren't taken
-			if tc and theirH >= 1.5 and tc < st.DIVE_TIME * 0.62 and tc > st.DIVE_TIME * 0.3 and not diving and now - (r.diveAt or -9) > st.DIVE_TIME + st.DIVE_COOLDOWN + 0.05 then
+			if tc and theirH >= 1.5 and not def.sup and tc < st.DIVE_TIME * 0.62 and tc > st.DIVE_TIME * 0.3 and not diving and now - (r.diveAt or -9) > st.DIVE_TIME + st.DIVE_COOLDOWN + 0.05 then
 				r.diveAt = now
 				press.Dive = true
 			end
@@ -1623,6 +1623,12 @@ do
 			else
 				r.text = "waiting for a wave"
 			end
+		end
+		-- boards you stand on while paddling: white water throws you off after 0.3 s unless you brace (the dive key) or head for the beach
+		if def.sup and not diving and heading:Dot(F) < 0.6 and now - (r.diveAt or -9) > st.DIVE_TIME + st.DIVE_COOLDOWN + 0.05 then
+			-- (not earlier: a brace lasts a second, and what counts is the first 0.7 s in the white water)
+			local soon, least = WF.Sample(pos + vel * 0.05, now + 0.05), (st.SUP_KNOCK_H or 3) - 0.1
+			if smp.foam > 0.43 and smp.H >= least or soon.foam > 0.45 and soon.H >= least then r.diveAt = now press.Dive = true end
 		end
 		local off = (face - a + math.pi) % (2 * math.pi) - math.pi
 		if off > 0.06 then k.D = true elseif off < -0.06 then k.A = true end        -- A turns the angle down, D up
@@ -2037,8 +2043,11 @@ do
 		Bonzer = 1935, StepUp = 1920, SingleFin = 1715, Bodyboard = 1667, MidLength = 1620, Paipo = 1517, SurfMat = 1329, Gun = 1083, Foamie = 1077, Longboard = 913, Noserider = 900 }
 	local function mine(id)
 		local d = Boards.Defs[id]
-		if not d or d.hidden or d.walkOnly or d.prize and not E.attr(d.prize) then return false end
-		return d.level == nil or Levels ~= nil and Levels.Unlocked(id, E.attr("XP", 0))
+		if not d or d.hidden or d.walkOnly then return false end
+		-- the rule of the game's own board menu
+		if d.prize then return E.attr(d.prize) == true end
+		if d.level then return Levels ~= nil and Levels.Unlocked(id, E.attr("XP", 0)) end
+		return not d.shop or E.attr("OwnsAllBoards") == true
 	end
 	if Boards then
 		for _, id in ipairs(Boards.Order) do
@@ -2067,22 +2076,26 @@ do
 		notify("Travel", "No snow or sand is open right now.")
 		return false
 	end
-	local function equip(id)
+	local function equip(id, quiet)
 		if E.attr("BoardType") == id then return end
 		off()
 		E.fire("SurfRemote", "EquipBoard", id)
 		task.wait(1.5)
-		if E.attr("BoardType") ~= id then notify("Board", "The game didn't hand it out. Is it unlocked?") return false end
+		if E.attr("BoardType") ~= id then if quiet then return false end notify("Board", "The game didn't hand it out. Is it unlocked?") return false end
 	end
 	GF.equip = function() local id = boardOf[GS.boardName] if not id then return false end return equip(id) end
 	GF.equipBest = function()
-		local best
-		for id, w in pairs(WORTH) do
+		local list = {}
+		for id in pairs(WORTH) do
 			local ok, yes = pcall(mine, id)
-			if ok and yes and (not best or w > WORTH[best]) then best = id end
+			if ok and yes then list[#list + 1] = id end
 		end
-		if not best then return false end
-		return equip(best)
+		table.sort(list, function(a, b) return WORTH[a] > WORTH[b] end)
+		-- the next one down if the game won't hand one out
+		for i = 1, math.min(#list, 3) do
+			if equip(list[i], i < math.min(#list, 3)) ~= false then return end
+		end
+		return false
 	end
 	GF.respawn = function() E.fire("SurfRemote", "Respawn") end
 	GF.spotLine = function() local _, s = E.spot() return s and s.name or "-" end
