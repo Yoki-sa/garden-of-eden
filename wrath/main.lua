@@ -1096,6 +1096,30 @@ do
 		end
 		for _, r in ipairs(E.rooms()) do if r.foes then skip[#skip + 1] = r.foes end end
 		E.ray.FilterDescendantsInstances = skip
+		E.solids.FilterDescendantsInstances = skip
+	end
+	-- Is a place inside something solid? A ray that starts inside a thing doesn't hit it, so to rays alone the inside of a thick
+	-- wall looks like a big empty room, and whoever plans by them walks against the wall. A plain block is known by its outline;
+	-- for any other shape: seen from above there's something over the place, seen from the place there isn't.
+	E.solids = OverlapParams.new()
+	E.solids.FilterType = Enum.RaycastFilterType.Exclude
+	E.solids.RespectCanCollide = true
+	E.solids.MaxParts = 16
+	local one = RaycastParams.new()
+	one.FilterType = Enum.RaycastFilterType.Include
+	one.RespectCanCollide = true
+	local SPECK = Vector3.new(0.2, 0.2, 0.2)
+	E.inside = function(at)
+		for _, p in ipairs(Workspace:GetPartBoundsInBox(CFrame.new(at), SPECK, E.solids)) do
+			if p.ClassName == "Part" and p.Shape.Name == "Block" then return true end
+			if p.ClassName ~= "Terrain" then
+				one.FilterDescendantsInstances = { p }
+				local up = Vector3.new(0, p.Size.Magnitude + 2, 0)
+				local over = Workspace:Raycast(at + up, -up, one)
+				if over and not Workspace:Raycast(at, Vector3.new(0, over.Position.Y - at.Y + 0.2, 0), one) then return true end
+			end
+		end
+		return false
 	end
 	-- nothing solid between two points, at body height
 	E.sees = function(a, b)
@@ -1162,7 +1186,8 @@ do
 		E.looked += 1
 		local g = ground(mx, mz, y)
 		if g and (math.abs(g - y) > 4.2 or wall(Vector3.new(mx - 2, g + 1.8, mz), Vector3.new(4, 0, 0)) or wall(Vector3.new(mx, g + 1.8, mz - 2), Vector3.new(0, 0, 4))
-			or wall(Vector3.new(mx + 2, g + 0.75, mz), Vector3.new(-4, 0, 0)) or wall(Vector3.new(mx, g + 0.75, mz + 2), Vector3.new(0, 0, -4))) then g = nil end
+			or wall(Vector3.new(mx + 2, g + 0.75, mz), Vector3.new(-4, 0, 0)) or wall(Vector3.new(mx, g + 0.75, mz + 2), Vector3.new(0, 0, -4))
+			or E.inside(Vector3.new(mx, g + 1.8, mz))) then g = nil end
 		if squareN > 8000 then table.clear(squares); squareN = 0; s = nil end
 		if not s then squareN += 1 end
 		squares[key] = { g = g, y = y, till = now + 5 + key % 4 }
@@ -1787,6 +1812,8 @@ do
 			for _, n in ipairs({ "enemyStyle", "damage", "meleeDistance", "attackDistance", "attackSpeed", "exp", "enemyNameplate" }) do if m:FindFirstChild(n) then plain = false break end end
 			if plain then E.loose[m] = { hum = hum, at = os.clock() } return end
 		end
+		-- (not every boss is marked as one, or stands in a boss room: the second of The Canals is just called one)
+		if string.find(m.Name, "Overlord", 1, true) then boss = true end
 		if yes then bodies[m] = { hum = hum, boss = boss } end
 	end
 	root:add(Workspace.DescendantAdded:Connect(function(o)
@@ -2777,7 +2804,7 @@ do
 		elseif a.ring then up = 16 else up += 3 end
 		return abs(a.c.Y - pos.Y) <= up + abs(a.k.v.Y) * 0.5
 	end
-	local function strikes(pos, now, above)
+	local function strikes(pos, now, above, cover)
 		local out, n = {}, 0
 		for _, a in ipairs(E.attacks()) do
 			local k, v = a.k, a.k.v
@@ -2807,8 +2834,9 @@ do
 				end
 			end
 		end
-		-- somebody else is marked: the sword over them comes down after five seconds, on whoever stands there
-		for _, m in ipairs(E.marked and E.marked() or {}) do
+		-- Somebody else is marked: the sword over them comes down after five seconds, on whoever stands there. Not when there's only
+		-- one safe place for everybody: the game marks somebody just before it hits the whole room, and leaving is certain death.
+		for _, m in ipairs(not cover and E.marked and E.marked() or {}) do
 			local d = ((m.pos - pos) * flat).Magnitude
 			if d > 3 and d < 60 then n += 1 out[n] = { x = m.pos.X, z = m.pos.Z, r = 14, vx = 0, vz = 0, from = max(4.2 - (now - m.at), 0), till = max(5.6 - (now - m.at), 0.1), w = 45, name = "a marked teammate" } end
 		end
@@ -2891,7 +2919,7 @@ do
 			if f.awake == false and d > 20 then if #sleep < 8 then sleep[#sleep + 1] = f.pos end
 			elseif d < 60 and #out < 9 and abs(f.pos.Y - pos.Y) < 14 then
 				local v = f.vel or Vector3.zero
-				local walk = f.stays and 0 or f.idle and (f.boss or f.big) and 1 or max(f.hum.WalkSpeed, min(v.Magnitude, 24))
+				local walk = f.stays and 0 or f.idle and ((f.boss or f.big) and 1 or 3) or max(f.hum.WalkSpeed, min(v.Magnitude, 24))
 				if f.boss and v.Magnitude < 1 and d > 25 then walk = min(walk, 4) end
 				if E.standsOff(f.m) then walk = min(walk, 10) end
 				local tx, tz
@@ -2923,7 +2951,7 @@ do
 		local now = os.clock()
 		local speed = (G.speed or E.speed()) * 0.96
 		local feet = G.feet or pos.Y - 3
-		local hz, hn = strikes(pos, now, G.fly ~= nil)
+		local hz, hn = strikes(pos, now, G.fly ~= nil, G.kind == "cover")
 		local foes, asleep = chasers(pos, G.list, G)
 		local fn = #foes
 		local gx, gz = G.x, G.z
@@ -4081,7 +4109,8 @@ do
 		return best
 	end
 	-- Between two fights: get together at the best healer and be healed before going on. Always before a boss, otherwise only
-	-- when somebody is really hurt. Not for ever: after 20 seconds in which nobody got better or closer, or 45 in all, it goes on.
+	-- when somebody is really hurt. Not for ever: after 10 seconds in which nobody got better or closer, or 30 in all, it goes on; a run has a
+	-- time limit, and with less than a minute and a half left there's no stopping at all.
 	local G = {}
 	P.gather = function(key, boss)
 		if not GS.partyHeal and P.active() then return nil end
@@ -4104,7 +4133,7 @@ do
 		if low.hp >= want and far <= 16 then G.done = true return nil end
 		local now = os.clock()
 		if sum > G.best + 2 then G.best, G.bestAt = sum, now end
-		if now - G.bestAt > 20 or now - G.at > 45 then G.done = true return nil end
+		if now - G.bestAt > 10 or now - G.at > 30 or (tonumber(E.world("timeLeft", 999)) or 999) < 90 then G.done = true return nil end
 		return { healer = h, low = low, want = want }
 	end
 	-- somebody needs a heal: are you the one to give it? One heals at a time, the next only if that didn't come
@@ -4385,7 +4414,26 @@ do
 	-- Only casts that nothing else of yours could be mistaken for teach anything, and only while you're alone.
 	local pending, misses, typical = nil, {}, {}
 	local shifts, tries = { -6, 6, -11, 11 }, {}
+	-- Nearly every spell goes through walls. So nobody looks for a clear line first; only a skill that three times in a row did
+	-- nothing to anyone behind a wall is kept for what can be seen, for two minutes, then it's tried again.
+	local thru = { walled = {}, vain = {}, idle = 0 }     -- (idle: since when a spell has been ready without being used)
+	E.passes = function(i) return (thru.walled[i.name] or -1) < os.clock() end
+	thru.shot = function(a, p)
+		if not p.blind then return end
+		local who = {}
+		for _, m in ipairs(p.who or {}) do local h = m:FindFirstChildOfClass("Humanoid") if h then who[#who + 1] = { m = m, h = h, hp = h.Health } end end
+		thru.last = { name = a.name, at = os.clock(), wait = math.max(a.i.late or 1.6, (a.i.lasts or 0) + 0.9), who = who }
+	end
+	thru.judge = function()
+		local b = thru.last
+		if not b or os.clock() - b.at < b.wait then return end
+		thru.last = nil
+		for _, w in ipairs(b.who) do if not w.m.Parent or w.h.Health < w.hp - 0.5 then thru.vain[b.name] = 0 return end end
+		thru.vain[b.name] = (thru.vain[b.name] or 0) + 1
+		if thru.vain[b.name] >= 3 then thru.walled[b.name], thru.vain[b.name] = os.clock() + 120, 0 end
+	end
 	local function judge(list)
+		thru.judge()
 		local c = pending
 		if c and c.i.exact and os.clock() - c.at > 3 then pending = nil return end
 		if not c or os.clock() - c.at < math.max(c.i.late or 1.6, (c.i.lasts or 0) + 0.9) then return end
@@ -4471,7 +4519,7 @@ do
 				local f = list[k]
 				local to = (then_[k] - pos) * flat
 				local d = to.Magnitude
-				if (not only or f.m == only) and d > 0.5 and math.min(f.d, d) <= r + 1 and E.sees(pos, f.pos) then
+				if (not only or f.m == only) and d > 0.5 and math.min(f.d, d) <= r + 1 and (E.sees(pos, f.pos) or f.awake and E.passes(i)) then
 					local turn = w > 4 and m > 1 and math.min(math.atan2(w * 0.8, math.max(d, 4)), 1) or 0
 					for _, t in ipairs(turn > 0 and { 0, turn, -turn, turn / 2, -turn / 2 } or { 0 }) do
 						local c, s = math.cos(t), math.sin(t)
@@ -4500,7 +4548,7 @@ do
 				local f = list[k]
 				local lead = E.aheadOf(f, pos, math.max(i.strikes or 0, 0.2))
 				local dir = (lead - pos) * flat
-				if (not only or f.m == only) and dir.Magnitude > 0.5 and f.d <= r + (i.shape == "spot" and w or 0) and E.sees(pos, f.pos) then
+				if (not only or f.m == only) and dir.Magnitude > 0.5 and f.d <= r + (i.shape == "spot" and w or 0) and (E.sees(pos, f.pos) or f.awake and E.passes(i)) then
 					dir = dir.Unit
 					local sum, n, hitsIt, who = 0, 0, false, {}
 					local spot = pos + dir * r
@@ -4516,6 +4564,7 @@ do
 		end
 		-- `score`: what the cast does, in all; `rate`: that for the time its slot is gone afterwards
 		if best then
+			for _, f in ipairs(list) do if f.m == best.m then best.blind = i.shape ~= "around" and not E.sees(pos, f.pos) break end end
 			best.score = best.sum * math.max(E.castDamage(i), 1)
 			best.rate = best.score / math.max(i.cd, E.busyFor(i))
 		end
@@ -4554,6 +4603,7 @@ do
 		castAt = os.clock()
 		if a.kind == "heal" then healedAt, sinceHeal, spare = castAt, 0, nil; E.heals += 1 elseif a.kind == "spell" then attacked() end
 		if a.kind == "spell" and p then
+			thru.shot(a, p)
 			if focus.m == p.m then focus.shots += 1 end
 			if pending then pending.alone = false
 			else
@@ -4852,6 +4902,8 @@ do
 	reach.walk = function(t, near)
 		local now = os.clock()
 		if reach.m ~= t.m or now - reach.last > 1.5 then reach.m, reach.best, reach.at = t.m, t.d, now end
+		-- (dodging on the way takes time: that says nothing about whether it can be reached)
+		if #E.attacks() > 0 or #E.bombs() > 0 then reach.at += math.min(now - reach.last, 0.2) * 0.66 end
 		reach.last = now
 		if t.d < reach.best - 2 then reach.best, reach.at = t.d, now end
 		if now - (E.slantedAt or -1) < 0.3 then reach.at = math.max(reach.at, now - 3) end        -- going there at a slant takes longer
@@ -4864,6 +4916,12 @@ do
 		E.prey = t                                             -- (whoever you're after is no reason to stay away)
 		E.walk(t.pos, near)
 		E.prey = nil
+	end
+	-- it can't be walked to: near where you are, as close as the ground allows, and out of the way of everything
+	local function wait_(t, list, near)
+		if not GS.dodge or not E.steer.go({ kind = "wait", of = t.m, x = t.pos.X, z = t.pos.Z, lo = 0, hi = near, kHi = 0.6, list = list, room = 6 }) then return false end
+		moving = true
+		return true
 	end
 	-- out of the way of an attack: run, and when running won't make it in time, a very short blink
 	local function dodge(pos)
@@ -4919,6 +4977,8 @@ do
 		table.sort(list, function(a, b) return a.d < b.d end)
 	end
 	local function pick(list, pos)
+		local through = 25
+		for _, a in ipairs(E.abilities()) do if a.kind == "spell" and E.passes(a.i) then through = 5 end end
 		local theirs = E.party.target(list, pos)
 		if theirs and not reach.out(theirs) then theirs.seen = E.sees(pos, theirs.pos) return theirs end
 		local best, score
@@ -4927,7 +4987,7 @@ do
 			f.seen = E.sees(pos, f.pos)
 			local group = 0
 			for j = 1, math.min(#list, 24) do if level(list[j].pos - f.pos) < 9 then group += 1 end end
-			local s = f.d + (f.seen and 0 or 25) - math.min(group, 6) * 2 - (f.m == focus.m and 5 or 0) + (reach.out(f) and 60 or 0)
+			local s = f.d + (f.seen and 0 or f.awake and through or 25) - math.min(group, 6) * 2 - (f.m == focus.m and 5 or 0) + (reach.out(f) and 60 or 0)
 			-- One that shoots hits from far off, with nothing to see and nothing to dodge (a Dark Mage every 1.5 s, up to 48 studs).
 			-- The only thing against it is that it's dead.
 			if f.awake and f.d < 62 and E.shoots(f.m) then s -= E.isMage() and 14 or 26 end
@@ -5187,6 +5247,8 @@ do
 	-- then, and a warrior strikes from as far off as its skills reach instead of standing among them.
 	train.howBad = function(list)
 		local _, hum = E.me()
+		-- (nobody near enough to tell: what was true for the last ones still is)
+		if not list[1] or list[1].d > 120 then return end
 		local most = 0
 		for _, f in ipairs(list) do
 			if f.d > 120 then break end
@@ -5270,6 +5332,7 @@ do
 		local keep, a = stance(homeKit, true)
 		local bare = not a and not armed()                       -- not one attack skill anywhere: only the staff is left
 		local exact = a ~= nil and a.i.shape == "spot"
+		local clear = t.seen or a ~= nil and t.awake and E.passes(a.i)      -- it can be hit from here, seen or not
 		-- eyes on the enemy all through the fight, whichever way it walks: a spell never has to wait for a turn
 		if beam and os.clock() > beam.till then beam = nil end
 		if beam and not hold and not cue then
@@ -5278,6 +5341,7 @@ do
 			if p then E.look(p.at, 0.25) elseif t.seen and t.d < 50 then E.look(t.pos, 0.25) end
 		elseif t.seen and t.d < 50 and not hold and not cue then E.look(t.pos + (t.vel or Vector3.zero) * 0.2, 0.25) end
 		local near = list[1]
+		if clear and not t.seen and t.d < 50 and not hold and not cue and not beam then E.look(t.pos, 0.25) end
 		if E.hurtAt > idleAt or castAt > idleAt or t.d > keep + 14 then idleAt = os.clock() end
 		if os.clock() - idleAt > 5 then closeUntil, idleAt = os.clock() + 8, os.clock() end
 		local close = os.clock() < closeUntil and not retreating
@@ -5287,6 +5351,13 @@ do
 		-- keeping off, going round, dodging and standing right, is one plan (see "steering").
 		local bomb = train.bombNear(pos)
 		local from = bomb and near or not (bare and close) and chased(list, keep, pos)
+		-- A spell has been ready for three seconds and nothing was in its reach: running on like that never ends, the one behind
+		-- is as fast as you. So it's let into reach, hit, and only then it goes on.
+		local ready = false
+		for _, b in ipairs(abil) do if b.kind == "spell" and b.left <= 0 then ready = true break end end
+		if not ready or castAt > thru.idle or t.d > 60 then thru.idle = os.clock() end
+		local starved = not retreating and not train.on and os.clock() - thru.idle > 3
+		if starved and not bomb then from = nil end
 		local dodging = train.on and dodge(pos)
 		local done = attack(ch, hrp, abil, list, t, frac, true)
 		if not done then
@@ -5320,23 +5391,24 @@ do
 		-- never stop short of where the skill reaches: up to there it's walked along a planned way, not guessed
 		local enough = a and math.min(keep + 10, E.reachOf(a.i) - 3) or keep + 10
 		if train.on and not t.awake then enough = math.min(enough, 36) end            -- near enough that the whole group wakes
-		if not bomb and (not retreating or t.d > enough + 15) and (t.d > enough + 6 or not t.seen and not (t.awake and t.d < 14)) then      -- (right on top of you behind a bump: that's no reason to walk to it)
+		if not bomb and (not retreating or t.d > enough + 15) and (t.d > enough + 6 or not clear and not (t.awake and t.d < 14)) then      -- (right on top of you behind a bump: that's no reason to walk to it)
 			if reach.out(t) then
 				-- nothing nearer to walk to: whatever reaches from here goes, and it keeps out of the way
 				GF.farmText = ("%s can't be reached, fighting it from here (%d studs)"):format(name, math.floor(t.d))
-				stop()
+				if not wait_(t, list, enough) then stop() end
 				return
 			end
-			reach.walk(t, t.seen and math.max(math.min(keep, enough) - 2, 3) or 2)
+			reach.walk(t, clear and math.max(math.min(keep, enough) - 2, 3) or 2)
 			return
 		end
 		local far = math.min(keep, enough)
-		local G = { kind = "mage", of = t.m, x = t.pos.X, z = t.pos.Z, list = list, sight = t.pos, orbit = unseen(pos, t, list),
+		local G = { kind = "mage", of = t.m, x = t.pos.X, z = t.pos.Z, list = list, sight = not (a and E.passes(a.i)) and t.pos or nil, orbit = unseen(pos, t, list),
 			lo = far * 0.85, hi = enough - 1, kLo = 1.1, kHi = 2.5, room = retreating and 22 or math.max(math.min(GS.keepAway, keep * 0.8), math.min(keep * 0.6, 18)) }
 		G.aims = a and a.i.shape ~= "around" and 7 or nil
 		if exact and not retreating then G.lo, G.hi, G.kLo, G.kHi = keep - 1.5, keep + 1, 3, 4 end
 		if close and bare then G.lo, G.hi, G.room, G.brave = 0, 5, 0, 0.2 end
 		if retreating then G.kHi = 1.2 end
+		if starved then G.hi, G.lo, G.kHi, G.room = math.min(G.hi, (a and E.reachOf(a.i) or 18) - 4), 0, 5, math.min(G.room, 7) end
 		-- something runs at you: where to in the long run is worked out over five seconds, the planner takes that way and dodges on it
 		if from then
 			kite(pos, list, t, keep)
@@ -5469,7 +5541,7 @@ do
 		GF.farmText = ("%s %s (%d left)"):format(t.d > 9 and "walking up to" or "fighting", name, #list)
 		if (t.d > blade.arm() + 3 or not t.seen) and reach.out(t) then
 			GF.farmText = ("%s can't be reached, fighting it from here"):format(name)
-			stop()
+			if not wait_(t, list, blade.off(t)) then stop() end
 		elseif not t.seen or t.d > blade.off(t) + 7 then reach.walk(t, t.seen and blade.off(t) or 2)
 		else
 			reach.m = nil
@@ -5619,8 +5691,15 @@ do
 		ready(list, pos)
 		train.howBad(list)
 		E.steer.list, E.steer.air = list, E.isMage() and 10 or 0
-		-- the boss is there already, but hasn't been touched and is a good way off: the same as when its room is still empty
-		if list[1].boss and #list == 1 and list[1].d > 48 and list[1].hum.Health >= list[1].hum.MaxHealth and #E.attacks() == 0 and gather(pos, ch, hrp, list[1].m, true) then return end
+		-- The next ones are there already, but nobody has touched them and they're a good way off: the same as when their room is
+		-- still empty
+		if list[1].d > 48 and #E.attacks() == 0 then
+			local calm = true
+			for _, f in ipairs(list) do if f.d < 170 and (f.awake and not f.boss or f.hum.Health < f.hum.MaxHealth) then calm = false break end end
+			local room = list[1].m.Parent
+			if room and room.Name == "enemyFolder" then room = room.Parent end
+			if calm and gather(pos, ch, hrp, room, list[1].boss and #list == 1) then return end
+		end
 		planTrain(list, pos, hum.Health / math.max(hum.MaxHealth, 1))
 		local list_ = list
 		list = leaveToTrainer(list, pos)
