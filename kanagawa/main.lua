@@ -1286,6 +1286,13 @@ do
 		return 2 * v / st.AIR_GRAVITY, v
 	end
 
+	-- seconds left to land the next trick of the chain (nil: none running). r.combo: { n, at }, told by the game
+	P.left = function(r, now)
+		local c = r.combo
+		local left = c and c.n > 0 and c.at + C.COMBO_WINDOW - now
+		return left and left > 0 and left or nil
+	end
+
 	-- standing on the wave. `o`: tricks, every (seconds between airs), barrels, cutbacks. Returns the lean to go to.
 	P.ride = function(r, dt, smp, pos, vel, heading, st, def, now, o)
 		P.look(r, smp, pos, now, st, o)
@@ -1312,21 +1319,48 @@ do
 			if smp.incoming and smp.incoming < 40 then y = 0.3 end
 		end
 
-		-- swings from one side to the other: only with room behind, and never in the barrel
-		local cb = r.cut
-		if cb then
-			local other = -r.side * math.rad(46)
-			if cb.back then
-				want = r.side * most
-				if a * r.side > 0.75 then r.cut = nil r.cutAt = now end
-			else
-				want = other
-				if a * -r.side > 0.42 then cb.back = true end
+		-- swings: the game pays one for coming off a hard lean to one side and crossing over to the other (CUTBACK), or for
+		-- whipping the board back high on the wave (SNAP). Each one is worth half of the last, but they keep the chain going
+		-- while the next air isn't allowed yet.
+		local q = r.ride
+		if not q then q = { at = now, cb = 1, sn = 1 } r.ride = q end
+		local pts = onWave and 10 * (smp.H / 8) ^ 0.75 * math.sqrt(smp.c / 20) * (def.prone and st.SCORE_MULT_PRONE or st.SCORE_MULT) or 0
+		if tube then q.tube = (q.tube or 0) + dt elseif q.tube then q.out = (q.out or 0) + dt if q.out > 0.3 then q.tube, q.out = nil, nil end end
+		local chain = o.combo and P.left(r, now)
+		local sw = r.cut
+		if sw then
+			if not sw.back then
+				want = sw.side * most
+				if a * sw.side >= sw.from then sw.back = true end
 			end
-			if not onWave or tube or foam or now - cb.at > 2.5 then r.cut = nil r.cutAt = now end
-		elseif o.tricks and o.cutbacks and onWave and not tube and not foam and not def.prone and (not r.gap or r.gap >= 20) and math.abs(want) < 0.6 and now - (r.cutAt or 0) > 2.2
-			and a * r.side > 0.36 and vel.Magnitude >= 18 then
-			r.cut = { at = now }
+			if sw.back then want = -sw.side * (sw.snap and 0.1 or 0.62) end
+			local done = sw.back and (sw.snap and a * sw.side < sw.from - 0.56 or not sw.snap and a * -sw.side > 0.38)
+			if done then
+				if sw.snap then q.sn, q.snAt = q.sn * 0.5, now else q.cb, q.cbAt = q.cb * 0.5, now end
+			end
+			if done or not onWave or foam or tube or now - sw.at > 1.9 then r.cut = nil r.cutAt = now end
+		elseif o.tricks and o.cutbacks and onWave and not tube and not foam and vel.Magnitude >= C.CUTBACK_SPEED and now - q.at > 0.35 and now - (r.cutAt or 0) > (o.combo and 0.15 or 2.2)
+			and (math.abs(want) < 0.6 or o.combo and (not r.gap or r.gap >= 12)) then
+			if now - (q.cbAt or now) > 3 then q.cb = math.min(1, q.cb + 0.1 * (now - math.max(q.cbAt + 3, q.cbUp or 0))) q.cbUp = now end
+			if now - (q.snAt or now) > 3 then q.sn = math.min(1, q.sn + 0.1 * (now - math.max(q.snAt + 3, q.snUp or 0))) q.snUp = now end
+			local side = math.abs(a) > 0.2 and (a > 0 and 1 or -1) or r.side
+			if C.TRICK_CUTBACK * pts * q.cb >= 1.2 and now - (q.cbAt or 0) > 0.9 then r.cut = { at = now, side = side, from = 0.76 }
+			elseif not def.prone and not def.punter and hn >= 0.66 and C.TRICK_SNAP * pts * q.sn >= 1.2 and now - (q.snAt or 0) > 1 then r.cut = { at = now, side = side, from = 0.72, snap = true } end
+		end
+		-- a barrel pays while you're in it and counts as a trick once you're out: out in time to save the chain
+		if tube and chain and def.prone and q.tube > 0.65 and chain < 0.9 then want, y = 0, -0.45 end
+
+		-- the pier: its posts throw you off while you stand, so the way never leads under it
+		r.pierNear = false
+		if o.pier then
+			local half = o.pier.width / 2
+			local l = (pos - WF.Origin(WF.SpotAt(pos))):Dot(L) - (o.pier.l or 0)
+			local out = l >= 0 and 1 or -1
+			local soon = l + vel:Dot(L) * 1.1
+			if math.abs(l) < half + 45 and soon * out < half + 14 then
+				r.pierNear, r.cut = true, nil
+				want = out * (math.abs(l) < half + 6 and most or math.max(math.min(most, 0.7), want * out))
+			end
 		end
 
 		local turn = math.clamp((want - a) * 5, -rate * 0.72, rate * 0.72)
@@ -1334,11 +1368,38 @@ do
 		if def.prone or def.saucer then y = 0 end
 		if x * x + y * y > 0.72 then local k = math.sqrt(0.72 / (x * x + y * y)) x, y = x * k, y * k end
 		if def.foil then y = math.clamp(y, -0.3, 0.3) end
-		r.want, r.tube, r.onWave = want, tube, onWave
+		-- hard leans: past 0.75 for a third of a second and back under 0.5 is a save, and from 0.92 a clutch save. You fall at 1,
+		-- and the script sets the lean itself, so 0.935 is as safe as standing up straight. Each is worth 0.6 of the last.
+		if o.combo and o.saves and onWave and pts > 0 and not (def.foil or def.punter or def.lance or def.kite or def.windsurf or def.finless or def.saucer or def.sup) then
+			local size = r.lean and r.lean.Magnitude or q.svAt or 0
+			if q.ease then
+				if size < 0.46 then q.ease = nil end
+			elseif size > 0.76 then
+				q.held = (q.held or 0) + math.min(dt, 1 / 15)
+				if q.held > 0.385 then q.held, q.ease, q.sv, q.saves = 0, true, (q.sv or 1) * 0.6, (q.saves or 0) + 1 end
+			else q.held = 0 end
+			if q.ease then
+				local m = math.sqrt(x * x + y * y)
+				if m > 0.4 then x, y = x * 0.4 / m, y * 0.4 / m end
+			elseif C.TRICK_SAVE * 1.5 * pts * (q.sv or 1) >= 1.3 then
+				if def.prone then
+					if math.abs(x) > 0.1 then q.way = x > 0 and 1 or -1 end
+					x = (q.held or 0) > 0 and (r.lean and r.lean.X < 0 and -1 or 1) * 0.935 or (q.way or 1) * 0.935
+				else
+					x = math.clamp(x, -0.9, 0.9)
+					local s = (q.held or 0) > 0 and r.lean and math.abs(r.lean.Y) > 0.1 and (r.lean.Y > 0 and 1 or -1) or tube and 1 or (q.saves or 0) % 2 == 0 and -1 or 1
+					y = s * math.sqrt(0.935 * 0.935 - x * x)
+				end
+			end
+			q.svAt = math.sqrt(x * x + y * y)
+		end
+		r.want, r.tube, r.onWave, r.chain = want, tube, onWave, chain
 		return V2(x, y)
 	end
 
 	-- airs: Air with A or D starts one, the same keys turn in the air. Called every frame on the wave and in the air.
+	-- `flying`: { spin } as the game has it. A landing is clean on whole turns, and backwards on half ones; in between you fall.
+	local WORTH = { [0] = 50, 85, 120, 85, 180, 85, 210 }
 	P.air = function(r, dt, smp, pos, vel, st, def, now, o, flying)
 		local k = r.keys
 		k.Air, k.A, k.D = nil, nil, nil
@@ -1346,32 +1407,58 @@ do
 			local f = r.fly
 			if not f then
 				local kind = now - (r.pumpAt or -9) < C.PUMP_AIR_WINDOW and st.PUMP_IMPULSE > 0 and not def.prone and "pump" or nil
-				local T = P.airTime(r.lastH or smp.H, vel.Magnitude, r.lastC or smp.c, st, kind)
-				f = { t = 0, spin = 0, dir = r.airDir or 1, T = T }
-				f.goal = math.floor((T * 0.9 * st.AIR_SPIN + 0.35) / (2 * math.pi)) * 2 * math.pi
+				local T, v = P.airTime(r.lastH or smp.H, vel.Magnitude, r.lastC or smp.c, st, kind)
+				f = { t = 0, spin = 0, dir = r.airDir or 1, T = T, v = v, goal = 0 }
 				r.fly = f
 			end
 			f.t += dt
-			local left = f.goal - f.spin
-			if left > st.AIR_SPIN * dt * 0.5 then
-				k[f.dir > 0 and "A" or "D"] = true
-				f.spin += st.AIR_SPIN * dt
-			elseif left < -0.12 then
-				k[f.dir > 0 and "D" or "A"] = true
-				f.spin -= st.AIR_SPIN * dt
+			local was = f.spin
+			if type(flying) == "table" and flying.spin then f.spin = flying.spin * f.dir end
+			-- until the water: from how high the board is and how fast it rises or falls
+			local vy = f.t < 0.12 and f.v - st.AIR_GRAVITY * f.t or vel.Y - st.AIR_GRAVITY * 0.035
+			local high = math.max(pos.Y - (C.WaterAt(pos) + smp.h + st.RIDE_HEIGHT_STAND), 0)
+			local left = (vy + math.sqrt(vy * vy + 2 * st.AIR_GRAVITY * high)) / st.AIR_GRAVITY
+			if f.t < 0.12 then left = math.min(left, f.T - f.t) end
+			f.left = left
+			local rate, usable = st.AIR_SPIN, math.max(left * 0.92 - 0.04, 0)
+			local best, bv
+			for n = 0, 6 do
+				if n % 2 == 0 or not def.prone then
+					local way = math.abs(n * math.pi - f.spin)
+					if way - 0.15 <= rate * usable then
+						local v = WORTH[n] - way * 0.5 + (n == f.goal and 6 or 0)
+						if not best or v > bv then best, bv = n, v end
+					end
+				end
 			end
+			if not best then                                               -- too late for all of them: the nearest one
+				local step = def.prone and 2 or 1
+				best = math.max(0, math.floor(f.spin / (step * math.pi) + 0.5) * step)
+			end
+			f.goal = best
+			local off = best * math.pi - f.spin
+			local key = off > rate * dt * 0.6 and f.dir or off < -rate * dt * 0.6 and -f.dir or 0
+			if key ~= 0 then k[key > 0 and "A" or "D"] = true end
+			if not (type(flying) == "table" and flying.spin) then f.spin = was + key * f.dir * rate * dt end
 			return true
 		end
 		if r.fly then r.fly, r.airAt = nil, now end
 		r.lastH, r.lastC = smp.H, smp.c
 		if not o.tricks or not o.airs or (st.AIR_POP or 0) <= 0 or def.skim or def.finless or def.lance or def.punter or def.foil then return false end
-		local tube = r.tube
-		if tube or r.cut or smp.h <= 0.35 or smp.c <= 0 or not smp.onFace or smp.stage == 2 or now - (r.airAt or 0) < math.max(o.every, 1.05) then return false end
-		if now - (r.waveAt or now) < 1.2 then return false end
-		if st.PUMP_IMPULSE > 0 and not (def.foil or def.prop) and now - (r.pumpAt or -9) > 0.3 then
-			if now - (r.pumpAt or -9) > C.PUMP_COOLDOWN + 0.1 then r.pumpAt = now r.press.Pump = true end
-			return false
+		if smp.h <= 0.35 or smp.c <= 0 or not smp.onFace or smp.stage == 2 or r.pierNear then return false end
+		local q, since = r.ride, now - (r.airAt or 0)
+		if q and now - q.at < 0.5 then return false end
+		if r.tube then
+			-- out of the barrel with a jump: when the chain would end otherwise
+			if def.prone or not o.combo or not r.chain or (q.tube or 0) < 0.65 or r.chain > P.airTime(smp.H, vel.Magnitude, smp.c, st) + 0.3 then return false end
 		end
+		-- a swing that's nearly through is finished first
+		if r.cut and not (r.chain and r.chain < 0.95) and not (r.cut.at < now - 1.2) then return false end
+		local pumps = st.PUMP_IMPULSE > 0 and not (def.foil or def.prop)
+		local wait = o.combo and 1.02 or math.max(o.every, 1.05)
+		if pumps and since > wait - 0.25 and now - (r.pumpAt or -9) > C.PUMP_AIR_WINDOW - 0.08 then r.pumpAt = now r.press.Pump = true end
+		if since < wait or pumps and now - r.pumpAt < 0.06 then return false end
+		r.cut = nil
 		r.airDir = r.side
 		k.Air = true
 		k[r.airDir > 0 and "A" or "D"] = true
@@ -1410,9 +1497,10 @@ do
 							if v > 0 and m.stage[i][seg] < 0.5 and m.H[i][seg] >= math.max(st.POPUP_MIN_WAVE or 0, 1.2) then
 								local l = midOf(seg)
 								local far = math.sqrt((s - ms) ^ 2 + (l - ml) ^ 2)
+								if o.pier and math.abs(l - (o.pier.l or 0)) < o.pier.width / 2 + 40 then v = 0 end
 								-- the clock is only asked for places that could still win
 								local top = v / (far / speed + m.time[i][seg] + 6)
-								if m.top[i][seg] >= o.minWave and (not best or top > score) or (not waitH or m.top[i][seg] > waitH) then
+								if v > 0 and m.top[i][seg] >= o.minWave and (not best or top > score) or (not waitH or m.top[i][seg] > waitH) then
 									when = when or P.arrive(w, s, now) or math.huge
 									if when < math.huge and when - now > far / speed + 1 then
 										local worth = v / (when - now + m.time[i][seg] + 6)
@@ -1436,7 +1524,7 @@ do
 	P.paddle = function(r, dt, smp, pos, vel, heading, st, def, now, o, diving)
 		local k, press = r.keys, r.press
 		k.W, k.A, k.S, k.D, k.Air = nil, nil, nil, nil, nil
-		r.fly, r.cut, r.tube = nil, nil, nil
+		r.fly, r.cut, r.tube, r.ride, r.chain = nil, nil, nil, nil, nil
 		local speed = o.paddleSpeed or 17
 		if now - r.planAt > 0.7 or now < r.planAt then
 			r.planAt = now
@@ -1449,7 +1537,7 @@ do
 		local a = P.angle(heading)
 		-- what's under or in front of the board
 		local tc, theirs, theirH = nil, nil, 0             -- seconds until the crest is here
-		local near = smp.incomingWave or (smp.onFace and smp.c > 0 and smp.wave)
+		local near = smp.onFace and smp.c > 0 and smp.wave or smp.incomingWave          -- (the one you're on before the one behind it)
 		if near then
 			local crest, c = WF.WaveCrest(near, now)
 			if crest and crest < ms then
@@ -1466,12 +1554,14 @@ do
 			if m and m.stage[i][seg] < 0.5 and m.top[i][seg] >= o.minWave and (not plan or m.v[i][seg] / (m.time[i][seg] + 8) > (plan.worth or 0) * 0.8) then mine = true end
 		end
 		local face, thrust = 0, false
-		if mine and tc < 2.2 then
+		r.taking = mine and tc < math.max(1.4 + math.abs(a) / st.PADDLE_TURN * 0.9, 2.2)
+		if r.taking then
 			local m = P.mapOf(r, theirs, now, st, o)
 			local i = math.clamp(math.floor((ms - OUT) / STEP + 1), 1, COLS)
 			local to = m and m.go[i][segOf(ml)] or segOf(ml)
 			face, thrust = to > segOf(ml) and 0.3 or to < segOf(ml) and -0.3 or 0, tc < 1.4 or def.prone or def.sup
 			local fits = (st.POPUP_MIN_WAVE or 0) <= math.max(smp.H, smp.incomingH or 0)
+			if o.pier and math.abs(ml - (o.pier.l or 0)) < o.pier.width / 2 + 16 then fits = false end
 			if fits and smp.h > 0.4 and smp.x > -4 and smp.c > 0 and now - (r.upAt or -9) > 0.35 then
 				r.upAt = now
 				press.Stand = true
@@ -1509,13 +1599,40 @@ end
 -- Joins the pilot and the game. The game's own code calls the three stand-ins below every frame; they only keep numbers.
 -- Pressing keys (stand up, dive, pump) happens outside, in a loop of Kanagawa's own.
 do
-	GS.farm, GS.airs, GS.cutbacks, GS.barrels, GS.airEvery, GS.minWave, GS.yieldKeys = false, true, true, true, 2, 4, true
+	GS.farm, GS.combos, GS.airs, GS.cutbacks, GS.barrels, GS.airEvery, GS.minWave, GS.yieldKeys = false, true, true, true, true, 2, 4, true
 	GS.balance, GS.autoDive, GS.cleanLand = false, false, false
 	E.surfText = "off"
 	local P = E.pilot
 	local WF, Boards, Config, Keybinds = E.mod("WaveField"), E.mod("Boards"), E.mod("Config"), E.mod("Keybinds")
 	local Recorder, Tutor, Pad = E.mod("ReplayRecorder"), E.mod("BalanceTutor"), E.mod("Pad")
 	E.canSurf = WF ~= nil and Boards ~= nil and Config ~= nil and Recorder ~= nil and Tutor ~= nil and Pad ~= nil
+	-- the game's own trick chain, read off the callouts it shows (same rule as the game: 2.5 s, some tricks don't count)
+	E.chain = { n = 0, at = -9, best = 0, tricks = 0, tags = {} }
+	local Callouts = E.mod("TrickCallouts")
+	if E.canSurf and Callouts and type(Callouts.show) == "function" and type(Callouts.finish) == "function" then
+		local ch, wrap = E.chain, newcclosure or function(f) return f end
+		local function count(o)
+			if type(o) ~= "table" or o.noCombo or not tonumber(o.points) or o.points < 1 or not E.riding() then return end
+			local now = os.clock()
+			if ch.n > 0 and now - ch.at <= (Config.COMBO_WINDOW or 2.5) then
+				if o.comboTag and ch.tags[o.comboTag] then return end
+				ch.n += 1
+			else ch.n = 1 table.clear(ch.tags) end
+			if o.comboTag then ch.tags[o.comboTag] = true end
+			ch.at, ch.tricks, ch.best = now, ch.tricks + 1, math.max(ch.best, ch.n)
+		end
+		local oShow, oFinish = Callouts.show, Callouts.finish
+		local nShow = wrap(function(id, o, ...)
+			if type(o) == "table" and not o.live and id ~= "combo" then pcall(count, o) end
+			return oShow(id, o, ...)
+		end)
+		local nFinish = wrap(function(id, o, ...) pcall(count, o) return oFinish(id, o, ...) end)
+		Callouts.show, Callouts.finish = nShow, nFinish
+		root:add(function()
+			if Callouts.show == nShow then Callouts.show = oShow end
+			if Callouts.finish == nFinish then Callouts.finish = oFinish end
+		end)
+	end
 	local held, heldAt = {}, 0                               -- KeyCode -> true: what the game is told is held
 	local CODES = { A = Enum.KeyCode.A, D = Enum.KeyCode.D, W = Enum.KeyCode.W, S = Enum.KeyCode.S, Air = Enum.KeyCode.LeftControl }
 	E.hold = function(keys)
@@ -1533,6 +1650,7 @@ do
 	local opts = {}
 	local function options()
 		opts.tricks = GS.airs or GS.cutbacks
+		opts.combo, opts.saves = GS.combos, GS.combos
 		opts.airs, opts.cutbacks, opts.barrels, opts.every, opts.minWave = GS.airs, GS.cutbacks, GS.barrels, GS.airEvery, GS.minWave
 		return opts
 	end
@@ -1574,7 +1692,9 @@ do
 		local id = WF.SpotAt(pos)
 		if id ~= spot then
 			spot, r = id, P.new()
-			live.lava = E.mod("Spots").Get(id).lavaSurf == true
+			local place = E.mod("Spots").Get(id)
+			live.lava = place.lavaSurf == true
+			opts.pier = type(place.pier) == "table" and tonumber(place.pier.width) and place.pier or nil
 		end
 		local board = E.attr("BoardType", "Funboard")
 		-- (a fresh table every time it's asked, and the pilot's wave maps go with the table)
@@ -1583,15 +1703,19 @@ do
 		local smp = WF.Sample(pos, t)
 		live.smp = smp
 		r.press = {}
+		r.lean = lean
+		local ch = E.chain
+		r.combo = r.combo or {}
+		r.combo.n, r.combo.at = ch.n, t - (os.clock() - ch.at)
 		target = nil
 		if auto() and not def.skim then
 			local o = options()
 			if mode == "Stand" then
 				target = P.ride(r, dt, smp, pos, live.vel, live.heading, st, def, t, o)
-				if air and air.spin and r.fly then r.fly.spin = air.spin * r.fly.dir end
 				for _, k in ipairs({ "W", "S" }) do r.keys[k] = nil end
-				P.air(r, dt, smp, pos, live.vel, st, def, t, o, air ~= nil)
-				E.surfText = air and "in the air" or r.tube and "in the barrel" or r.cut and "cutting back" or r.onWave and ("riding, %d studs high"):format(smp.H) or "between waves"
+				P.air(r, dt, smp, pos, live.vel, st, def, t, o, air)
+				local n = os.clock() - ch.at < 2.5 and ch.n or 0
+				E.surfText = (air and "in the air" or r.tube and "in the barrel" or r.onWave and ("riding, %d studs high"):format(smp.H) or "between waves") .. (n > 1 and (", combo x%d"):format(n) or "")
 			else
 				P.paddle(r, dt, smp, pos, live.vel, live.heading, st, def, t, o, r.diveAt ~= nil and t - r.diveAt < st.DIVE_TIME)
 				E.surfText = r.text or "paddling"
@@ -1608,7 +1732,7 @@ do
 	-- the lean for this frame, or nothing: then the game does it as always
 	local function drive(dt, lean, input)
 		if target and auto() then
-			local d, step = target - lean, 5 * dt
+			local d, step = target - lean, (GS.combos and live.mode == "Stand" and 9 or 5) * dt
 			return d.Magnitude > step and lean + d.Unit * step or target
 		end
 		if GS.balance or GS.farm then
@@ -1673,8 +1797,25 @@ do
 	end))
 
 	-- off the board: walk out until the game puts you on it again (in water about 3.5 deep)
+	-- After a fall the board floats off and the game wants you to swim to it. Given up at once, a new one is under you as
+	-- soon as the game allows it.
+	GS.getBoard = true
+	local gaveUp = -9
+	local function lostBoard()
+		for _, c in ipairs(Workspace:GetChildren()) do
+			if c.Name == "LostSurfboard" and c:GetAttribute("Owner") == LocalPlayer.UserId and not c:GetAttribute("Orbiting") then return c end
+		end
+	end
 	local from, since, stuck, inWater = nil, 0, 0, 0
 	local function walk()
+		if GS.getBoard and E.canSurf and not E.riding() and not E.onBoard() and os.clock() - gaveUp > 3 and lostBoard() then
+			local _, hum = E.me()
+			local s = hum and hum:GetState()
+			if s and s ~= Enum.HumanoidStateType.FallingDown and s ~= Enum.HumanoidStateType.Physics then
+				gaveUp = os.clock()
+				E.fire("SurfRemote", "AbandonBoard")
+			end
+		end
 		if not (GS.farm and E.canSurf) or E.busy() or E.onBoard() or E.riding() then from = nil return end
 		local ch, hum, hrp = E.me()
 		if not ch then E.surfText = "waiting to respawn" from = nil return end
@@ -1856,8 +1997,8 @@ do
 		GS.spotName = GF.SPOTS[1] or ""
 	end
 	-- points a minute in Kanagawa's simulator, for "best": the ones that do full turns in the air earn most
-	local WORTH = { TwinFin = 1476, Shortboard = 1258, Planer = 1159, PointFish = 1154, Bodyboard = 1131, Serrated = 1109, QuadFin = 1039, Paipo = 984, SingleFin = 967,
-		Kneeboard = 937, Funboard = 934, StepUp = 913, SurfMat = 908, Bonzer = 895, MidLength = 850, MiniSimmons = 844 }
+	local WORTH = { TwinFin = 2545, Serrated = 2507, Planer = 2503, Kneeboard = 2128, Funboard = 2126, Shortboard = 2117, QuadFin = 2078, MiniSimmons = 2061, PointFish = 2029,
+		Bonzer = 1935, StepUp = 1920, SingleFin = 1715, Bodyboard = 1667, MidLength = 1620, Paipo = 1517, SurfMat = 1329, Gun = 1083, Foamie = 1077, Longboard = 913, Noserider = 900 }
 	local function mine(id)
 		local d = Boards.Defs[id]
 		if not d or d.hidden or d.walkOnly or d.prize and not E.attr(d.prize) then return false end
@@ -2004,8 +2145,9 @@ end
 do
 	local Levels = E.mod("Levels")
 	local s
-	GF.resetSession = function() s = { at = os.clock(), xp = 0, rides = 0, airs = 0, falls = 0 } end
+	GF.resetSession = function() s = { at = os.clock(), xp = 0, rides = 0, airs = 0, falls = 0 } if E.chain then E.chain.best, E.chain.tricks = 0, 0 end end
 	GF.resetSession()
+	GF.comboLine = function() return E.chain.best > 0 and ("x%d, %d tricks"):format(E.chain.best, E.chain.tricks) or "none yet" end
 	local last = { xp = E.attr("XP", 0), airs = E.attr("SurfAirs", 0), falls = E.attr("SurfWipeouts", 0), stop = E.attr("SurfLastEnd", "") }
 	local function more(key, now) if type(now) == "number" then if now > last[key] then s[key] += now - last[key] end last[key] = now end end
 	E.job(1, function()
@@ -2577,23 +2719,26 @@ local function buildSurf(cols)
 	Flag(a, 5, false, "Let Me Steer", "Pauses while you hold W, A, S or D. It still keeps your balance", "yieldKeys")
 
 	local t = Card(cols[1], "Tricks", 2)
-	Flag(t, 1, true, "Airs", "Jumps with full turns, and only as many as it can land", "airs")
-	Num(t, 2, false, { "Time Between Airs (s)", 1.1, 10, GS.airEvery, "", 1 }, "airEvery")
+	Flag(t, 0, true, "Best Combos", "Lands the next trick before the chain runs out. From the sixth on everything pays double", "combos")
+	Flag(t, 1, false, "Airs", "Jumps with half and full turns, and only what it can land", "airs")
+	Num(t, 2, false, { "Time Between Airs Without Combos (s)", 1.1, 10, GS.airEvery, "", 1 }, "airEvery")
 	Flag(t, 3, false, "Barrels", "Stays inside the barrel when there is one", "barrels")
 	Flag(t, 4, false, "Cutbacks", "Swings back towards the breaking part when there's room", "cutbacks")
 
 	local h = Card(cols[2], "Help While You Steer", 1)
 	Flag(h, 1, true, "Never Lose Balance", "You lean, it stops you from falling over", "balance")
 	Flag(h, 2, false, "Clean Landings", "Finishes your turn in the air when you let go of A and D", "cleanLand")
+	Flag(h, 4, false, "Get My Board Back", "Hands you a new board right after a fall, so you don't have to swim for it", "getBoard")
 	Flag(h, 3, false, "Auto Dive", "Ducks under waves on the way out", "autoDive")
 
 	local s = Card(cols[2], "This Session", 2)
 	StatusRow(s, 1, true, "XP", 1, GF.xpLine)
 	StatusRow(s, 2, false, "Rides", 1, GF.rideLine)
+	StatusRow(s, 7, false, "Best Combo", 0.5, GF.comboLine)
 	StatusRow(s, 3, false, "Level", 1, GF.lifeLine)
 	StatusRow(s, 4, false, "Next Board", 2, GF.nextBoardLine)
 	StatusRow(s, 5, false, "Running For", 1, GF.lastedLine)
-	ButtonRow(s, 6, { { "Start Over", "rotate-ccw", false, GF.resetSession } })
+	ButtonRow(s, 8, { { "Start Over", "rotate-ccw", false, GF.resetSession } })
 end
 
 -- Slopes: snow and sand
