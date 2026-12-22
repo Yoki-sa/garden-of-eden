@@ -13,6 +13,7 @@ P = {
     "babel": (1.8991, "Ore Tycoon", "Money", "Progress", 'doing ~= "off" and doing ~= "starting in a moment"'),
     "wrath": (1.8898, "Dungeon Quest", "Gold", "Level", 'doing ~= "off" and doing ~= "in the lobby"'),
     "kanagawa": (1.8913, "Surfing", "XP", "Level", 'doing ~= "off"'),
+    "rebel": (1.8853, "Balanced Craftwars Overhaul", "Cash", "Rank", 'doing ~= "off"'),
 }
 # names of settings are written Like This everywhere
 CASE = { "adam": ["Auto farm", "Auto orbs", "Auto gems", "Auto rebirth", "Collect calls per second", "Remote calls / sec", "Auto win races", "Auto join races", "Hoops & chests", "Hoops follow you",

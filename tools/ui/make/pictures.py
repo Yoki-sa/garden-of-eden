@@ -2,7 +2,7 @@
 from PIL import Image, ImageFilter, ImageOps
 import numpy as np, os
 R='../garden-of-eden/'   # the repo; the source pictures lie in paintings/ beside this script (see CREDITS.md)
-CROP={'adam':(0,0,1,1),'nightwatch':(.015,.33,.985,.92),'babel':(0,.0,1,.72),'wrath':(0,.04,1,.86),'kanagawa':(.022,.10,.978,.852)}
+CROP={'adam':(0,0,1,1),'nightwatch':(.015,.33,.985,.92),'babel':(0,.0,1,.72),'wrath':(0,.04,1,.86),'kanagawa':(.022,.10,.978,.852),'rebel':(.01,.03,.99,.75)}
 LEVEL={}   # per painting: gain to bring dark or pale ones to the fresco's middle
 def ramp(n,stops):
     x=(np.arange(n)+.5)/n; return np.interp(x,[s[0] for s in stops],[s[1] for s in stops])

@@ -40,6 +40,12 @@ local PROJECTS = {
 		gameIds = { 10771388912 },
 		placeIds = { 92990017669568 },
 	},
+	rebel = {
+		path = "rebel/main.lua",
+		game = "Balanced Craftwars Overhaul",
+		gameIds = { 3339078226 },
+		placeIds = { 8811271345, 87037279088519, 80177150101482, 96516249626799, 112802237735950, 139541796585573 },   -- island, caverns, dungeons, hardmode dungeons, event, gathering
+	},
 }
 
 local function forThisGame()

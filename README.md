@@ -19,12 +19,13 @@ The loader checks which game you're in (`game.GameId`, falling back to `game.Pla
 | [`babel`](babel/) | Ore tycoon (GameId 7959906233) | Base builder that designs and places the best base from your items, one-switch autopilot, smart-timed auto reincarnate with staged blueprint rebuilds, auto ascend, upgrade tree auto-buyer, item and box shop, crafting, salvage, daily gift, milestones, crates, codes, event tools, teleports, speed / jump / noclip / fly, light, zoom |
 | [`wrath`](wrath/) | Dungeon Quest (GameId 9931749389) | Auto farm that finds its way through any dungeon, plays mages and warriors differently, knows every skill, plans its way a few seconds ahead round every attack and shows them, uses safe spots and shields at bosses, works together in a party and heals up before each boss, opens and replays the best dungeon for your level, better gear by itself, skill points, selling, upgrading, rewards, picture reports to Discord, Full Auto as you level, settings per account |
 | [`kanagawa`](kanagawa/) | Surfing (GameId 10771388912) | Surfs by itself: works out which spot and board of yours pay most from the game's numbers, the weather and your own rides, goes there, enters contests, paddles out, picks waves, chains tricks for the double-pay combo, ends a ride once the wave is gone, travels back outside at Cortes Bank and Teahupo'o, gets the board back after a fall; or only helps with balance, landings and diving while you steer; snow and sand slopes, travel, best board, daily reward, season pass, spins and free waves by itself, settings per account |
+| [`rebel`](rebel/) | Balanced Craftwars Overhaul (GameId 3339078226) | One switch plays the game: works out the best loadout that can still be got, then goes there in small steps (what to mine, which boss to wait for, what to craft, which dungeon next) and always wears the best of what you own; fights with any weapon, mines, crafts, puts up portals, runs dungeons, redeems codes; boss and biome alerts, marks, item lookup |
 
 ## Layout
 
 ```
 loader.lua            entry point: picks the project for the current game
-adam/  nightwatch/  babel/  wrath/  kanagawa/
+adam/  nightwatch/  babel/  wrath/  kanagawa/  rebel/
   main.lua            the project's script
   assets/             its painting: painting.jpg for the home screen, painting-dim.jpg behind the pages
 tools/
