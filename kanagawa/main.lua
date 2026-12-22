@@ -1347,6 +1347,15 @@ do
 			y = -0.3
 			if smp.incoming and smp.incoming < 40 then y = 0.3 end
 		end
+		-- the wave is gone and no other one is close: brake until the game has you paddling again. Where there's no beach the
+		-- board would coast on for ever, and everywhere it's the shorter way back out.
+		r.offAt = not onWave and (r.offAt or now) or nil
+		local brake = r.offAt and now - r.offAt > (o.BR or 0.6) and not (smp.incoming and smp.incoming < 40) and not def.foil
+		if onWave and (o.Q or 0) > 0 and not tube and not P.left(r, now) and (r.worth or 99) * 2 < o.Q and now - (r.upAt or 0) > 3 then brake = true end
+		if brake then
+			r.want, r.tube, r.onWave, r.chain, r.cut, r.carve = 0, false, false, nil, nil, nil
+			return V2(0, 0.85)
+		end
 
 		-- swings: the game pays one for coming off a hard lean to one side and crossing over to the other (CUTBACK), or for
 		-- whipping the board back high on the wave (SNAP). Each one is worth half of the last, but they keep the chain going
@@ -1368,13 +1377,31 @@ do
 				if sw.snap then q.sn, q.snAt = q.sn * 0.5, now else q.cb, q.cbAt = q.cb * 0.5, now end
 			end
 			if done or not onWave or foam or tube or now - sw.at > 1.9 then r.cut = nil r.cutAt = now end
-		elseif o.tricks and o.cutbacks and onWave and not tube and not foam and vel.Magnitude >= C.CUTBACK_SPEED and now - q.at > 0.35 and now - (r.cutAt or 0) > (o.combo and 0.15 or 2.2)
+		elseif o.tricks and o.cutbacks and onWave and not tube and not foam and vel.Magnitude >= C.CUTBACK_SPEED and now - q.at > 0.35 and (not (o.C and o.airs and (st.AIR_POP or 0) > 0) or (r.airAt or 0) + 1.02 - now > o.C) and now - (r.cutAt or 0) > (o.combo and 0.15 or 2.2)
 			and (math.abs(want) < 0.6 or o.combo and (not r.gap or r.gap >= 12)) then
 			if now - (q.cbAt or now) > 3 then q.cb = math.min(1, q.cb + 0.1 * (now - math.max(q.cbAt + 3, q.cbUp or 0))) q.cbUp = now end
 			if now - (q.snAt or now) > 3 then q.sn = math.min(1, q.sn + 0.1 * (now - math.max(q.snAt + 3, q.snUp or 0))) q.snUp = now end
 			local side = math.abs(a) > 0.2 and (a > 0 and 1 or -1) or r.side
 			if C.TRICK_CUTBACK * pts * q.cb >= 1.2 and now - (q.cbAt or 0) > 0.9 then r.cut = { at = now, side = side, from = 0.76 }
 			elseif not def.prone and not def.punter and hn >= 0.66 and C.TRICK_SNAP * pts * q.sn >= 1.2 and now - (q.snAt or 0) > 1 then r.cut = { at = now, side = side, from = 0.72, snap = true } end
+		end
+		-- the big carve some boards have: leaned hard at the steepest angle for a moment, the board swings up over the wave and back.
+		-- Paid at the top, 0.6 of the last one each time, and a jump can leave straight out of it.
+		local cv = r.carve
+		if cv then
+			local steep = math.abs(a) > math.rad(st.MAX_CARVE_ANGLE + 19)
+			if steep and not cv.up then cv.up = now end
+			if cv.up and now - cv.up > st.CARVE_UP + 0.03 or cv.up and not steep then q.cv, q.cvAt, r.carve = (q.cv or 1) * st.CARVE_PTS_DECAY, now, nil
+			elseif not cv.up and (now - cv.at > (o.CT or 1.1) or not onWave or foam or tube or vel.Magnitude < st.CARVE_SPEED * 0.9) or cv.up and not onWave then r.carve, q.cvNo = nil, now end
+		elseif o.tricks and o.cutbacks and st.CARVE_UP and st.CARVE_PTS and not def.prone and not def.punter and onWave and smp.onFace and not foam and not tube and not r.cut and not r.pierNear and vel.Magnitude > st.CARVE_SPEED + 2
+			and smp.x > (o.CX or 12) and now - q.at > (o.CS or 0.3) and now - (q.cvAt or -9) > 0.95 and now - (q.cvNo or -9) > 0.6 and now - (r.airAt or -9) > (o.CA or 0.15) and now - (r.airAt or now) < (o.CB or 0.5) and smp.H >= (o.CH or 0)
+			and not o.nocv and st.CARVE_PTS * pts * (q.cv or 1) >= math.max(1.2, pts * (o.CM or 0.4)) then
+			r.carve = { at = now, side = math.abs(a) > 0.5 and (a > 0 and 1 or -1) or r.side }
+			cv = r.carve
+		end
+		if r.carve then
+			r.want, r.tube, r.onWave, r.chain = cv.side * most, tube, onWave, chain
+			return V2(cv.side * 0.86, 0)
 		end
 		-- a barrel pays while you're in it and counts as a trick once you're out: out in time to save the chain
 		if tube and chain and def.prone and q.tube > 0.65 and chain < 0.9 then want, y = 0, -0.45 end
@@ -1458,10 +1485,11 @@ do
 			f.left = left
 			local rate, usable = st.AIR_SPIN, math.max(left * 0.92 - 0.04, 0)
 			local best, bv
-			for n = 0, P.wild(r, now) and 0 or 6 do
+			local sure = P.wild(r, now) and (o.G or 0.85) or 1
+			for n = 0, sure == 0 and 0 or 6 do
 				if n % 2 == 0 or not def.prone then
 					local way = math.abs(n * math.pi - f.spin)
-					if way - 0.15 <= rate * usable then
+					if n == 0 and f.spin < 0.15 or way - 0.15 * sure <= rate * usable * sure then
 						local v = WORTH[n] - way * 0.5 + (n == f.goal and 6 or 0)
 						if not best or v > bv then best, bv = n, v end
 					end
@@ -1483,7 +1511,7 @@ do
 		if not o.tricks or not o.airs or (st.AIR_POP or 0) <= 0 or def.skim or def.finless or def.lance or def.punter or def.foil then return false end
 		if smp.h <= 0.35 or smp.c <= 0 or not smp.onFace or smp.stage == 2 or r.pierNear then return false end
 		local q, since = r.ride, now - (r.airAt or 0)
-		if q and now - q.at < 0.5 then return false end
+		if q and now - q.at < (o.F or 0.5) then return false end
 		if r.tube then
 			-- out of the barrel with a jump: when the chain would end otherwise
 			if def.prone or not o.combo or not r.chain or (q.tube or 0) < 0.65 or r.chain > P.airTime(smp.H, vel.Magnitude, smp.c, st) + 0.3 then return false end
@@ -1493,8 +1521,9 @@ do
 		local pumps = st.PUMP_IMPULSE > 0 and not (def.foil or def.prop)
 		local wait = o.combo and 1.02 or math.max(o.every, 1.05)
 		if pumps and since > wait - 0.25 and now - (r.pumpAt or -9) > C.PUMP_AIR_WINDOW - 0.08 then r.pumpAt = now r.press.Pump = true end
+		if r.carve and not (r.chain and r.chain < 0.5) then return false end
 		if since < wait or pumps and now - r.pumpAt < 0.06 then return false end
-		r.cut = nil
+		r.cut, r.carve = nil, nil
 		r.airDir = r.side
 		k.Air = true
 		k[r.airDir > 0 and "A" or "D"] = true
@@ -1514,11 +1543,17 @@ do
 		WF.WaveCrest(w, now)
 		return hi
 	end
+	-- what a ride is worth: the points for riding, and the jumps that fit into it (each one pays 0.7 of the last)
+	P.value = function(v, H, time, o)
+		if v <= 0 then return v end
+		local q = math.clamp((H / 8) ^ 0.75 * 1.2, 0.3, 2)
+		return v * 2 * (o.B or 1) + (o.A or 0) * q * (1 - 0.7 ^ (math.max(time - 0.6, 0) / 2.1)) / 0.3
+	end
 	P.pick = function(r, pos, now, speed, st, o)
 		local id = WF.SpotAt(pos)
 		local rel = pos - WF.Origin(id)
 		local ms, ml = rel:Dot(F), rel:Dot(L)
-		local best, score, wait, waitH
+		local best, score, wait, waitH, out, outTop
 		r.biggest = nil
 		for _, w in ipairs(WF.WavesAt(id, now)) do
 			local crest = WF.WaveCrest(w, now)
@@ -1535,11 +1570,15 @@ do
 								local far = math.sqrt((s - ms) ^ 2 + (l - ml) ^ 2)
 								if o.pier and math.abs(l - (o.pier.l or 0)) < o.pier.width / 2 + 40 then v = 0 end
 								-- the clock is only asked for places that could still win
-								local top = v / (far / speed + m.time[i][seg] + 6)
+								v = P.value(v, m.top[i][seg], m.time[i][seg], o)
+								local top = v / (far / speed + m.time[i][seg] + (o.K or 10))
+								-- too far for this one: still the place to be for the next
+								local there = v / (m.time[i][seg] + (o.K or 10) + (60 - s) / speed)
+								if v > 0 and m.top[i][seg] >= o.minWave and (not outTop or there > outTop) then out, outTop = { s = s, l = l, t = now, H = m.top[i][seg] }, there end
 								if v > 0 and m.top[i][seg] >= o.minWave and (not best or top > score) or (not waitH or m.top[i][seg] > waitH) then
 									when = when or P.arrive(w, s, now) or math.huge
 									if when < math.huge and when - now > far / speed + 1 then
-										local worth = v / (when - now + m.time[i][seg] + 6)
+										local worth = v / (when - now + m.time[i][seg] + (o.K or 10))
 										if r.plan and r.plan.w == w and math.abs(r.plan.s - s) < 30 and math.abs(r.plan.l - l) < 50 then worth *= 1.2 end
 										local b = { w = w, s = s, l = l, t = when, H = m.top[i][seg], worth = worth }
 										if b.H >= o.minWave and (not best or worth > score) then best, score = b, worth end
@@ -1553,6 +1592,7 @@ do
 			end
 		end
 		r.plan, r.wait = best, wait
+		r.out = best and { s = best.s, l = best.l, t = now, H = best.H } or out or r.out
 		return best
 	end
 
@@ -1560,7 +1600,7 @@ do
 	P.paddle = function(r, dt, smp, pos, vel, heading, st, def, now, o, diving)
 		local k, press = r.keys, r.press
 		k.W, k.A, k.S, k.D, k.Air = nil, nil, nil, nil, nil
-		r.fly, r.cut, r.tube, r.ride, r.chain = nil, nil, nil, nil, nil
+		r.fly, r.cut, r.tube, r.ride, r.chain, r.carve, r.offAt = nil, nil, nil, nil, nil, nil, nil
 		local speed = o.paddleSpeed or 17
 		if now - r.planAt > 0.7 or now < r.planAt then
 			r.planAt = now
@@ -1569,7 +1609,7 @@ do
 		local id = WF.SpotAt(pos)
 		local rel = pos - WF.Origin(id)
 		local ms, ml = rel:Dot(F), rel:Dot(L)
-		local plan = r.plan or r.wait
+		local plan = r.plan or r.wait or r.out or { s = -140, l = math.clamp(ml, -400, 400), t = now, H = 0 }
 		local a = P.angle(heading)
 		-- what's under or in front of the board
 		local tc, theirs, theirH = nil, nil, 0             -- seconds until the crest is here
@@ -1587,7 +1627,7 @@ do
 			local m = P.mapOf(r, theirs, now, st, o)
 			local i = math.clamp(math.floor((ms - OUT) / STEP + 1), 1, COLS)
 			local seg = segOf(ml)
-			if m and m.stage[i][seg] < 0.5 and m.top[i][seg] >= o.minWave and (not plan or m.v[i][seg] / (m.time[i][seg] + 8) > (plan.worth or 0) * 0.8) then mine = true end
+			if m and m.stage[i][seg] < 0.5 and m.top[i][seg] >= o.minWave and (not plan or P.value(m.v[i][seg], m.top[i][seg], m.time[i][seg], o) / (m.time[i][seg] + (o.K or 10) + 2) > (plan.worth or 0) * (o.J or 0.8)) then mine = true end
 		end
 		local face, thrust = 0, false
 		r.taking = mine and tc < math.max(1.4 + math.abs(a) / st.PADDLE_TURN * 0.9, 2.2)
@@ -1848,7 +1888,7 @@ do
 			if c.Name == "LostSurfboard" and c:GetAttribute("Owner") == LocalPlayer.UserId and not c:GetAttribute("Orbiting") then return c end
 		end
 	end
-	local from, since, stuck, inWater = nil, 0, 0, 0
+	local from, since, stuck, inWater, tripAt = nil, 0, 0, 0, -99
 	local function walk()
 		if GS.getBoard and E.canSurf and not E.riding() and not E.onBoard() and os.clock() - gaveUp > 3 and lostBoard() then
 			local _, hum = E.me()
@@ -1856,6 +1896,15 @@ do
 			if s and s ~= Enum.HumanoidStateType.FallingDown and s ~= Enum.HumanoidStateType.Physics then
 				gaveUp = os.clock()
 				E.fire("SurfRemote", "AbandonBoard")
+			end
+		end
+		-- washed far away from the waves (some spots have no beach): the trip back to the same spot is quicker than paddling
+		if auto() and E.riding() and live.mode == "Paddle" and live.pos and not E.busy() and os.clock() - tripAt > 20 then
+			local id = WF.SpotAt(live.pos)
+			if (live.pos - WF.Origin(id)):Dot(Config.FORWARD) > 500 and E.spot() == id then
+				tripAt = os.clock()
+				E.goTo(id)
+				return
 			end
 		end
 		if not (GS.farm and E.canSurf) or E.busy() or E.onBoard() or E.riding() then from = nil return end
@@ -2038,10 +2087,10 @@ do
 		end
 		GS.spotName = GF.SPOTS[1] or ""
 	end
-	-- points a minute in Kanagawa's simulator, for "best": the ones that do full turns in the air earn most
-	-- (the kneeboard tied with the funboard there, but earned less in the real game)
-	local WORTH = { TwinFin = 2545, Serrated = 2507, Planer = 2503, Funboard = 2126, Shortboard = 2117, Kneeboard = 2050, QuadFin = 2078, MiniSimmons = 2061, PointFish = 2029,
-		Bonzer = 1935, StepUp = 1920, SingleFin = 1715, Bodyboard = 1667, MidLength = 1620, Paipo = 1517, SurfMat = 1329, Gun = 1083, Foamie = 1077, Longboard = 913, Noserider = 900 }
+	-- points a minute in Kanagawa's simulator, over every spot with its real sea floor: which board, and which spot
+	local WORTH = { TwinFin = 1910, Planer = 1909, Serrated = 1798, Shortboard = 1621, PointFish = 1608, Funboard = 1536, QuadFin = 1515, Kneeboard = 1512, MiniSimmons = 1492,
+		Bonzer = 1405, StepUp = 1396, SingleFin = 1230, Bodyboard = 1200, MidLength = 1160, Paipo = 1090, SurfMat = 950, Gun = 780, Foamie = 770, Longboard = 650, Noserider = 640 }
+	local PAYS = { [13] = 3970, [27] = 3800, [18] = 3740, [37] = 3510, [11] = 3300, [21] = 3060, [31] = 2940, [29] = 2870, [20] = 2650, [34] = 2420, [1] = 2380, [23] = 2320 }
 	local function mine(id)
 		local d = Boards.Defs[id]
 		if not d or d.hidden or d.walkOnly then return false end
@@ -2098,6 +2147,27 @@ do
 		end
 		return false
 	end
+	-- the spot that pays most, with the best board: by button, or once each time Auto Surf goes on
+	GS.bestSpot = true
+	GF.toBest = function()
+		if not Spots then return false end
+		local best
+		for id, pay in pairs(PAYS) do
+			local ok, place = pcall(Spots.Get, id)
+			if ok and place and place.id == id and not place.hidden and (not best or pay > PAYS[best]) then best = id end
+		end
+		if not best then return false end
+		GF.equipBest()
+		if E.spot() == best then return end
+		return E.goTo(best)
+	end
+	local went, since = false, 0
+	E.job(1, function()
+		if not GS.farm then went, since = false, os.clock() return end
+		if went or not GS.bestSpot or E.busy() or os.clock() - since < 3 then return end
+		went = true
+		GF.toBest()
+	end)
 	GF.respawn = function() E.fire("SurfRemote", "Respawn") end
 	GF.spotLine = function() local _, s = E.spot() return s and s.name or "-" end
 	GF.nextBoardLine = function()
@@ -2765,6 +2835,7 @@ local function buildSurf(cols)
 	TOGGLES.farm = Flag(a, 1, true, "Surf by Itself", "Walks to the water, picks the best wave, rides it and paddles back out", "farm")
 	StatusRow(a, 2, false, "Doing", 0.3, GF.surfLine)
 	StatusRow(a, 3, false, "Next Waves", 1, GF.waveLine)
+	Flag(a, 6, false, "Go Where It Pays Most", "Travels to the best spot with your best board each time Auto Surf goes on", "bestSpot")
 	Num(a, 4, false, { "Smallest Wave (studs high)", 0, 20, GS.minWave, "", 0 }, "minWave")
 	Flag(a, 5, false, "Let Me Steer", "Pauses while you hold W, A, S or D. It still keeps your balance", "yieldKeys")
 
@@ -2811,6 +2882,7 @@ local function buildTravel(cols)
 	StatusRow(s, 1, true, "You're At", 1, GF.spotLine)
 	Pick(s, 2, false, "Go To", GF.SPOTS, "spotName", 220)
 	ButtonRow(s, 3, { { "Travel", "play", true, GF.travel }, { "Respawn", "rotate-ccw", false, GF.respawn } })
+	ButtonRow(s, 4, { { "Go Where It Pays Most", "gauge", false, GF.toBest } })
 
 	local b = Card(cols[2], "Boards", 1)
 	StatusRow(b, 1, true, "Riding", 1, GF.boardLine)
