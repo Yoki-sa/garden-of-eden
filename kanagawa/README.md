@@ -9,7 +9,7 @@ Right Shift hides and shows the window, F4 turns Auto Surf on and off (both can 
 ## What's in it
 
 - **Surf**: walks to the water, paddles out and ducks under waves on the way, picks the best wave it can still catch, stands up, rides along the open side, stays inside barrels, chains tricks, gets off before the shore and paddles out again. Hold W, A, S or D to steer yourself for a moment.
-- **Best Combos**: from the sixth trick in a chain every trick pays double, and a chain ends after 2.5 seconds without one. It keeps the chain going with airs, cutbacks, snaps and clutch saves (leaning almost too far and coming back). Each air ends in the best landing its height allows. It stays away from piers.
+- **Best Combos**: from the sixth trick in a chain every trick pays double, and a chain ends after 2.5 seconds without one. It keeps the chain going with airs, cutbacks, snaps and clutch saves (leaning almost too far and coming back). Each air ends in the best landing its height allows. It works out where the water will be when you come down, and while a giant wave is around it jumps without turns, because a jump without a turn can't land wrong. It stays away from piers.
 - **Get My Board Back**: after a fall it asks for a new board as soon as you're in the water, so you don't have to swim to the old one.
 - **Help while you steer**: never lose balance, finish turns in the air, dive under waves.
 - **Slopes**: rides down snow and sand round rocks and trees, and goes back to the top. On the lava at Kilauea you ride waves; there it only keeps your balance.

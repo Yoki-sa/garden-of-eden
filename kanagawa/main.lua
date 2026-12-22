@@ -1286,6 +1286,35 @@ do
 		return 2 * v / st.AIR_GRAVITY, v
 	end
 
+	-- a giant wave about: the server puts those in at any moment, and water that wasn't there a frame ago can end a turn half way.
+	-- A jump without a turn lands on anything.
+	P.wild = function(r, now)
+		if not r.wildAt or now - r.wildAt > 0.25 or now < r.wildAt then
+			r.wildAt, r.wild = now, false
+			for _, w in ipairs(WF.GetActiveWaves(now)) do if w.giant then r.wild = true break end end
+		end
+		return r.wild
+	end
+
+	-- seconds until a board in the air is back on the water, flown ahead the way the game does it
+	P.flight = function(pos, vel, vy, now, st, c, v0)
+		local step, fwd = 1 / 24, vel:Dot(F)
+		local along, y, s = vel:Dot(L), pos.Y, 0
+		local flat = Vector3.new(pos.X, 0, pos.Z)
+		for i = 1, 60 do
+			local t = i * step
+			vy -= st.AIR_GRAVITY * step
+			fwd += (c * (1.04 - math.clamp(vy / math.max(v0, 1), -1, 1) * 0.3) - fwd) * math.min(1, step * 8)
+			s += fwd * step
+			y += vy * step
+			local p = flat + F * s + L * (along * t)
+			local q = WF.Sample(p, now + t)
+			if q.c > 0 then c = q.c end
+			if vy < 0 and y <= C.WaterAt(p) + q.h + st.RIDE_HEIGHT_STAND then return t - step end
+		end
+		return nil
+	end
+
 	-- seconds left to land the next trick of the chain (nil: none running). r.combo: { n, at }, told by the game
 	P.left = function(r, now)
 		local c = r.combo
@@ -1419,10 +1448,17 @@ do
 			local high = math.max(pos.Y - (C.WaterAt(pos) + smp.h + st.RIDE_HEIGHT_STAND), 0)
 			local left = (vy + math.sqrt(vy * vy + 2 * st.AIR_GRAVITY * high)) / st.AIR_GRAVITY
 			if f.t < 0.12 then left = math.min(left, f.T - f.t) end
+			-- and what the water does meanwhile: on big waves it can come up under you all at once. One of three tracks each frame
+			-- (straight on, a bit to the left, a bit to the right), and the soonest landing of them counts.
+			f.n = (f.n or 0) % 3 + 1
+			f.land = f.land or {}
+			local side = f.n == 1 and 0 or f.n == 2 and 3 or -3
+			f.land[f.n] = now + (P.flight(pos + L * side, vel, vy, now, st, smp.c > 0 and smp.c or r.lastC or 20, f.v) or left)
+			for _, at in pairs(f.land) do left = math.min(left, math.max(at - now, 0)) end
 			f.left = left
 			local rate, usable = st.AIR_SPIN, math.max(left * 0.92 - 0.04, 0)
 			local best, bv
-			for n = 0, 6 do
+			for n = 0, P.wild(r, now) and 0 or 6 do
 				if n % 2 == 0 or not def.prone then
 					local way = math.abs(n * math.pi - f.spin)
 					if way - 0.15 <= rate * usable then
