@@ -2039,7 +2039,8 @@ do
 		GS.spotName = GF.SPOTS[1] or ""
 	end
 	-- points a minute in Kanagawa's simulator, for "best": the ones that do full turns in the air earn most
-	local WORTH = { TwinFin = 2545, Serrated = 2507, Planer = 2503, Kneeboard = 2128, Funboard = 2126, Shortboard = 2117, QuadFin = 2078, MiniSimmons = 2061, PointFish = 2029,
+	-- (the kneeboard tied with the funboard there, but earned less in the real game)
+	local WORTH = { TwinFin = 2545, Serrated = 2507, Planer = 2503, Funboard = 2126, Shortboard = 2117, Kneeboard = 2050, QuadFin = 2078, MiniSimmons = 2061, PointFish = 2029,
 		Bonzer = 1935, StepUp = 1920, SingleFin = 1715, Bodyboard = 1667, MidLength = 1620, Paipo = 1517, SurfMat = 1329, Gun = 1083, Foamie = 1077, Longboard = 913, Noserider = 900 }
 	local function mine(id)
 		local d = Boards.Defs[id]

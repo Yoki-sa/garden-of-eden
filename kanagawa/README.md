@@ -23,4 +23,4 @@ Right Shift hides and shows the window, F4 turns Auto Surf on and off (both can 
 - **Waves** are worked out by the game's own `WaveField`, which every client can ask about any moment ahead. The pilot tries a handful of ways to ride the next seconds and takes the one worth most.
 - `Boards.Stats` makes a new table each time it's asked. The pilot keeps its wave maps by that table, so it's asked once per board (and again every minute, for upgrades).
 - **Rewards** are asked for once; if nothing changes, again only after ten minutes.
-- **Boards**: only the ones you own are listed, by the same rule as the game's board menu. "Use the Best" goes by points per minute in the simulator (Twin Fin, Serrated, Planer, Kneeboard, Funboard, Shortboard and so on). The skimboard and boards you walk with need you.
+- **Boards**: only the ones you own are listed, by the same rule as the game's board menu. "Use the Best" goes by points per minute in the simulator (Twin Fin, Serrated, Planer, Funboard, Shortboard and so on). The skimboard and boards you walk with need you.
