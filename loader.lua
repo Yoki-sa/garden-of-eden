@@ -34,6 +34,12 @@ local PROJECTS = {
 		gameIds = { 9931749389 },
 		placeIds = { 77649408247578, 85776757589518, 115445507767090 },   -- lobby, dungeon, dungeon (level 100+)
 	},
+	kanagawa = {
+		path = "kanagawa/main.lua",
+		game = "surfing",
+		gameIds = { 10771388912 },
+		placeIds = { 92990017669568 },
+	},
 }
 
 local function forThisGame()

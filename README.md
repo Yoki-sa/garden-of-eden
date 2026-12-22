@@ -18,12 +18,13 @@ The loader checks which game you're in (`game.GameId`, falling back to `game.Pla
 | [`nightwatch`](nightwatch/) | Deadline (GameId 4283416256) | ESP Suite port: box and skeleton ESP of living players (teams from the game's own player list), time & fog override, sound rings, fullbright, no spread / recoil, hitmarker |
 | [`babel`](babel/) | Ore tycoon (GameId 7959906233) | Base builder that designs and places the best base from your items, one-switch autopilot, smart-timed auto reincarnate with staged blueprint rebuilds, auto ascend, upgrade tree auto-buyer, item and box shop, crafting, salvage, daily gift, milestones, crates, codes, event tools, teleports, speed / jump / noclip / fly, light, zoom |
 | [`wrath`](wrath/) | Dungeon Quest (GameId 9931749389) | Auto farm that finds its way through any dungeon, plays mages and warriors differently, knows every skill, plans its way a few seconds ahead round every attack and shows them, uses safe spots and shields at bosses, works together in a party and heals up before each boss, opens and replays the best dungeon for your level, better gear by itself, skill points, selling, upgrading, rewards, picture reports to Discord, Full Auto as you level, settings per account |
+| [`kanagawa`](kanagawa/) | Surfing (GameId 10771388912) | Surfs by itself: paddles out, picks waves, barrels, airs with full turns, cutbacks; or only helps with balance, landings and diving while you steer; snow and sand slopes, travel, best board, daily reward, season pass, spins and free waves by itself, settings per account |
 
 ## Layout
 
 ```
 loader.lua            entry point: picks the project for the current game
-adam/  nightwatch/  babel/  wrath/
+adam/  nightwatch/  babel/  wrath/  kanagawa/
   main.lua            the project's script
   assets/             its painting: painting.jpg for the home screen, painting-dim.jpg behind the pages
 tools/
